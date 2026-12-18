@@ -136,6 +136,7 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
             let mut facts = Vec::new();
             let mut remote_target_ids = Vec::new();
             let mut targets_facts = Vec::new();
+            let mut loading = false;
             let mut failed = false;
             let mut error_message = None;
             for descriptor in targets.descriptors() {
@@ -160,7 +161,10 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
                     });
                 }
                 if let Some(lifecycle) = &lifecycle {
-                    let (observed, available) = lifecycle.list_sessions(&target_id).await;
+                    let Some((observed, available)) = lifecycle.observed_session_facts(&target_id).await else {
+                        loading = true;
+                        continue;
+                    };
                     facts.extend(observed);
                     failed |= !available;
                     if !available {
@@ -289,6 +293,8 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
                 targets: targets_facts,
                 discovery: if failed {
                     SessionDiscoveryStatus::Failed
+                } else if loading {
+                    SessionDiscoveryStatus::Loading
                 } else {
                     SessionDiscoveryStatus::Ready
                 },

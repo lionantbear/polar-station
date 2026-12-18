@@ -321,10 +321,14 @@ pub(crate) fn managed_profile_overrides(cfg: &CodexAgentConfig) -> anyhow::Resul
     let mut values = build_in_process_cli_overrides(cfg);
     if let Some(paths) = &cfg.profile {
         let home = crate::auth_source::resolve(cfg.auth_home.as_deref(), &paths.home)?;
-        values.push((
-            "auth_home".into(),
-            TomlValue::String(home.to_string_lossy().into_owned()),
-        ));
+        // start_private sets CODEX_HOME to paths.home. The stock CLI rejects
+        // the fork-only auth_home key, even when it names the same directory.
+        if cfg.backend != crate::CodexRuntimeBackend::UnixSocket || home != paths.home {
+            values.push((
+                "auth_home".into(),
+                TomlValue::String(home.to_string_lossy().into_owned()),
+            ));
+        }
     }
     if let Some(model) = &cfg.model {
         values.push(("model".into(), TomlValue::String(model.clone())));
@@ -758,3 +762,5 @@ fn build_in_process_cli_overrides(cfg: &CodexAgentConfig) -> Vec<(String, TomlVa
 }
 
 
+
+pub(crate) mod user_profile;

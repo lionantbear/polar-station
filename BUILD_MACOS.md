@@ -6,7 +6,7 @@ rsync and Graphviz/gettext. The Zig build needs a compatible macOS 15 SDK; selec
 SDK explicitly below. Xcode builds use your selected Xcode installation.
 
 ```sh
-brew install graphviz gettext sccache
+brew install graphviz gettext sccache libfido2
 python3 -m venv .venv
 .venv/bin/pip install scons==4.9.1
 export PATH="$PWD/.venv/bin:$(brew --prefix gettext)/bin:$PATH"

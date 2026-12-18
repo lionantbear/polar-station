@@ -13,6 +13,7 @@ const editor_interaction = @import("session_editor_interaction.zig");
 const session_editor_window = @import("session_editor_window.zig");
 const session_end_window = @import("session_end_window.zig");
 const session_directory_window = @import("session_directory_window.zig");
+const AttentionNotice = @import("attention_interaction.zig").Notice;
 const std = @import("std");
 const adw = @import("adw");
 const gdk = @import("gdk");
@@ -48,6 +49,10 @@ const PaneButtonRef = layout_view.PaneButtonRef;
 
 const controller_css =
     \\.polar-station-controller-root .search-destination { border-bottom: 2px solid currentColor; border-radius: 0; }
+    \\.pane-selected { outline: 2px solid @accent_color; outline-offset: -2px; background-color: alpha(@accent_bg_color, 0.1); }
+    \\.pane-working { box-shadow: inset 3px 0 #3476ce; }
+    \\.pane-review { box-shadow: inset 3px 0 #cf790c; }
+    \\.pane-alert { box-shadow: inset 3px 0 #cb4548; }
     \\.polar-station-controller-root button.flat,
     \\.polar-station-controller-root menubutton > button,
     \\.polar-station-pane-action {
@@ -66,6 +71,9 @@ const controller_css =
     \\  padding-top: 0;
     \\  padding-bottom: 0;
     \\}
+    \\.station-host-mode { background-color: @card_bg_color; border: 1px solid alpha(@window_fg_color, 0.18); border-radius: 10px; padding: 5px 9px; }
+    \\.station-host-mode:hover { background-color: alpha(@accent_color, 0.06); }
+    \\.station-host-mode:checked { background-color: alpha(@accent_color, 0.10); border-color: @accent_color; }
     \\.station-dictate-setup-card { background-color: @card_bg_color; border: 1px solid alpha(@window_fg_color, 0.18); border-radius: 10px; box-shadow: none; }
     \\.station-dictate-setup-card button.station-dictate-disclosure { border: 0; padding: 0; border-radius: 10px; }
     \\.station-dictate-disclosure:checked:not(:hover):not(:active) { background: transparent; box-shadow: none; }
@@ -240,6 +248,7 @@ pub const Controller = struct {
     columbus_draft_title: ?[]u8 = null,
     columbus_submitted: ?[]u8 = null,
     columbus_pending: ?[]u8 = null,
+    scan_history: HistoryPanel = .{},
     columbus_preview_request: ?[]u8 = null,
     columbus_open_request: ?[]u8 = null,
     columbus_destination: ?struct { workspace: []u8, tab: []u8, batch: bool } = null,
@@ -412,6 +421,7 @@ pub const Controller = struct {
     pending_map_render_source: ?c_uint = null,
     session_popovers: std.ArrayList(*gtk.Popover) = .empty,
     map_bodies: std.ArrayList(MapBodyRef) = .empty,
+    pending_notice: ?std.json.Parsed(AttentionNotice) = null,
     located_pane_id: ?[]u8 = null,
     located_workspace_id: ?[]u8 = null,
     locate_pulse_pending: bool = false,
@@ -605,15 +615,13 @@ pub const Controller = struct {
         const sessions_search = gtk.Entry.new();
         sessions_search.setPlaceholderText("Search sessions");
         const session_types = gtk.StringList.new(null);
-        defer session_types.unref();
+        // Each DropDown takes ownership of its StringList.
         for ([_][:0]const u8{ "All types", "Codex", "Claude", "Shell", "Command" }) |kind_name| session_types.append(kind_name);
         const sessions_type = gtk.DropDown.new(session_types.as(@import("gio").ListModel), null);
         const session_groups = gtk.StringList.new(null);
-        defer session_groups.unref();
         for ([_][:0]const u8{ "By Host", "By Tab", "No grouping" }) |name| session_groups.append(name);
         const sessions_grouping = gtk.DropDown.new(session_groups.as(@import("gio").ListModel), null);
         const session_sort = gtk.StringList.new(null);
-        defer session_sort.unref();
         for ([_][:0]const u8{ "Default order", "Name A–Z", "Name Z–A", "Recent activity" }) |name| session_sort.append(name);
         const sessions_sort = gtk.DropDown.new(session_sort.as(@import("gio").ListModel), null);
         const presentation = gtk.Box.new(.horizontal, 6);
@@ -709,6 +717,11 @@ pub const Controller = struct {
         layout_title.setEllipsize(.end);
         layout_title.as(gtk.Widget).setHexpand(1);
         layout_header.append(layout_title.as(gtk.Widget));
+        const chat = gtk.Button.newFromIconName("chat-message-new-symbolic");
+        chat.as(gtk.Widget).setTooltipText("New Chat (Ctrl+Shift+P)");
+        chat.as(gtk.Widget).addCssClass("flat");
+        _ = gtk.Button.signals.clicked.connect(chat, *Application, newChatClicked, app, .{});
+        layout_header.append(chat.as(gtk.Widget));
         const layout_region = gtk.Box.new(.vertical, 0);
         layout_region.append(layout_header.as(gtk.Widget));
         layout_region.append(layout_scroller.as(gtk.Widget));
@@ -1017,6 +1030,9 @@ pub const Controller = struct {
         return self.host_alive and self.host_window == window;
     }
 
+    fn newChatClicked(_: *gtk.Button, application: *Application) callconv(.c) void {
+        @import("main.zig").showLgp(application);
+    }
     pub fn performApplicationShortcut(
         self: *Controller,
         action: shortcuts.Action,
@@ -2999,10 +3015,14 @@ pub const Controller = struct {
         const action = parsed.value;
         const executor = self.native_executor orelse return;
         const workspace = executor.nativeWorkspaceSnapshot() orelse return;
-        const catalog = executor.nativeWorkspaceCatalog() orelse return;
+        if (!std.mem.eql(u8, workspace.workspace_id, action.workspace_id) or workspace.tab(action.tab_id) == null) {
+            self.showSessionsHint("The target Tab is unavailable.");
+            self.render();
+            return;
+        }
         for (action.sessions) |id| {
-            if (self.liveSession(&.{id}) == null or (workspace.sessionPane(id.execution_target_id, id.tmux_session_id) == null and catalog.hasOpenSession(id.execution_target_id, id.tmux_session_id))) {
-                self.showSessionsHint("A selected Session is unavailable or open in another Workspace.");
+            if (self.liveSession(&.{id}) == null) {
+                self.showSessionsHint("A selected Session is unavailable.");
                 self.render();
                 return;
             }
@@ -3163,13 +3183,6 @@ pub const Controller = struct {
                 self.refreshSessionFilters();
             }
         } else if (action.identity) |identity| {
-            if (snapshot.sessionPane(identity.execution_target_id, identity.tmux_session_id) == null) {
-                if (executor.nativeWorkspaceCatalog()) |catalog| if (catalog.hasOpenSession(identity.execution_target_id, identity.tmux_session_id)) {
-                    self.model.setLocalError("This Session is open in another Workspace.");
-                    self.refreshSessionFilters();
-                    return;
-                };
-            }
             self.dispatch(.{ .place_sessions = .{
                 .workspace_id = action.workspace_id, .tab_id = action.tab_id, .sessions = &.{identity},
             } });
@@ -3789,7 +3802,12 @@ pub const Controller = struct {
         );
         if (self.workspace_manager) |manager| {
             manager.live_tab_count = workspace_map.tabs.len;
-            if (expanded) manager.queueExpandedCardLayout();
+            manager.live_tiles = if (expanded) &self.pane_buttons else null;
+            if (expanded) {
+                manager.queueExpandedCardLayout();
+            } else {
+                for (self.pane_buttons.items) |pane| pane.updateDensity(self.map_width);
+            }
         }
     }
 
@@ -3953,6 +3971,8 @@ pub const Controller = struct {
             pane.tile.removeCssClass("polar-pane-located");
             pane.tile.setOpacity(1);
         }
+        if (self.pending_notice) |notice| notice.deinit();
+        self.pending_notice = null;
         if (self.located_pane_id) |id| self.allocator.free(id);
         if (self.located_workspace_id) |id| self.allocator.free(id);
         self.located_pane_id = null;
@@ -3961,28 +3981,45 @@ pub const Controller = struct {
         self.locate_value = 1;
     }
 
-    fn locateSession(self: *Controller, target: []const u8, session: []const u8) void {
-        const executor = self.native_executor orelse return;
-        const pane = executor.nativePaneIdForSession(target, session) orelse return;
-        const workspace = executor.nativeWorkspaceSnapshot() orelse return;
-        const pane_id = self.allocator.dupe(u8, pane) catch return;
-        const workspace_id = self.allocator.dupe(u8, workspace.workspace_id) catch {
-            self.allocator.free(pane_id);
-            return;
-        };
+    fn matchesAttention(self: *Controller, notice: AttentionNotice) bool {
+        const executor = self.native_executor orelse return false;
+        const workspace = executor.nativeWorkspaceSnapshot() orelse return false;
+        if (!std.mem.eql(u8, workspace.workspace_id, notice.workspace_id)) return false;
+        const pane = executor.nativePaneView(notice.pane_id) orelse return false;
+        if (!std.mem.eql(u8, pane.tab_id, notice.tab_id) or
+            !std.mem.eql(u8, pane.execution_target_id, notice.execution_target_id) or
+            !std.mem.eql(u8, pane.tmux_session_id, notice.tmux_session_id)) return false;
+        const cache = self.model.session_cache orelse return false;
+        const attention = cache.attention(pane.execution_target_id, pane.tmux_session_id) orelse return false;
+        return attention.attention_since_ms == notice.attention_since_ms;
+    }
+
+    // Transfer ownership only when the first paint is scheduled.
+    pub fn presentAttention(self: *Controller, parsed: std.json.Parsed(AttentionNotice)) bool {
+        const notice = parsed.value;
+        if (!self.host_alive or !self.matchesAttention(notice)) return false;
+        self.cancelPendingPaneSummary();
         self.clearSessionLocate();
+        if (self.sessions_visible) self.changeExpandedLayout(false, null);
+        self.show();
+        self.selectTab(.layout);
+        if (self.active_tab != .layout) return false;
+        const clock = self.layout_box.as(gtk.Widget).getFrameClock() orelse return false;
+        const pane_id = self.allocator.dupe(u8, notice.pane_id) catch return false;
+        self.located_workspace_id = self.allocator.dupe(u8, notice.workspace_id) catch {
+            self.allocator.free(pane_id);
+            return false;
+        };
         self.located_pane_id = pane_id;
-        self.located_workspace_id = workspace_id;
+        self.pending_notice = parsed;
         self.locate_pulse_pending = true;
         self.locate_value = 0;
-        self.selectTab(.layout);
         @import("ipc_client.zig").trace(55, pane_id, 0);
-        self.render();
-        const clock = self.layout_box.as(gtk.Widget).getFrameClock() orelse return;
         _ = clock.as(gobject.Object).ref();
         self.locate_clock = clock;
         self.locate_paint_handler = gdk.FrameClock.signals.after_paint.connect(clock, *Controller, locatePainted, self, .{ .after = true });
         clock.requestPhase(gdk.FrameClockPhase.flags_after_paint);
+        return true;
     }
 
     fn locatePainted(clock: *gdk.FrameClock, self: *Controller) callconv(.c) void {
@@ -3999,6 +4036,15 @@ pub const Controller = struct {
             }
             @import("ipc_client.zig").trace(56, id, 0);
             break;
+        }
+        if (self.pending_notice) |pending| {
+            self.pending_notice = null;
+            defer pending.deinit();
+            if (!self.isVisible() or self.active_tab != .layout or self.sessions_visible or !self.matchesAttention(pending.value)) {
+                self.clearSessionLocate();
+                return;
+            }
+            self.presentPaneSummaryById(pending.value.pane_id);
         }
         if (!self.locate_pulse_pending) return;
         self.locate_pulse_pending = false;
@@ -4391,7 +4437,7 @@ pub const Controller = struct {
         host: []const u8, title: [:0]const u8, path: ?[]const u8, repo: ?[]const u8, project: ?[]const u8 = null, excerpt: []const u8,
         confirmed_paths: []const []const u8 = &.{}, reason: ?[]const u8 = null, latest_input_ms: ?i64 = null, relevance: ?[]const u8 = null,
     };
-    pub const ColumbusLane = enum { query, preview, open, classification, library };
+    pub const ColumbusLane = enum { query, preview, open, classification, library, history };
     const ColumbusCursor = struct { revision: []const u8, provider_cursor: ?[]const u8, item_index: u8, bytes_read: u32, anchor_item: ?[]const u8 };
     const Opened = struct { source: ColumbusSource, terminal: ?control.SessionIdentity, @"error": ?[]const u8 };
     const ColumbusHistory = struct {
@@ -4410,6 +4456,7 @@ pub const Controller = struct {
     };
     const SavedRow = struct { id: []const u8, title: []const u8, count: usize, saved_ms: u64 };
     const ColumbusFrame = struct { response: struct { request_id: []const u8, result: struct {
+        scopes: []const HistoryScope = &.{}, gaps: []const HistoryScope = &.{}, status: []const u8 = "", step: u64 = 0, done: bool = false, scanned: usize = 0, skipped: usize = 0,
         results: []const SavedRow = &.{}, tree: ?[]const u8 = null, question: []const u8 = "", base: ?classification.Revision = null, draft: ?classification.Draft = null, active: []const classification.ActiveTree = &.{}, entries: []const classification.Entry = &.{}, entry: ?classification.Entry = null, more: bool = false,
         display: ?ReviewDisplay = null, view_id: []const u8 = "", search_id: []const u8 = "", batch: usize = 0, reviewed: usize = 0, narrowed: bool = false, filters: []const ColumbusFilter = &.{},
         ticket: ?[]const u8=null, size: ?usize=null, kind: []const u8, before: ?ColumbusCursor = null, sessions: []const Opened = &.{}, total: usize = 0, hits: []const ColumbusHit = &.{}, code: ?[]const u8 = null, answer:?[]const u8=null, content:?[]const u8=null, digest:?[]const u8=null, offset:usize=0,next:?usize=null,
@@ -4420,7 +4467,199 @@ pub const Controller = struct {
         self.columbus_bytes.deinit(self.allocator);
         self.columbus_bytes=.empty;self.columbus_digest=null;
     }
+    const HistoryScope = struct { host: []const u8, endpoint: []const u8, harness: []const u8 };
+    const HistoryPanel = struct {
+        pending: ?[]u8 = null,
+        source_page: ?std.json.Parsed(ColumbusFrame) = null,
+        checks: std.ArrayList(*gtk.CheckButton) = .empty,
+        rows: ?*gtk.Box = null,
+        controls: ?*gtk.Box = null,
+        status: ?*gtk.Label = null,
+        step: u64 = 0,
+        paused: bool = true,
+        full: ?*gtk.CheckButton = null,
+        start: ?*gtk.Button = null,
+        pause: ?*gtk.Button = null,
+        cancel: ?*gtk.Button = null,
+
+        fn clear(panel: *HistoryPanel, allocator: std.mem.Allocator) void {
+            if (panel.pending) |id| allocator.free(id);
+            if (panel.source_page) |*page| page.deinit();
+            panel.checks.deinit(allocator);
+            panel.* = .{};
+        }
+
+        fn update(panel: *HistoryPanel, message: []const u8) void {
+            const status = panel.status orelse return;
+            var buf: [512]u8 = undefined;
+            status.setText(std.fmt.bufPrintSentinel(&buf, "{s}", .{message}, 0) catch "History scan failed");
+        }
+    };
+
+    fn buildHistoryPanel(self: *Controller, parent: *gtk.Box) void {
+        const panel = &self.scan_history;
+        const ribbon = gtk.Box.new(.horizontal, 6);
+        panel.status = label("Unscanned sessions may be missing from search.", "caption");
+        panel.status.?.setWrap(1);
+        panel.status.?.as(gtk.Widget).setHexpand(1);
+        ribbon.append(panel.status.?.as(gtk.Widget));
+        const choose = gtk.Button.newWithLabel("Scan history…");
+        connect(choose, Controller, historySources, self);
+        ribbon.append(choose.as(gtk.Widget));
+        parent.append(ribbon.as(gtk.Widget));
+        const controls = gtk.Box.new(.vertical, 4);
+        panel.controls = controls;
+        const info = label("Select up to 16 sources. Only Codex is supported. Incremental scans skip sessions without a baseline.", "caption");
+        info.setWrap(1);
+        controls.append(info.as(gtk.Widget));
+        const scroll = gtk.ScrolledWindow.new();
+        scroll.setPolicy(.never, .automatic);
+        scroll.as(gtk.Widget).setSizeRequest(-1,100);
+        panel.rows = gtk.Box.new(.vertical, 2);
+        scroll.setChild(panel.rows.?.as(gtk.Widget));
+        controls.append(scroll.as(gtk.Widget));
+        const actions = search_panel.actionFlow();
+        panel.full = gtk.CheckButton.newWithLabel("Full history (includes closed sessions)");
+        _ = gtk.CheckButton.signals.toggled.connect(panel.full.?, *Controller, historyChoiceChanged, self, .{});
+        actions.append(panel.full.?.as(gtk.Widget));
+        panel.start = gtk.Button.newWithLabel("Start scan");
+        panel.pause = gtk.Button.newWithLabel("Pause");
+        panel.cancel = gtk.Button.newWithLabel("Cancel");
+        connect(panel.start.?,Controller,historyStart,self);
+        connect(panel.pause.?,Controller,historyPause,self);
+        connect(panel.cancel.?,Controller,historyCancel,self);
+        for ([_]*gtk.Button{panel.start.?,panel.pause.?,panel.cancel.?}) |btn| actions.append(btn.as(gtk.Widget));
+        controls.append(actions.as(gtk.Widget));
+        controls.as(gtk.Widget).setVisible(0);
+        parent.append(controls.as(gtk.Widget));
+    }
+
+    fn historySources(_: *gtk.Button, self: *Controller) callconv(.c) void {
+        const panel = &self.scan_history;
+        if (panel.pending != null or panel.step != 0) return;
+        panel.update("Reading configured sources…");
+        @import("main.zig").requestColumbusResult(self.controller_id,.history,.{.kind="history_sources"});
+    }
+
+    fn historyChoiceChanged(_: *gtk.CheckButton, self: *Controller) callconv(.c) void {
+        const panel = &self.scan_history;
+        if (panel.step != 0 or panel.pending != null) return;
+        var count: usize = 0;
+        for (panel.checks.items) |check| {
+            if (check.getActive() != 0) count += 1;
+        }
+        panel.start.?.setLabel(if (panel.full.?.getActive() != 0) "Start full scan" else "Start incremental scan");
+        panel.start.?.as(gtk.Widget).setSensitive(@intFromBool(count > 0 and count <= 16));
+    }
+
+    fn historyStart(_: *gtk.Button, self: *Controller) callconv(.c) void {
+        const panel = &self.scan_history;
+        if (panel.pending != null) return;
+        const source = panel.source_page orelse return;
+        const r = source.value.response.result;
+        panel.paused = false;
+        if (panel.step > 0) return self.historyNext();
+        var choices: [16]HistoryScope = undefined;
+        var n: usize = 0;
+        for (panel.checks.items,0..) |check,i| {
+            if (check.getActive() == 0) continue;
+            if (n >= choices.len) return panel.update("Select at most 16 sources.");
+            choices[n] = r.scopes[i];
+            n += 1;
+        }
+        if (n == 0) return panel.update("Select one or more sources.");
+        panel.rows.?.as(gtk.Widget).setSensitive(0);
+        panel.full.?.as(gtk.Widget).setSensitive(0);
+        panel.start.?.as(gtk.Widget).setSensitive(0);
+        panel.pause.?.as(gtk.Widget).setSensitive(1);
+        const mode: []const u8 = if (panel.full.?.getActive() != 0) "full" else "incremental";
+        @import("main.zig").requestColumbusResult(self.controller_id,.history,.{.kind="history_start",.ticket=r.ticket,.selections=choices[0..n],.mode=mode});
+    }
+
+    fn historyNext(self: *Controller) void {
+        const panel = &self.scan_history;
+        const source = panel.source_page orelse return;
+        if (panel.paused or panel.pending != null) return;
+        panel.start.?.as(gtk.Widget).setSensitive(0);
+        panel.pause.?.as(gtk.Widget).setSensitive(1);
+        @import("main.zig").requestColumbusResult(self.controller_id,.history,.{.kind="history_next",.ticket=source.value.response.result.ticket,.step=panel.step});
+    }
+
+    fn historyPause(_: *gtk.Button, self: *Controller) callconv(.c) void {
+        const panel = &self.scan_history;
+        panel.paused = true;
+        panel.start.?.setLabel("Resume");
+        panel.start.?.as(gtk.Widget).setSensitive(@intFromBool(panel.pending == null));
+        panel.pause.?.as(gtk.Widget).setSensitive(0);
+        panel.update("Paused after the current batch.");
+    }
+
+    fn historyCancel(_: *gtk.Button, self: *Controller) callconv(.c) void {
+        const panel = &self.scan_history;
+        panel.paused = true;
+        if (panel.pending != null) return panel.update("Pausing. Cancel again after this batch.");
+        const source = panel.source_page orelse return;
+        @import("main.zig").requestColumbusResult(self.controller_id,.history,.{.kind="history_cancel",.ticket=source.value.response.result.ticket});
+    }
+
+    fn historyFailed(self: *Controller, reason: []const u8) void {
+        const panel = &self.scan_history;
+        self.clearRequest(&panel.pending);
+        panel.paused = true;
+        if (panel.start) |btn| {
+            btn.setLabel(if (panel.step > 0) "Resume" else "Retry");
+            btn.as(gtk.Widget).setSensitive(1);
+        }
+        panel.update(reason);
+    }
+
+    fn receiveHistory(self: *Controller, page: std.json.Parsed(ColumbusFrame)) void {
+        const panel = &self.scan_history;
+        self.clearRequest(&panel.pending);
+        const result = page.value.response.result;
+        if (std.mem.eql(u8,result.kind,"history_sources") and result.ticket != null) {
+            if (panel.source_page) |*old| old.deinit();
+            panel.source_page = page;
+            panel.step = 0;
+            panel.checks.clearRetainingCapacity();
+            const rows = panel.rows orelse return;
+            while (rows.as(gtk.Widget).getFirstChild()) |child| rows.remove(child);
+            for (result.scopes) |scope| {
+                var buf: [700]u8 = undefined;
+                const gap = for (result.gaps) |item| {
+                    if (std.mem.eql(u8, scope.endpoint, item.endpoint) and std.mem.eql(u8, scope.host, item.host) and std.mem.eql(u8, scope.harness, item.harness)) break true;
+                } else false;
+                const text = std.fmt.bufPrintSentinel(&buf,"{s}  /  {s}  /  {s}{s}",.{scope.host,scope.endpoint,scope.harness,if (gap) " · Capture interrupted" else ""},0) catch return;
+                const check = gtk.CheckButton.newWithLabel(text);
+                panel.checks.append(self.allocator,check) catch return;
+                _ = gtk.CheckButton.signals.toggled.connect(check, *Controller, historyChoiceChanged, self, .{});
+                rows.append(check.as(gtk.Widget));
+            }
+            rows.as(gtk.Widget).setSensitive(1);
+            panel.full.?.setActive(0);
+            panel.full.?.as(gtk.Widget).setSensitive(1);
+            panel.controls.?.as(gtk.Widget).setVisible(1);
+            historyChoiceChanged(panel.full.?, self);
+            panel.pause.?.as(gtk.Widget).setSensitive(0);
+            panel.update(if (result.scopes.len == 0) "No available sources." else if (result.gaps.len > 0) "Capture interrupted. Check history coverage." else "Choose sources and mode.");
+            return;
+        }
+        defer page.deinit();
+        if (!std.mem.eql(u8,result.kind,"history_progress")) return self.historyFailed(result.code orelse "History unavailable.");
+        panel.step = result.step;
+        var buf: [200]u8 = undefined;
+        const phase: []const u8 = if (std.mem.eql(u8,result.status,"cancelled")) "Cancelled" else if (result.done) "Finished" else if (panel.paused) "Paused" else "Scanning";
+        panel.update(std.fmt.bufPrint(&buf,"{s} · {d} sessions · {d} missing a baseline",.{phase,result.scanned,result.skipped}) catch phase);
+        if (result.done) {
+            panel.step = 0;
+            panel.controls.?.as(gtk.Widget).setVisible(0);
+        } else if (panel.paused) {
+            panel.start.?.as(gtk.Widget).setSensitive(1);
+        } else self.historyNext();
+    }
+
     fn resetColumbus(self: *Controller) void {
+        self.scan_history.clear(self.allocator);
         self.clearRequest(&self.saved_library_request);
         self.clearRequest(&self.saved_cursor_id);
         self.clearRequest(&self.saved_selection_id);
@@ -4557,6 +4796,7 @@ pub const Controller = struct {
 
         bar.as(gtk.Widget).setVisible(0);
         const choices = self.searchViewControls();
+        self.buildHistoryPanel(search_body);
         search_body.append(self.columbus_question.?.as(gtk.Widget));
         search_body.append(bar.as(gtk.Widget));
         search_body.append(nav.as(gtk.Widget));
@@ -4633,7 +4873,6 @@ pub const Controller = struct {
         self.columbus_status.?.setText("Expanding search terms and updating the index…");
         if (self.columbus_submitted_us) |start| std.log.info("Columbus submission to feedback state: {d} us", .{glib.getMonotonicTime() - start});
         self.dispatch(.{.columbus_search=.{.query=query,.offset=0,.kind="prepare_search"}});
-        @import("graphics_surface.zig").prepareSearchPipelines();
     }
     pub fn closeClassification(self:*Controller) void {
         self.clearRequest(&self.classification_request);
@@ -4906,7 +5145,7 @@ pub const Controller = struct {
         slot.* = null;
     }
     fn requestSlot(self: *Controller, lane: ColumbusLane) *?[]u8 {
-        return switch (lane) { .classification => &self.classification_request, .library => &self.saved_library_request, .query => &self.columbus_pending, .preview => &self.columbus_preview_request, .open => &self.columbus_open_request };
+        return switch (lane) { .history => &self.scan_history.pending, .classification => &self.classification_request, .library => &self.saved_library_request, .query => &self.columbus_pending, .preview => &self.columbus_preview_request, .open => &self.columbus_open_request };
     }
     pub fn beginColumbusRequest(self: *Controller, lane: ColumbusLane, id: []const u8) !void {
         const next = try self.allocator.dupe(u8, id);
@@ -4918,6 +5157,7 @@ pub const Controller = struct {
         return request != null and std.mem.eql(u8, request.?, id);
     }
     pub fn columbusFailed(self: *Controller, id: []const u8) void {
+        if (matchesRequest(self.scan_history.pending, id)) return self.historyFailed("History interrupted. Check the connection.");
         if (self.columbus_parked != null and self.columbus_preparing_review and matchesRequest(self.columbus_pending,id)) {
             self.clearRequest(&self.columbus_pending);
             self.clearRequest(&self.columbus_result_socket);
@@ -4956,9 +5196,13 @@ pub const Controller = struct {
     }
 
     pub fn receiveColumbus(self: *Controller, payload: []const u8) bool {
-        if (self.saved_library_request == null and self.classification_request == null and self.columbus_pending == null and self.columbus_open_request == null and self.columbus_preview_request == null) return false;
+        if (self.scan_history.pending == null and self.saved_library_request == null and self.classification_request == null and self.columbus_pending == null and self.columbus_open_request == null and self.columbus_preview_request == null) return false;
         var page = std.json.parseFromSlice(ColumbusFrame,self.allocator,payload,.{ .ignore_unknown_fields=true,.allocate=.alloc_always }) catch return false;
         const id = page.value.response.request_id;
+        if (matchesRequest(self.scan_history.pending, id)) {
+            self.receiveHistory(page);
+            return true;
+        }
         if (matchesRequest(self.saved_library_request, id)) {
             defer page.deinit();
             self.clearRequest(&self.saved_library_request);
@@ -5177,8 +5421,9 @@ pub const Controller = struct {
         self.columbus_refine.?.as(gtk.Widget).setVisible(@intFromBool(result.total > 0));
         self.renderColumbusRows(rows);
         self.refreshColumbusChecks();
-        if (self.columbus_graphics == null and result.view_id.len > 0 and self.active_tab == .inbox and self.isVisible()) {
+        if (self.columbus_graphics == null and result.total > 0 and result.view_id.len > 0 and self.active_tab == .inbox and self.isVisible()) {
             if (display) |descriptor| if (descriptor.result_page_version == 1) {
+                @import("graphics_surface.zig").prepareSearchPipelines();
                 self.columbus_parked = self.createColumbusGraphics() catch return;
                 self.columbus_preparing_review = true;
                 self.dispatch(.{.columbus_search=.{.query="",.offset=0,.kind="explorer"}});
@@ -5489,7 +5734,7 @@ pub const Controller = struct {
     }
     fn columbusTerminals(self: *Controller, hit: ColumbusHit) []const control.SessionIdentity {
         if (self.model.projection()) |projection| for (projection.agent_sessions) |agent| {
-            if (std.mem.eql(u8, agent.owner_host_id, hit.source.owner) and std.mem.eql(u8, agent.endpoint_id, hit.source.endpoint) and std.mem.eql(u8, agent.thread_id, hit.source.thread)) return agent.terminals;
+            if (std.mem.eql(u8, agent.owner_host_id, hit.source.owner) and std.mem.eql(u8, agent.endpoint_id, hit.source.endpoint) and std.mem.eql(u8, agent.thread_id, hit.source.thread)) return agent.live_terminals;
         };
         return &.{};
     }
@@ -7254,7 +7499,7 @@ pub const Controller = struct {
         self: *Controller,
         pane_id: []const u8,
     ) void {
-        const button = self.findPaneButton(pane_id) orelse return;
+        const anchor = if (self.findPaneButton(pane_id)) |button| button.as(gtk.Widget) else self.mode_button.as(gtk.Widget);
         const projection = self.model.projection() orelse return;
         const executor = self.native_executor orelse return;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -7297,7 +7542,7 @@ pub const Controller = struct {
             }
         }
         popover.setChild(box.as(gtk.Widget));
-        popover.as(gtk.Widget).setParent(button.as(gtk.Widget));
+        popover.as(gtk.Widget).setParent(anchor);
         self.pane_summary_popover = popover;
         popover.popup();
         if (value.attention.summary_revision > 0) {
@@ -7992,6 +8237,8 @@ pub const Controller = struct {
     pub fn sessionEditorResult(self: *Controller, meta_json: []const u8, payload: []const u8) void {
         const meta = std.json.parseFromSlice(EditorMeta, self.allocator, meta_json, .{}) catch return;
         defer meta.deinit();
+        // A visibility acknowledgement must never complete an editor operation.
+        if (std.mem.eql(u8, meta.value.kind, "sessions_visible")) return;
         const raw = std.json.parseFromSlice(std.json.Value, self.allocator, payload, .{}) catch {
             self.sessionEditorFailure(meta_json, "The Host returned an invalid editor response.", null);
             return;
@@ -8010,6 +8257,8 @@ pub const Controller = struct {
     pub fn sessionEditorFailure(self: *Controller, meta_json: []const u8, message: []const u8, code: ?[]const u8) void {
         const meta = std.json.parseFromSlice(EditorMeta, self.allocator, meta_json, .{}) catch return;
         defer meta.deinit();
+        // A visibility acknowledgement must never complete an editor operation.
+        if (std.mem.eql(u8, meta.value.kind, "sessions_visible")) return;
         const input = .{ .type = "complete", .token = meta.value.generation, .result = @as(?u8, null), .@"error" = message };
         if (std.mem.eql(u8, meta.value.kind, "connections")) {
             if (self.connections) |panel| panel.sshReply(meta.value.generation, .null, message, code);
@@ -8051,10 +8300,11 @@ pub const Controller = struct {
     }
     pub fn startLocalCodexClicked(_: *gtk.Button,self:*Controller) callconv(.c) void {self.editorInput(.{.type="app_server_action"});}
     pub fn historyMoreClicked(_: *gtk.Button, self: *Controller) callconv(.c) void { self.editorInput(.{ .type = "retry_history" }); }
+    pub fn historyUpgradeClicked(_: *gtk.Button, self: *Controller) callconv(.c) void { self.editorInput(.{ .type = "upgrade_history" }); }
     pub fn historyDetailRetryClicked(_: *gtk.Button, self: *Controller) callconv(.c) void { self.editorInput(.{ .type = "retry_detail" }); }
     pub fn historyCopyClicked(_: *gtk.Button, self: *Controller) callconv(.c) void {
-        const entry = self.session_create_resume_id orelse return;
-        entry.as(gtk.Widget).getClipboard().setText(entry.as(gtk.Editable).getText());
+        const identity = self.editor.detail_identity orelse return;
+        if (identity.getText()[0] != 0) identity.as(gtk.Widget).getClipboard().setText(identity.getText());
     }
     pub fn historyRowSelected(_: *gtk.ListBox, row: ?*gtk.ListBoxRow, self: *Controller) callconv(.c) void {
         if (self.editor_applying) return;
@@ -8194,6 +8444,7 @@ pub const Controller = struct {
     }
     fn editorRunOptions(self: *Controller) control_center_intent.CodexRunOptions {
         return .{
+                .profile_name = editorOption(activeSessionChoice(self.editor.profile_picker.?)),
                 .model_provider = editorOption(activeSessionChoice(self.editor.model_provider.?)),
                 .model = editorOption(activeSessionChoice(self.editor.model_picker.?)),
                 .reasoning_effort = editorOption(activeSessionChoice(self.editor.reasoning.?)),
@@ -8278,13 +8529,20 @@ pub const Controller = struct {
             } else if(std.mem.eql(u8,effect.type,"focus_setup")) {
                 if(self.session_create_window) |window| window.as(gtk.Widget).setVisible(0);
                 @import("main.zig").focusToolSetup(self.controller_id,effect.setup_id orelse continue);
-            } else if ((std.mem.eql(u8, effect.type, "read") or std.mem.eql(u8, effect.type, "save_preference"))) {
+            } else if ((std.mem.eql(u8, effect.type, "read") or std.mem.eql(u8, effect.type, "save_preference") or std.mem.eql(u8, effect.type, "recover") or std.mem.eql(u8, effect.type, "upgrade_history"))) {
                 self.dispatch(.{ .session_editor = .{ .generation = effect.token, .request = effect.request orelse continue, .shared = true } });
             } else if (std.mem.eql(u8, effect.type, "cancel")) {
                 self.dispatch(.{ .cancel_session_editor = .{ .token = effect.token } });
             } else if (std.mem.eql(u8,effect.type,"picked")) {
                 if(self.idea_binding_callback) |callback| callback(self.idea_binding_context,self.idea_binding_pane orelse continue,self.idea_binding_view orelse continue,effect.owner_host_id orelse continue,effect.endpoint_id orelse continue,effect.thread_id orelse continue,effect.title orelse "");
                 self.editor_submission=effect.token;self.sessionCreateAccepted();
+            } else if (std.mem.eql(u8, effect.type, "place_recovered")) {
+                self.editor_submission = effect.token;
+                self.dispatch(.{ .place_sessions = .{
+                    .workspace_id = self.session_create_workspace_id orelse return self.sessionCreateRejected("The original Workspace is unavailable."),
+                    .tab_id = self.session_create_tab_id orelse return self.sessionCreateRejected("The original Tab is unavailable."),
+                    .sessions = effect.sessions, .editor_token = effect.token,
+                } });
             } else if (std.mem.eql(u8, effect.type, "attach")) {
                 self.editor_submission = effect.token;
                 if (effect.identity) |identity| {
@@ -8347,7 +8605,69 @@ pub const Controller = struct {
     pub fn presentEditorAfterSetup(self:*Controller) void {
         if(self.editor_open) if(self.session_create_window) |window| window.as(gtk.Window).present();
     }
+    fn recoveryClicked(button: *gtk.Button, self: *Controller) callconv(.c) void {
+        const value = std.mem.span(button.as(gtk.Widget).getName());
+        if (std.fmt.parseInt(usize, value, 10)) |index| {
+            self.editorInput(.{ .type = "choose_recovery", .index = index });
+        } else |_| {
+            // An action can rebuild this popover and release its button.
+            const action = self.allocator.dupe(u8, value) catch return;
+            defer self.allocator.free(action);
+            self.editorInput(.{ .type = action });
+        }
+    }
+    fn recoveryAction(self: *Controller, box: *gtk.Box, title: [:0]const u8, action: []const u8, enabled: bool) void {
+        const button = gtk.Button.newWithLabel(title);
+        setWidgetName(self.allocator, button.as(gtk.Widget), action) catch return;
+        button.as(gtk.Widget).setSensitive(@intFromBool(enabled));
+        connect(button, Controller, recoveryClicked, self);
+        box.append(button.as(gtk.Widget));
+    }
+    fn renderRecovery(self: *Controller, view: editor_interaction.View) void {
+        const body = self.editor.recovery_body orelse return;
+        const visible = !view.draft.bind_only and !self.editor.restarting;
+        self.editor.recovery_menu.?.as(gtk.Widget).setVisible(@intFromBool(visible));
+        if (!visible) return;
+        while (body.as(gtk.Widget).getFirstChild()) |widget| body.remove(widget);
+        const panel = view.recovery;
+        const available = !panel.busy and !view.pending;
+        self.recoveryAction(body, if (panel.busy) "Checking…" else "List agent terminals on this machine", "load_recovery", available);
+        if (panel.message) |message| {
+            const hint = self.allocator.dupeSentinel(u8, message, 0) catch return;
+            defer self.allocator.free(hint);
+            const status = gtk.Label.new(hint);
+            status.setWrap(1);
+            body.append(status.as(gtk.Widget));
+        }
+        const buttons = gtk.Box.new(.horizontal, 6);
+        body.append(buttons.as(gtk.Widget));
+        if (panel.next_cursor != null) self.recoveryAction(buttons, "Next page", "next_recovery", available and panel.selected.len == 0);
+        if (panel.operation_id != null) {
+            self.recoveryAction(buttons, "Check receipt", "check_recovery", available);
+            if (panel.ready.len != 0) self.recoveryAction(buttons, "Add to tab", "place_recovered", available);
+        } else if (panel.items.len != 0) self.recoveryAction(buttons, "Resume selected", "resume_selected", available and panel.selected.len != 0);
+        for (panel.items, 0..) |item, i| {
+            var selected = false;
+            for (panel.selected) |index| if (i == index) {
+                selected = true;
+                break;
+            };
+            const date = if (item.verified_ms > 0 and item.verified_ms < 253402300800000)
+                glib.DateTime.newFromUnixLocal(@intCast(item.verified_ms / 1000)) else null;
+            defer if (date) |d| d.unref();
+            const stamp = if (date) |d| d.format("%Y-%m-%d %H:%M") else null;
+            defer if (stamp) |s| glib.free(s);
+            const title = std.fmt.allocPrintSentinel(self.allocator, "{s} {s} · {s} · {s}\n{s}  {s}\n{s}", .{
+                if (selected) "✓" else " ", item.harness, item.title, item.state,
+                item.original, if (stamp) |s| std.mem.span(s) else "", item.directory orelse "",
+            }, 0) catch return;
+            defer self.allocator.free(title);
+            var id: [16]u8 = undefined;
+            self.recoveryAction(body, title, std.fmt.bufPrint(&id, "{d}", .{i}) catch return, available and item.selectable);
+        }
+    }
     fn renderEditorView(self: *Controller, view: editor_interaction.View) void {
+        self.renderRecovery(view);
         self.editor_applying = true;
         defer self.editor_applying = false;
         const d = view.draft;
@@ -8452,7 +8772,7 @@ pub const Controller = struct {
             if (replace) clearList(self.session_history_rows.?);
             for (view.history) |thread| {
                 const terminals = view.history_terminals.map.get(thread.thread_id) orelse &.{};
-                session_editor_window.appendThread(self, thread, terminals, self.sessionPlacementStamp(.all, thread.thread_id, terminals));
+                session_editor_window.appendThread(self, thread, view.legacy_label, terminals, self.sessionPlacementStamp(.all, thread.thread_id, terminals));
             }
         } else self.allocator.free(rows_json);
         var i: c_int = 0;
@@ -8471,7 +8791,13 @@ pub const Controller = struct {
                 }
             }
         }
-        const detail_json = std.json.Stringify.valueAlloc(self.allocator, .{ .detail = view.detail, .loading = view.detail_loading, .err = view.detail_error, .id = d.original_id }, .{}) catch return;
+        // Selection is authoritative even while the latest exchange is loading.
+        const identity = self.editor.detail_identity.?;
+        if (!std.mem.eql(u8, std.mem.span(identity.getText()), d.original_id)) {
+            setLabel(self.allocator, identity, d.original_id) catch identity.setLabel("");
+        }
+        self.session_history_copy.?.as(gtk.Widget).setSensitive(@intFromBool(identity.getText()[0] != 0));
+        const detail_json = std.json.Stringify.valueAlloc(self.allocator, .{ .detail = view.detail, .upgrade = view.history_upgrade, .loading = view.detail_loading, .err = view.detail_error, .id = d.original_id }, .{}) catch return;
         if (self.editor_detail_json == null or !std.mem.eql(u8, self.editor_detail_json.?, detail_json)) {
             if (self.editor_detail_json) |old| self.allocator.free(old);
             self.editor_detail_json = detail_json;
@@ -8480,9 +8806,10 @@ pub const Controller = struct {
                 const metadata = std.json.Stringify.valueAlloc(self.allocator, detail.thread, .{}) catch return;
                 defer self.allocator.free(metadata);
                 session_editor_window.showMetadata(self, metadata);
+                if (view.history_upgrade) |notice| session_editor_window.upgradeCard(self, notice);
                 if (detail.user_text) |text| session_editor_window.detailCard(self, "◉ You", text);
                 if (detail.assistant_text) |text| session_editor_window.detailCard(self, "✦ Codex", text);
-                if (detail.user_text == null and detail.assistant_text == null) session_editor_window.detailCard(self, "Latest exchange", "No messages yet");
+                if (view.history_upgrade == null and detail.user_text == null and detail.assistant_text == null) session_editor_window.detailCard(self, "Latest exchange", "No messages yet");
             } else if (view.detail_loading) {
                 self.session_history_details.?.setLabel("Loading latest exchange…");
             } else self.session_history_details.?.setLabel("Select a conversation to see its details");
@@ -8645,10 +8972,22 @@ pub const Controller = struct {
         template_status.as(gtk.Widget).setVisible(@intFromBool(view.codex_template_feedback != null));
         setLabel(self.allocator, template_status, view.codex_template_feedback orelse "") catch {};
         const provider = self.editor.model_provider.?;
+        const profile = self.editor.profile_picker.?;
+        const reasoning = self.editor.reasoning.?;
         const models = self.editor.model_picker.?;
         const catalog_render_key = std.hash.Wyhash.hash(catalog.revision, catalog.model_placeholder);
         if (self.editor.catalog_revision != catalog_render_key) {
             self.editor.catalog_revision = catalog_render_key;
+            profile.removeAll();
+            profile.append("", "No profile");
+            for (catalog.profiles) |name| self.appendSessionChoice(profile, name, name);
+            reasoning.removeAll();
+            self.appendSessionChoice(reasoning, "", catalog.original_reasoning_effort orelse "Default");
+            if (catalog.efforts.len == 0) {
+                for ([_][:0]const u8{ "minimal", "low", "medium", "high", "xhigh" }) |effort| reasoning.append(effort, effort);
+            } else {
+                for (catalog.efforts) |effort| self.appendSessionChoice(reasoning, effort, effort);
+            }
             provider.removeAll();
             provider.append("", "Server default");
             for (catalog.providers) |choice| self.appendSessionChoice(provider, choice.id, choice.label);
@@ -8658,6 +8997,8 @@ pub const Controller = struct {
             for (catalog.models) |choice| self.appendSessionChoice(models, choice.id, choice.id);
         }
         setRunChoice(self.allocator, provider, options.model_provider orelse "");
+        setRunChoice(self.allocator, profile, options.profile_name orelse "");
+        profile.as(gtk.Widget).setSensitive(@intFromBool(options.model_provider != null and !catalog.profiles_loading));
         setRunChoice(self.allocator, self.editor.reasoning.?, options.reasoning_effort orelse "");
         setRunChoice(self.allocator, self.editor.approvals.?, options.approval_policy orelse "");
         setRunChoice(self.allocator, self.editor.sandbox.?, options.sandbox orelse "");
@@ -8675,6 +9016,11 @@ pub const Controller = struct {
         setRunChoice(self.allocator, models, options.model orelse "");
         models.as(gtk.Widget).setSensitive(@intFromBool(catalog.models.len > 0 and !catalog.loading));
         const resuming = self.editor.restarting or std.mem.eql(u8, view.draft.mode, "resume");
+        const saved = resuming and !options.fork;
+        profile.as(gtk.Widget).setVisible(@intFromBool(!saved));
+        self.editor.saved_profile.?.as(gtk.Widget).setVisible(@intFromBool(saved));
+        setLabel(self.allocator, self.editor.saved_profile.?, catalog.saved_profile orelse "No profile") catch {};
+        setLabel(self.allocator, self.editor.profile_caption.?, if (saved) "Saved Profile" else "Profile") catch {};
         provider.as(gtk.Widget).setVisible(@intFromBool(!resuming or options.fork));
         self.editor.original_provider.?.as(gtk.Widget).setVisible(@intFromBool(resuming and !options.fork));
         setLabel(self.allocator, self.editor.original_provider.?, catalog.original_provider_id orelse "From the conversation") catch {};
@@ -8713,11 +9059,13 @@ pub const Controller = struct {
         workspace.setActive(@intFromBool(options.tui_workspace orelse shared_workspace orelse false));
         workspace.setLabel(if (shared_workspace != null) "Codex TUI Workspace" else "TUI Workspace follows App Server");
         workspace.as(gtk.Widget).setSensitive(@intFromBool(shared_workspace != null and view.restart_app_server and !view.restart_waiting));
-        self.editor.catalog_retry.?.as(gtk.Widget).setVisible(@intFromBool(catalog.@"error" != null));
+        const refresh_profiles = options.model_provider != null and !catalog.profiles_loading and !catalog.loading;
+        self.editor.catalog_retry.?.as(gtk.Widget).setVisible(@intFromBool(catalog.@"error" != null or refresh_profiles));
+        setButtonLabel(self.allocator, self.editor.catalog_retry.?, if (catalog.@"error" != null) "Retry" else "Refresh") catch {};
         const reset = self.editor.catalog_reset.?;
         reset.as(gtk.Widget).setVisible(@intFromBool(catalog.reset_label != null));
         if (catalog.reset_label) |button_text| setButtonLabel(self.allocator, reset, button_text) catch {};
-        setLabel(self.allocator, self.editor.catalog_status.?, catalog.@"error" orelse if (catalog.loading) "Loading models…" else "") catch {};
+        setLabel(self.allocator, self.editor.catalog_status.?, catalog.@"error" orelse if (catalog.loading) "Loading models…" else catalog.profile_status orelse "") catch {};
     }
 
     fn setRunChoice(allocator: std.mem.Allocator, combo: *gtk.ComboBoxText, value: []const u8) void {
@@ -8947,11 +9295,23 @@ pub const Controller = struct {
             const executor = self.native_executor orelse return;
             if (executor.nativeWorkspaceSnapshot() == null) return;
         }
+        const opening = expanded and !self.sessions_visible;
         self.sessions_visible = expanded;
+        if (opening) self.sessionsVisible();
         if (self.workspace_layout_changed) |changed| changed(self, preview);
         self.applySidebarLayout(expanded);
         if (self.isVisible()) self.render();
         self.host_window.refreshStationShortcutHud();
+    }
+
+    pub fn sessionsVisible(self: *Controller) void {
+        if (!self.isVisible() or !self.sessions_visible or self.active_tab != .layout) return;
+        const projection = self.model.projection() orelse return;
+        if (!projection.check_session_structure) return;
+        self.dispatch(.{ .session_editor = .{
+            .request = .{ .type = "sessions_visible" },
+            .generation = 0,
+        } });
     }
 
     pub fn collapseSessionLayout(self: *Controller) void {
@@ -9011,7 +9371,6 @@ pub const Controller = struct {
         if (tab != .inbox) self.columbus_focus_requested = false;
         const changed = self.active_tab != tab;
         self.active_tab = tab;
-        if (changed and tab == .inbox) @import("graphics_surface.zig").prepareSearchPipelines();
         self.applySidebarLayout(self.sessions_visible);
         if (changed) self.savePanelVisibility();
         self.render();
@@ -9027,10 +9386,6 @@ pub const Controller = struct {
     fn inboxToggled(_: *gtk.ToggleButton, self: *Controller) callconv(.c) void {
         if (self.rendering) return;
         self.selectTab(.inbox);
-    }
-
-    fn inboxRefreshClicked(_: *gtk.Button, self: *Controller) callconv(.c) void {
-        self.dispatch(.inbox_refresh);
     }
 
     fn inboxReplyClicked(_: *gtk.Button, context: *InboxContext) callconv(.c) void {
@@ -9493,7 +9848,8 @@ fn detachPopover(popover: ?*gtk.Popover) void {
 }
 
 fn clearList(list: *gtk.ListBox) void {
-    while (list.as(gtk.Widget).getFirstChild()) |child| list.remove(child);
+    // GtkListBox also owns the placeholder referenced by the editor. Remove rows only.
+    while (list.getRowAtIndex(0)) |row| list.remove(row.as(gtk.Widget));
 }
 
 fn setLabel(

@@ -4,19 +4,20 @@ use polar_station_runtime::services::inbox_service::{NoticeSnapshotOrigin, Notic
 impl MobileAccess {
     pub(in crate::host_runtime) fn snapshot_sink(self: &Arc<Self>) -> NoticeSnapshotSink {
         let access = Arc::downgrade(self);
-        Arc::new(move |origin| {
-            let access = access.clone();
-            Box::pin(async move {
-                if let Some(access) = access.upgrade() {
-                    let notice_id = origin.id.clone();
-                    match tokio::time::timeout(Duration::from_secs(1), access.capture_notice(origin)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(%notice_id, code = %error.code, "Station notice snapshot unavailable"),
-                        Err(_) => tracing::warn!(%notice_id, code = "capture_timeout", "Station notice snapshot timed out"),
-                    }
+        let (sender, mut pending) = tokio::sync::mpsc::channel::<NoticeSnapshotOrigin>(8);
+        tokio::spawn(async move {
+            while let Some(origin) = pending.recv().await {
+                let Some(access) = access.upgrade() else { break; };
+                // A stale screenshot can show an unrelated later turn.
+                if now_ms().saturating_sub(origin.created_at_ms as i64) > 1000 { continue; }
+                match tokio::time::timeout(Duration::from_secs(1), access.capture_notice(origin)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => tracing::warn!(code = %error.code, "Station notice snapshot unavailable"),
+                    Err(_) => tracing::warn!(code = "capture_timeout", "Station notice snapshot timed out"),
                 }
-            })
-        })
+            }
+        });
+        sender
     }
 
     pub(super) async fn capture_notice(&self, origin: NoticeSnapshotOrigin) -> Result<(), ProtocolError> {
@@ -28,7 +29,7 @@ impl MobileAccess {
     }
 
     async fn saved_notice(&self, id: &str) -> Result<Option<Vec<u8>>, ProtocolError> {
-        let store = self.snapshots.clone();
+        let store = self.stores.snapshots.clone();
         let id = id.to_owned();
         tokio::task::spawn_blocking(move || store.notice(id)).await.map_err(|_| unavailable())?
             .map_err(|_| unavailable())
@@ -113,7 +114,7 @@ impl MobileAccess {
             }
             saved_snapshot_scope(locator).map_err(|_| unavailable())
         };
-        let store = self.snapshots.clone();
+        let store = self.stores.snapshots.clone();
         let mut capture_if_empty = None;
         let data = match input {
             MobileSavedSnapshotRead::Capture { locator } => {
@@ -166,7 +167,7 @@ impl MobileAccess {
     async fn save_terminal_screen(&self, state: &AppState, locator: MobileSessionLocatorV1,
         pane: &SessionReference, notice: Option<String>) -> Result<Value, ProtocolError> {
         let backend = Backend { state: state.clone() };
-        let (columns, rows, styled) = backend.capture_mobile_snapshot(pane).await?;
+        let (columns, rows, styled) = backend.panes().capture_mobile_snapshot(pane).await?;
         let captured_at = now_ms();
         let id = polar_identity::generation::new_uuid_v7();
         let scope = saved_snapshot_scope(&locator).map_err(|_| unavailable())?;
@@ -178,7 +179,7 @@ impl MobileAccess {
             return Err(ProtocolError::new("snapshot_too_large", "The current screen exceeds the snapshot size limit", false));
         }
         let packed = polar_station_protocol::mobile_terminal_wire::pack_terminal_cache(&data).map_err(|_| unavailable())?;
-        let store = self.snapshots.clone();
+        let store = self.stores.snapshots.clone();
         tokio::task::spawn_blocking(move || store.save(id.to_string(), scope, captured_at, notice, packed))
             .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
         Ok(value)

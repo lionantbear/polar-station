@@ -331,7 +331,8 @@ impl Operation {
     pub(super) fn browse_key(self, params: &Value) -> Option<String> {
         match self {
             Self::DesktopTabs | Self::Sessions if params.get("since_cursor").is_none() => {}
-            Self::Inbox if params["before"].is_object() && params["history"].is_null() => {}
+            // Notification continuations are scope-bound and short lived.
+            // Only the validated head in inbox_notice survives a disconnect.
             _ => return None,
         }
         Some(json!([self.wire(), params]).to_string())

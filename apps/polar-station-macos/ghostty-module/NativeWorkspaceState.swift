@@ -15,6 +15,13 @@ struct PolarStationNativePane: Codable, Equatable, Sendable {
     var source: TerminalSourceV1? = nil
     var transportStatus: SessionRowProjectionV1.TransportStatus = .offline
 
+    // A live File toggle owns its return address. Keep it out of CodingKeys.
+    struct FileOrigin: Equatable, Sendable {
+        let tabID: String
+        let paneID: String
+    }
+    var fileOrigin: FileOrigin? = nil
+
     enum CodingKeys: String, CodingKey {
         case id, content, source
         case executionTargetID = "execution_target_id"
@@ -762,14 +769,28 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
                 tabs[index].mode = .focus
                 tabs[index].visualPaneIDs.insert(paneID,at:0)
             }
-            tabs[index].panes.append(PolarStationNativePane(id: paneID,
-                executionTargetID: nil, tmuxSessionID: nil, content: content))
+            var opened = PolarStationNativePane(id: paneID,
+                executionTargetID: nil, tmuxSessionID: nil, content: content)
+            if content.kind == .fileBrowser, selectedTabID == tabID, let source = terminalFocusPaneID {
+                opened.fileOrigin = .init(tabID: tabID, paneID: source)
+            }
+            tabs[index].panes.append(opened)
             selectedTabID = tabID; selectedPaneID = paneID
             if tabs[index].mode == .focus { tabs[index].mainPaneID = paneID }
         case let .removePane(id):
             guard let location = paneLocation(id)
             else { throw PolarStationNativeWorkspaceError.invalidBinding }
-            let wasSetup = tabs[location.tab].panes[location.pane].content?.kind == .toolSetup
+            let closing = tabs[location.tab].panes[location.pane]
+            if closing.content?.kind == .fileBrowser, let origin = closing.fileOrigin,
+               origin.tabID == selectedTabID, tabs[location.tab].id == origin.tabID,
+               tabs[location.tab].panes.contains(where: { $0.id == origin.paneID }) {
+                // Undo the MAIN swap before filtering the File slot out of the visual order.
+                if tabs[location.tab].mode == .focus {
+                    try promoteFocusPane(origin.paneID, in: location.tab)
+                }
+                selectedPaneID = origin.paneID
+            }
+            let wasSetup = closing.content?.kind == .toolSetup
             let wasMain = tabs[location.tab].mainPaneID == id
             tabs[location.tab].panes.remove(at: location.pane)
             repairSelectionAfterRemoval(
@@ -838,6 +859,14 @@ struct PolarStationNativeWorkspace: Codable, Equatable, Sendable {
         if tabs[tab].mode == .focus && (focusCreated || tabs[tab].mainPaneID == nil) {
             tabs[tab].mainPaneID = paneID
         }
+    }
+
+    // Selecting a compact File Pane changes the bar without promoting it.
+    var inputPaneID: String? {
+        if let selectedPaneID, selectedTab?.panes.contains(where: {
+            $0.id == selectedPaneID && $0.content?.kind == .fileBrowser
+        }) == true { return selectedPaneID }
+        return terminalFocusPaneID
     }
 
     var terminalFocusPaneID: String? {
@@ -1175,14 +1204,19 @@ struct PolarStationNativeWorkspaceCatalog: Codable, Equatable, Sendable {
         return tabs
     }
 
-    private func openSessionCounts() -> [RuntimeSessionKey: Int] {
-        var counts: [RuntimeSessionKey: Int] = [:]
+    private struct TabSession: Hashable {
+        let workspace: String
+        let tab: String
+        let session: RuntimeSessionKey
+    }
+
+    private func openSessionCounts() -> [TabSession: Int] {
+        var counts: [TabSession: Int] = [:]
         for workspace in openWorkspaces {
-            let aliases = workspace.secondaryTerminalPlacementIDs
             for tab in workspace.tabs {
                 for pane in tab.panes {
-                    guard !aliases.contains(pane.id), let identity = pane.runtimeSessionKey else { continue }
-                    counts[identity, default: 0] += 1
+                    guard let identity = pane.runtimeSessionKey else { continue }
+                    counts[TabSession(workspace: workspace.id, tab: tab.id, session: identity), default: 0] += 1
                 }
             }
         }
@@ -1493,8 +1527,11 @@ struct PolarStationNativeWorkspacePersistence {
                 for paneIndex in projected.workspaces[workspaceIndex]
                     .tabs[tabIndex].panes.indices
                 {
-                    projected.workspaces[workspaceIndex].tabs[tabIndex]
-                        .panes[paneIndex].transportStatus = .offline
+                    // Only compare the fields encoded by PolarStationNativePane.CodingKeys.
+                    var pane = projected.workspaces[workspaceIndex].tabs[tabIndex].panes[paneIndex]
+                    pane.transportStatus = .offline
+                    pane.fileOrigin = nil
+                    projected.workspaces[workspaceIndex].tabs[tabIndex].panes[paneIndex] = pane
                 }
             }
         }
@@ -1502,10 +1539,21 @@ struct PolarStationNativeWorkspacePersistence {
     }
 }
 
-enum PolarStationNativeWorkspacePersistenceError: Error, Equatable {
+enum PolarStationNativeWorkspacePersistenceError: LocalizedError, Equatable {
     case applicationSupportUnavailable
     case unsupportedSchema(UInt32)
     case readBackMismatch
+
+    var errorDescription: String? {
+        switch self {
+        case .applicationSupportUnavailable:
+            return "Polar Station could not locate the Application Support folder for the workspace layout."
+        case .unsupportedSchema(let version):
+            return "Polar Station cannot read workspace layout version \(version)."
+        case .readBackMismatch:
+            return "The saved workspace layout did not match the requested change. Polar Station kept the current window layout."
+        }
+    }
 }
 
 enum PolarStationNativeWorkspaceMutation: Equatable {
@@ -1631,7 +1679,7 @@ enum PolarStationNativeWorkspaceError: Error, Equatable, LocalizedError {
         case .workspaceChanged: "The selected Workspace changed. Choose the Session again."
         case .sessionDestinationUnavailable: "The Tab that opened Add Session is unavailable."
         case .sessionDestinationFull: "The original Tab has insufficient room for the selected Sessions."
-        case .sessionAlreadyOpen: "This Session is already open in another Pane."
+        case .sessionAlreadyOpen: "This Session is already open in this Tab."
         default: nil
         }
     }

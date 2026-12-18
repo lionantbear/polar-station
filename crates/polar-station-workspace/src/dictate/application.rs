@@ -90,7 +90,11 @@ impl<P: Ports> Application<P> {
             .unwrap_or_default();
     }
     pub fn dispatch(&mut self, mut value: Value) -> Result<Value, String> {
-        if value["type"] == "retry_open" {
+        // The backend-ready event also refreshes history. It may race the native
+        // adapter receiving the failure of the initial open.
+        if value["type"] == "retry_open" || (value["type"] == "history_open"
+            && self.open_error.is_some()
+            && self.open_request.as_ref().is_some_and(|v| v["host_managed"] == true)) {
             value = self
                 .open_request
                 .clone()
@@ -482,12 +486,23 @@ impl<P: Ports> Application<P> {
                             .map_err(|_| "Invalid Dictate state; existing data retained")
                     })
                     .transpose()?;
-                let current = saved.as_ref().and_then(|s| s.current_ref.clone());
+                let mut current = saved.as_ref().and_then(|s| s.current_ref.clone());
                 let import = managed && saved.as_ref().is_none_or(|s| s.legacy_pending);
                 let mut engine = match saved {
                     Some(s) => Engine::restore(s)?,
                     None => Engine::default(),
                 };
+                // Read settings before touching migration state. During startup the
+                // endpoint reader can exist before a backend has been selected.
+                if managed {
+                    let value = self.ports.host().ok_or("Voice Host unavailable")?
+                        .request(json!({"op":"voice_settings"}))?;
+                    if let Ok(settings) = serde_json::from_value::<polar_dictate::VoiceSettings>(value) {
+                        self.output_mode = settings.mode();
+                        self.microphone = Some(settings.microphone);
+                        self.refresh_reference_policy();
+                    }
+                }
                 if import {
                     let result = (|| -> Result<(), String> {
                         let Some(legacy) = self.ports.exchange(&original_path, None, MAX_INPUT)?
@@ -499,6 +514,10 @@ impl<P: Ports> Application<P> {
                                 "Old Dictate drafts need recovery; original file retained"
                             })?;
                         let host = self.ports.host().ok_or("Voice Host unavailable")?;
+                        let preview = snapshot.entries.iter().rev().find(|entry| {
+                            matches!(entry.phase, super::Phase::Pending | super::Phase::Review)
+                                && !entry.text.trim().is_empty()
+                        }).map(|entry| entry.operation_id.clone());
                         for entry in snapshot.entries {
                             let entry: polar_dictate::LegacyInput = serde_json::from_value(
                                 serde_json::to_value(entry).map_err(|e| e.to_string())?,
@@ -513,6 +532,7 @@ impl<P: Ports> Application<P> {
                                 return Err("Some old drafts conflict with saved edits; both versions retained for recovery".into());
                             }
                         }
+                        if current.is_none() { current = preview; }
                         Ok(())
                     })();
                     self.legacy_pending = result.is_err();
@@ -574,17 +594,6 @@ impl<P: Ports> Application<P> {
                                 }
                             }
                             self.history.update_item(item);
-                        }
-                    }
-                    if let Some(host) = self.ports.host() {
-                        if let Ok(v) = host.request(json!({"op":"voice_settings"})) {
-                            if let Ok(settings) =
-                                serde_json::from_value::<polar_dictate::VoiceSettings>(v)
-                            {
-                                self.output_mode = settings.mode();
-                                self.microphone = Some(settings.microphone);
-                                self.refresh_reference_policy();
-                            }
                         }
                     }
                 }

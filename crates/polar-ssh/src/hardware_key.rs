@@ -60,6 +60,15 @@ mod enrollment {
     pub async fn supported_hardware_key_types(
         source: HardwareKeySource,
     ) -> io::Result<Vec<HardwareKeyType>> {
+        if source == HardwareKeySource::PrivateFido2 {
+            #[cfg(target_os = "linux")]
+            return crate::private_tpm::fido_types().await;
+            #[cfg(target_os = "macos")]
+            return crate::managed::fido::supported_private_types(false).await;
+        }
+        if source == HardwareKeySource::PasswordFido2 {
+            return crate::managed::fido::supported_private_types(true).await;
+        }
         if source == HardwareKeySource::StationPrivate {
             #[cfg(target_os = "macos")]
             {
@@ -88,15 +97,17 @@ pub enum HardwareKeySource {
     #[default]
     Tpm,
     Fido2,
+    PrivateFido2,
+    PasswordFido2,
     SecureEnclave,
     StationPrivate,
 }
 
 impl HardwareKeySource {
     #[cfg(target_os = "macos")]
-    pub const LOCAL: &'static [Self] = &[Self::SecureEnclave, Self::StationPrivate, Self::Fido2];
+    pub const LOCAL: &'static [Self] = &[Self::SecureEnclave, Self::StationPrivate, Self::PrivateFido2, Self::PasswordFido2, Self::Fido2];
     #[cfg(target_os = "linux")]
-    pub const LOCAL: &'static [Self] = &[Self::Tpm, Self::StationPrivate, Self::Fido2];
+    pub const LOCAL: &'static [Self] = &[Self::Tpm, Self::StationPrivate, Self::PrivateFido2, Self::PasswordFido2, Self::Fido2];
     #[cfg(not(any(target_os = "linux",target_os = "macos")))]
     pub const LOCAL: &'static [Self] = &[Self::Tpm, Self::Fido2];
 
@@ -120,6 +131,8 @@ impl HardwareKeySource {
             Self::StationPrivate if cfg!(target_os = "macos") => "Secure Enclave · Polar SSH private",
             Self::StationPrivate => "TPM · Polar SSH private",
             Self::Tpm => "TPM · this computer",
+            Self::PrivateFido2 => "FIDO2 · System protection",
+            Self::PasswordFido2 => "FIDO2 · Password protection",
             Self::Fido2 => "FIDO2 security key",
         }
     }
@@ -127,8 +140,9 @@ impl HardwareKeySource {
     pub fn agent_source(self) -> AgentSource {
         match self {
             Self::SecureEnclave => AgentSource::SecureEnclave,
-            Self::StationPrivate => AgentSource::StationPrivate,
+            Self::StationPrivate | Self::PrivateFido2 => AgentSource::StationPrivate,
             Self::Tpm => AgentSource::Tpm,
+            Self::PasswordFido2 => AgentSource::PasswordFido2,
             Self::Fido2 => AgentSource::Fido2,
         }
     }
@@ -139,6 +153,10 @@ impl HardwareKeySource {
 pub enum HardwareKeyType {
     SecureEnclaveP384,
     StationPrivateP384,
+    PrivateFidoP256,
+    PrivateFidoEd25519,
+    PasswordFidoP256,
+    PasswordFidoEd25519,
     EcdsaP256,
     EcdsaP384,
     EcdsaP521,
@@ -146,12 +164,20 @@ pub enum HardwareKeyType {
     EcdsaSk,
     Ecdsa384Sk,
     Ed25519Sk,
+    PrivateFidoP384,
+    PasswordFidoP384,
 }
 
 impl HardwareKeyType {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 15] = [
         Self::SecureEnclaveP384,
         Self::StationPrivateP384,
+        Self::PrivateFidoP384,
+        Self::PrivateFidoP256,
+        Self::PrivateFidoEd25519,
+        Self::PasswordFidoP384,
+        Self::PasswordFidoP256,
+        Self::PasswordFidoEd25519,
         Self::EcdsaP256,
         Self::EcdsaP384,
         Self::EcdsaP521,
@@ -165,6 +191,8 @@ impl HardwareKeyType {
         match self {
             Self::SecureEnclaveP384 => HardwareKeySource::SecureEnclave,
             Self::StationPrivateP384 => HardwareKeySource::StationPrivate,
+            Self::PasswordFidoP384 | Self::PasswordFidoP256 | Self::PasswordFidoEd25519 => HardwareKeySource::PasswordFido2,
+            Self::PrivateFidoP384 | Self::PrivateFidoP256 | Self::PrivateFidoEd25519 => HardwareKeySource::PrivateFido2,
             Self::EcdsaP256 | Self::EcdsaP384 | Self::EcdsaP521 | Self::Rsa2048 => {
                 HardwareKeySource::Tpm
             }
@@ -179,9 +207,9 @@ impl HardwareKeyType {
             Self::EcdsaP384 => "ECDSA P-384",
             Self::EcdsaP521 => "ECDSA P-521",
             Self::Rsa2048 => "RSA 2048",
-            Self::EcdsaSk => "ECDSA P-256 · security key",
-            Self::Ecdsa384Sk => "ECDSA P-384 · security key",
-            Self::Ed25519Sk => "Ed25519 · security key",
+            Self::PasswordFidoP256 | Self::PrivateFidoP256 | Self::EcdsaSk => "ECDSA P-256 · security key",
+            Self::PasswordFidoP384 | Self::PrivateFidoP384 | Self::Ecdsa384Sk => "ECDSA P-384 · security key",
+            Self::PasswordFidoEd25519 | Self::PrivateFidoEd25519 | Self::Ed25519Sk => "Ed25519 · security key",
         }
     }
 }

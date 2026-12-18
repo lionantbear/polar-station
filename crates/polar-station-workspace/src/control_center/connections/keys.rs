@@ -13,7 +13,8 @@ pub struct KeySourceOption {
 pub(in crate::control_center) fn source_label(source: Option<AgentSource>) -> &'static str {
     match source {
         Some(AgentSource::SecureEnclave) => "Secure Enclave",
-        Some(AgentSource::StationPrivate) => HardwareKeySource::StationPrivate.label(),
+        Some(AgentSource::StationPrivate) => "Polar SSH · System keys",
+        Some(AgentSource::PasswordFido2) => "FIDO2 · Password protection",
         Some(AgentSource::Tpm) => "TPM · this computer",
         Some(AgentSource::Fido2) => "FIDO2 security key",
         None => "Use OpenSSH configuration",
@@ -54,6 +55,7 @@ pub(super) fn source_groups(station_ssh: bool) -> [Vec<KeySourceOption>; 2] {
     if station_ssh {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         groups[0].insert(0, option(Some(AgentSource::StationPrivate)));
+        groups[0].insert(1, option(Some(AgentSource::PasswordFido2)));
     }
     for group in &mut groups {
         group.retain(|option| accepts_key_source(station_ssh, option.source));
@@ -66,6 +68,8 @@ pub(super) struct KeyPicker {
     pub source: Option<AgentSource>,
     pub listing: KeyListing,
     pub candidate: Option<DeviceKey>,
+    pub transfer: Option<(u64, bool)>,
+    pub feedback: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -79,6 +83,11 @@ pub(super) enum KeyListing {
 }
 
 impl KeyPicker {
+    pub fn can_transfer(&self) -> bool {
+        self.source == Some(AgentSource::PasswordFido2)
+            && matches!(self.listing, KeyListing::Agent(_)) && self.transfer.is_none()
+    }
+
     pub fn keys(&self) -> &[AgentKey] {
         match &self.listing {
             KeyListing::Agent(keys) => keys,
@@ -295,6 +304,24 @@ impl ConnectionsEngine {
         }]
     }
 
+    pub(super) fn transfer_handle(&mut self, save: bool) -> Vec<ConnectionsEffect> {
+        if self.pending.is_some() || !self.station_ssh_draft() { return vec![]; }
+        let Some(draft) = &mut self.draft else { return vec![] };
+        let KeyEditor::Choose(picker) = &mut draft.key_editor else { return vec![] };
+        if !picker.can_transfer() || draft.preparation.is_pending() { return vec![]; }
+        let token = self.next_token + 1;
+        let effect = if save {
+            let Some(identity) = picker.candidate.clone().filter(|key| picker.keys().iter().any(|k| k.identity == *key)) else { return vec![] };
+            ConnectionsEffect::SaveFidoHandle {token, identity}
+        } else {
+            ConnectionsEffect::RestoreFidoHandle {token}
+        };
+        self.next_token = token;
+        picker.transfer = Some((token,save));
+        picker.feedback = Some("Choose a file and enter the key password…".into());
+        vec![effect]
+    }
+
     pub(super) fn keys_result(&mut self, token: u64, keys: Vec<AgentKey>, error: Option<String>) {
         let Some(draft) = &mut self.draft else { return };
         let created_result = draft.key_editor.creation_mut().and_then(|creation| {
@@ -309,7 +336,7 @@ impl ConnectionsEngine {
                 self.bind_key(Some(record.identity.clone()), Some(record));
                 self.message = Some("SSH key created and selected.".into());
             } else {
-                creation.attempt = if key.kind == HardwareKeyType::StationPrivateP384 {
+                creation.attempt = if key.kind.source().agent_source().requires_station_ssh() {
                     CreationAttempt::Editing
                 } else {
                     CreationAttempt::ReadFailed(key)
@@ -342,7 +369,16 @@ impl ConnectionsEngine {
             return;
         }
         let Some(picker) = draft.key_editor.pending_picker() else { return };
-        if picker.source.is_none()
+        if let Some((current, save)) = picker.transfer {
+            if current != token { return; }
+            picker.transfer = None;
+            if let Some(error) = error {
+                picker.feedback = Some(error);
+                return;
+            }
+            picker.feedback = Some(if save { "Encrypted copy saved." } else { "Handle restored. Select a key to use it." }.into());
+            if !save { picker.candidate = None; }
+        } else if picker.source.is_none()
             || !matches!(picker.listing, KeyListing::Loading(current) if current == token) {
             return;
         }
@@ -357,6 +393,8 @@ impl ConnectionsEngine {
     pub(super) fn select_key_candidate(&mut self, key: &DeviceKey) {
         let Some(draft) = &mut self.draft else { return };
         let KeyEditor::Choose(picker) = &mut draft.key_editor else { return };
+        if picker.transfer.is_some() { return; }
+        picker.feedback = None;
         picker.candidate = picker.keys().iter()
             .find(|entry| entry.identity.same_key(key)).map(|entry| entry.identity.clone());
     }
@@ -364,6 +402,7 @@ impl ConnectionsEngine {
     pub(super) fn confirm_key_choice(&mut self) {
         let Some(draft) = &self.draft else { return };
         let Some(picker) = draft.key_editor.picker() else { return };
+        if picker.transfer.is_some() { return; }
         if picker.source.is_none() {
             self.bind_key(None, None);
         } else if let Some(mut key) = picker.candidate.clone() {
@@ -528,9 +567,14 @@ impl ConnectionsEngine {
         form.message = error.or_else(|| form.options.is_empty().then(|| "This device reports no supported SSH key types.".into()));
         if !form.options.is_empty() {
             form.authorization = Some(match form.source {
-                HardwareKeySource::Fido2 => "Touch the security key",
+                HardwareKeySource::PasswordFido2 | HardwareKeySource::PrivateFido2 | HardwareKeySource::Fido2 => "Touch the security key",
                 _ => "Automatic",
             }.into());
+        }
+        if form.message.is_none() && form.options.iter().any(|option| matches!(
+            option.kind, HardwareKeyType::PrivateFidoP384 | HardwareKeyType::PasswordFidoP384
+        )) {
+            form.message = Some("Server support unverified. Test the connection before relying on FIDO2 P-384.".into());
         }
         if form.message.is_none() && form.source == HardwareKeySource::Tpm {
             form.message = Some("Choose the strongest key type the destination supports.".into());
@@ -551,8 +595,12 @@ impl ConnectionsEngine {
             return vec![];
         }
         self.next_token += 1;
-        if key.kind == HardwareKeyType::StationPrivateP384 {
-            form.message = Some("Creating the private key…".into());
+        if key.kind.source().agent_source().requires_station_ssh() {
+            form.message = Some(if form.source == HardwareKeySource::PasswordFido2 {
+                "Choose a local password, then follow the instructions on your key."
+            } else if form.source == HardwareKeySource::PrivateFido2 {
+                "Follow the instructions on your security key…"
+            } else { "Creating the private key…" }.into());
             creation.attempt = CreationAttempt::Reading { token: self.next_token, key: key.clone() };
             return vec![ConnectionsEffect::CreatePrivateKey { token: self.next_token, key }];
         }

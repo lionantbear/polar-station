@@ -8,6 +8,9 @@ pub const MAX_PROMPT_BYTES:usize=8192;
 pub const SAMPLE_TTL_MS:u64=7*24*60*60*1000;
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Refinement {
+    /// Opaque editing profile and generation. None denotes the original account.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub editor:Option<(String,u64)>,
     pub original:String,
     pub refined:String,
     pub english:bool,
@@ -41,6 +44,8 @@ impl Replacement {
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Rule {
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub editor:Option<(String,u64)>,
     pub replacement:Replacement,
     pub english:bool,
     pub projects:BTreeSet<String>,
@@ -58,13 +63,16 @@ pub struct Preferences {
 }
 impl Preferences {
     pub fn reference(&self,project:Option<&str>,english:bool)->Vec<Replacement>{
+        self.reference_for(project,english,None)
+    }
+    pub fn reference_for(&self,project:Option<&str>,english:bool,editor:Option<&(String,u64)>)->Vec<Replacement>{
         if self.disabled{return vec![]}
         let mut selected=Vec::new();let mut bytes=0;
         // Project evidence wins over global evidence for the same source token.
         for local in [true,false] {
             for rule in &self.rules {
                 let exact=project.is_some_and(|p|rule.projects.contains(p));
-                if rule.retired||rule.english!=english||exact!=local||(!exact&&rule.projects.len()<2)
+                if rule.editor.as_ref()!=editor||rule.retired||rule.english!=english||exact!=local||(!exact&&rule.projects.len()<2)
                     ||selected.iter().any(|r:&Replacement|r.from==rule.replacement.from){continue}
                 let size=serde_json::to_vec(&rule.replacement).map_or(MAX_PROMPT_BYTES+1,|v|v.len());
                 if bytes+size>MAX_PROMPT_BYTES{continue}bytes+=size;selected.push(rule.replacement.clone());
@@ -77,7 +85,7 @@ impl Preferences {
         if self.disabled || now_ms.saturating_sub(sample.created_at_ms)>SAMPLE_TTL_MS || self.processed.contains_key(&sample.intent){return Ok(false)}
         let project=sample.refinement.project.as_deref().ok_or("Project unavailable")?;
         for rule in &mut self.rules {
-            if !rule.retired && rule.english==sample.refinement.english && (rule.projects.contains(project)||rule.projects.len()>=2)
+            if rule.editor==sample.refinement.editor && !rule.retired && rule.english==sample.refinement.english && (rule.projects.contains(project)||rule.projects.len()>=2)
                 && sample.refinement.original.contains(&rule.replacement.from)
                 && sample.refinement.refined.contains(&rule.replacement.to)
                 && !sample.refinement.original.contains(&rule.replacement.to)
@@ -88,17 +96,17 @@ impl Preferences {
         }
         for replacement in candidates.into_iter().take(8) {
             if !replacement.valid() || !sample.refinement.refined.contains(&replacement.from) || !sample.final_text.contains(&replacement.to){continue}
-            if let Some(existing)=self.rules.iter_mut().find(|r|r.english==sample.refinement.english&&r.replacement==replacement){
+            if let Some(existing)=self.rules.iter_mut().find(|r|r.editor==sample.refinement.editor&&r.english==sample.refinement.english&&r.replacement==replacement){
                 if !existing.retired && existing.projects.len()<2{existing.projects.insert(project.into());}
                 continue;
             }
             if self.rules.len()>=1024 || self.rules.iter().filter(|r|!r.retired&&r.projects.contains(project)).count()>=MAX_RULES{continue}
-            self.rules.push(Rule{replacement,english:sample.refinement.english,projects:BTreeSet::from([project.into()]),retired:false,reason:"Confirmed correction in successfully sent draft".into()});
+            self.rules.push(Rule{editor:sample.refinement.editor.clone(),replacement,english:sample.refinement.english,projects:BTreeSet::from([project.into()]),retired:false,reason:"Confirmed correction in successfully sent draft".into()});
         }
         // Promotion cannot grow the global prompt without bound.
         let mut globals=0;
         for rule in &mut self.rules {
-            if !rule.retired&&rule.projects.len()>=2 {globals+=1;if globals>MAX_RULES{rule.retired=true;rule.reason="Global preference limit reached".into();}}
+            if rule.editor==sample.refinement.editor&&!rule.retired&&rule.projects.len()>=2 {globals+=1;if globals>MAX_RULES{rule.retired=true;rule.reason="Global preference limit reached".into();}}
         }
         self.processed.insert(sample.intent.clone(),sample.created_at_ms);
         self.processed.retain(|_,t|now_ms.saturating_sub(*t)<=SAMPLE_TTL_MS);

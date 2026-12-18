@@ -88,3 +88,53 @@ fn row(label: &'static str, value: &str) -> Row {
         value: value.into(),
     }
 }
+
+#[derive(Serialize)]
+pub struct LifetimeView {
+    running: bool,
+    detail: String,
+    impact: &'static str,
+    enabled: bool,
+    follow: bool,
+    status: &'static str,
+    scope: &'static str,
+    heading: &'static str,
+    background: &'static str,
+    background_detail: &'static str,
+    default_label: &'static str,
+    app: &'static str,
+    app_detail: &'static str,
+    note: &'static str,
+    warning: &'static str,
+    apply: &'static str,
+    cancel: &'static str,
+    advanced: &'static str,
+    switch: &'static str,
+    error: String,
+}
+
+pub fn lifetime(managed: bool, running: bool, paused: bool, pid: Option<u32>, result: std::io::Result<bool>) -> LifetimeView {
+    let enabled = managed && result.is_ok();
+    let (follow,error) = match result {
+        Ok(saved) => (saved,String::new()),
+        Err(e) => (false, format!("Could not update Host settings. {e}")),
+    };
+    LifetimeView {
+        enabled, follow, running,
+        detail: if running { pid.map(|p|format!("PID {p}")).unwrap_or_default() }
+            else if paused { "Paused until you select Start Host. Reopening the app won’t start it.".into() }
+            else { String::new() },
+        impact:"This affects all workspaces on this computer. SSH and mobile clients will disconnect. Telegram replies and notifications will pause. Your tmux sessions will keep running.",
+        status: if !managed {"Managed externally"} else if running {"Running"} else {"Stopped"},
+        scope:"This computer · All workspaces",
+        heading:"When to run",
+        background:"Keep running in background",
+        background_detail:"Starts at sign-in. SSH stays connected when you quit Polar Station.",
+        default_label:"Default",
+        app:"Only while the app is open",
+        app_detail:"Starts with Polar Station. Quitting the app stops the Host and disconnects SSH.",
+        note:"Your tmux sessions keep running in either mode.",
+        warning:"After Apply, the Host will stop the next time you quit. No connections will close now.",
+        apply:"Apply", cancel:"Cancel", advanced:"Advanced", switch:"Switch backend…", error
+    }
+}

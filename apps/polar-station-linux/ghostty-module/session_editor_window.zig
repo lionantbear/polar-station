@@ -10,6 +10,8 @@ const preferences = @import("control_center/width_preferences.zig");
 const directory_browser = @import("session_directory_window.zig");
 
 pub const State = struct {
+    recovery_menu: ?*gtk.MenuButton = null,
+    recovery_body: ?*gtk.Box = null,
     prepare_tools:?*gtk.Button=null,
     start_server:?*gtk.Button=null,
     normal_scope: ?*gtk.Box = null,
@@ -19,6 +21,7 @@ pub const State = struct {
     restarting: bool = false,
     conversation_stamp: ?u64 = null,
     history_mode: ?bool = null,
+    upgrade_slot: ?*gtk.Box = null,
     detail_cards: ?*gtk.Box = null,
     detail_path: ?*gtk.Label = null,
     detail_status: ?*gtk.Label = null,
@@ -51,6 +54,9 @@ pub const State = struct {
     before_fork_options: bool = false,
     forking: bool = false,
     catalog_revision: ?u64 = null,
+    profile_picker: ?*gtk.ComboBoxText = null,
+    saved_profile: ?*gtk.Label = null,
+    profile_caption: ?*gtk.Label = null,
     model_provider: ?*gtk.ComboBoxText = null,
     model_provider_row: ?*gtk.Box = null,
     original_provider: ?*gtk.Label = null,
@@ -219,6 +225,14 @@ pub fn create(comptime C: type, self: *C) void {
     const machine = gtk.DropDown.new(null, null);
     machine.as(gtk.Widget).setSizeRequest(145, -1);
     scope.append(machine.as(gtk.Widget));
+    const recovery = gtk.Box.new(.vertical, 8);
+    self.editor.recovery_body = recovery;
+    const recover_scroll = gtk.ScrolledWindow.new();
+    recover_scroll.setChild(recovery.as(gtk.Widget));
+    recover_scroll.as(gtk.Widget).setSizeRequest(480, 390);
+    const recover_menu = menu("Recover…", recover_scroll.as(gtk.Widget));
+    self.editor.recovery_menu = recover_menu;
+    scope.append(recover_menu.as(gtk.Widget));
     const prepare=gtk.Button.newWithLabel("Prepare tools");prepare.as(gtk.Widget).setVisible(0);
     self.editor.prepare_tools=prepare;scope.append(prepare.as(gtk.Widget));
     _=gtk.Button.signals.clicked.connect(prepare,*C,C.prepareToolsClicked,self,.{});
@@ -323,6 +337,10 @@ pub fn create(comptime C: type, self: *C) void {
     detail_status.as(gtk.Widget).addCssClass("accent");
     title_line.append(detail_status.as(gtk.Widget));
     detail_body.append(title_line.as(gtk.Widget));
+    const upgrade_slot = gtk.Box.new(.vertical, 0);
+    upgrade_slot.as(gtk.Widget).setVisible(0);
+    detail_body.append(upgrade_slot.as(gtk.Widget));
+    self.editor.upgrade_slot = upgrade_slot;
     const detail_path = label("");
     detail_path.setEllipsize(.middle); detail_path.setSelectable(1);
     detail_path.setMaxWidthChars(1); detail_path.as(gtk.Widget).setHexpand(1);
@@ -334,10 +352,10 @@ pub fn create(comptime C: type, self: *C) void {
     _ = gtk.Button.signals.clicked.connect(copy_path, *gtk.Label, copyDirectory, detail_path, .{});
     path_line.append(copy_path.as(gtk.Widget));
     detail_body.append(path_line.as(gtk.Widget));
-    const meta_line = gtk.Box.new(.horizontal, 12);
     const detail_time = label("");
-    detail_time.as(gtk.Widget).setHexpand(1);
-    meta_line.append(detail_time.as(gtk.Widget));
+    detail_body.append(detail_time.as(gtk.Widget));
+    const meta_line = gtk.Box.new(.horizontal, 8);
+    meta_line.append(label("Thread ID").as(gtk.Widget));
     self.editor.detail_path = detail_path;
     self.editor.detail_status = detail_status;
     self.editor.detail_time = detail_time;
@@ -345,6 +363,13 @@ pub fn create(comptime C: type, self: *C) void {
     copy_id.as(gtk.Widget).setHalign(.start);
     copy_id.as(gtk.Widget).setSensitive(0);
     const detail_identity = label("");
+    detail_identity.setSelectable(1);
+    detail_identity.setWrap(1);
+    detail_identity.setWrapMode(.char);
+    detail_identity.setMaxWidthChars(1);
+    detail_identity.as(gtk.Widget).setHexpand(1);
+    detail_identity.as(gtk.Widget).addCssClass("monospace");
+    detail_identity.as(gtk.Widget).addCssClass("caption");
     self.editor.detail_identity = detail_identity;
     meta_line.append(detail_identity.as(gtk.Widget));
     meta_line.append(copy_id.as(gtk.Widget));
@@ -523,9 +548,35 @@ pub fn create(comptime C: type, self: *C) void {
     provider_value.append(original_provider.as(gtk.Widget));
     const provider_row = labelled(label("Model provider"), provider_value.as(gtk.Widget));
     provider_row.as(gtk.Widget).setSizeRequest(154, -1);
-    const model_row = gtk.Box.new(.horizontal, 14);
-    model_row.append(provider_row.as(gtk.Widget));
-    model_row.append(labelled(label("Model"), model_picker.as(gtk.Widget)).as(gtk.Widget));
+    const profile = gtk.ComboBoxText.new();
+    const profile_value = gtk.Box.new(.vertical, 0);
+    const saved_profile = label("");
+    const profile_caption = label("Profile");
+    profile_value.append(profile.as(gtk.Widget));
+    profile_value.append(saved_profile.as(gtk.Widget));
+    self.editor.profile_picker = profile;
+    self.editor.saved_profile = saved_profile;
+    self.editor.profile_caption = profile_caption;
+    const model_row = gtk.FlowBox.new();
+    model_row.setSelectionMode(.none);
+    model_row.setMinChildrenPerLine(1);
+    model_row.setMaxChildrenPerLine(2);
+    model_row.setHomogeneous(1);
+    model_row.setColumnSpacing(14);
+    model_row.setRowSpacing(8);
+    const identity_fields = gtk.Box.new(.horizontal, 14);
+    identity_fields.setHomogeneous(1);
+    identity_fields.append(provider_row.as(gtk.Widget));
+    identity_fields.append(labelled(profile_caption, profile_value.as(gtk.Widget)).as(gtk.Widget));
+    const model_choices = gtk.Box.new(.horizontal, 14);
+    model_choices.setHomogeneous(1);
+    model_choices.append(labelled(label("Model"), model_picker.as(gtk.Widget)).as(gtk.Widget));
+    model_choices.append(labelled(label("Reasoning"), reasoning.as(gtk.Widget)).as(gtk.Widget));
+    for ([_]*gtk.Box{ identity_fields, model_choices }) |pair| {
+        pair.as(gtk.Widget).setSizeRequest(356, -1);
+        pair.as(gtk.Widget).setHexpand(1);
+        model_row.insert(pair.as(gtk.Widget), -1);
+    }
     const model_fields = gtk.Box.new(.vertical, 7);
     model_fields.append(model_row.as(gtk.Widget));
     model_fields.append(catalog_row.as(gtk.Widget));
@@ -533,10 +584,9 @@ pub fn create(comptime C: type, self: *C) void {
     advanced_grid.setColumnSpacing(12);
     advanced_grid.setRowSpacing(8);
     advanced_grid.setColumnHomogeneous(1);
-    advanced_grid.attach(labelled(label("Reasoning"), reasoning.as(gtk.Widget)).as(gtk.Widget), 0, 0, 1, 1);
-    advanced_grid.attach(labelled(label("Approvals"), approvals.as(gtk.Widget)).as(gtk.Widget), 1, 0, 1, 1);
-    advanced_grid.attach(labelled(label("Sandbox"), sandbox.as(gtk.Widget)).as(gtk.Widget), 0, 1, 1, 1);
-    advanced_grid.attach(labelled(label("Context window"), context_window.as(gtk.Widget)).as(gtk.Widget), 1, 1, 1, 1);
+    advanced_grid.attach(labelled(label("Approvals"), approvals.as(gtk.Widget)).as(gtk.Widget), 0, 0, 1, 1);
+    advanced_grid.attach(labelled(label("Sandbox"), sandbox.as(gtk.Widget)).as(gtk.Widget), 1, 0, 1, 1);
+    advanced_grid.attach(labelled(label("Context window"), context_window.as(gtk.Widget)).as(gtk.Widget), 0, 1, 2, 1);
     advanced_body.append(advanced_grid.as(gtk.Widget));
     advanced_body.append(workspace.as(gtk.Widget));
     self.editor.model_provider = provider;
@@ -727,7 +777,7 @@ pub fn create(comptime C: type, self: *C) void {
     _ = gtk.Entry.signals.activate.connect(search, *C, C.historySearchActivated, self, .{});
     inline for (.{ archived, subagents }) |value| _ = gtk.CheckButton.signals.toggled.connect(value, *C, C.historyFilterChanged, self, .{});
     inline for (.{ local_cli, yolo, auto_restart }) |value| _ = gtk.CheckButton.signals.toggled.connect(value, *C, C.sessionCreateLocalCLIChanged, self, .{});
-    inline for (.{ provider, model_picker, reasoning, approvals, sandbox }) |value| _ = gtk.ComboBox.signals.changed.connect(value.as(gtk.ComboBox), *C, C.sessionRunChoiceChanged, self, .{});
+    inline for (.{ provider, profile, model_picker, reasoning, approvals, sandbox }) |value| _ = gtk.ComboBox.signals.changed.connect(value.as(gtk.ComboBox), *C, C.sessionRunChoiceChanged, self, .{});
     _ = gtk.Editable.signals.changed.connect(context_window.as(gtk.Editable), *C, C.sessionCreateChanged, self, .{});
     _ = gtk.CheckButton.signals.toggled.connect(workspace, *C, C.sessionWorkspaceChanged, self, .{});
     clicked(C, catalog_retry, C.sessionCatalogRetry, self);
@@ -787,7 +837,7 @@ pub fn resize(self: anytype, history: bool, _: bool) void {
     if (self.editor.preferences_store) |*store| if (store.editorMaximized()) { self.session_create_window.?.as(gtk.Window).maximize(); };
 }
 
-pub fn appendThread(self: anytype, thread: anytype, terminals: anytype, placement: u64) void {
+pub fn appendThread(self: anytype, thread: anytype, legacy_label: ?[]const u8, terminals: anytype, placement: u64) void {
     const allocator = self.allocator;
     const metadata_json = std.json.Stringify.valueAlloc(allocator, .{ thread, terminals, placement }, .{}) catch return;
     defer allocator.free(metadata_json);
@@ -823,6 +873,16 @@ pub fn appendThread(self: anytype, thread: anytype, terminals: anytype, placemen
     title.as(gtk.Widget).setSizeRequest(-1, 28);
     content.as(gtk.Widget).addCssClass("card");
     content.append(title.as(gtk.Widget));
+    if (std.mem.eql(u8, thread.history_mode orelse "", "legacy")) {
+        if (legacy_label) |text| {
+            const badge_text = allocator.dupeSentinel(u8, text, 0) catch return;
+            defer allocator.free(badge_text);
+            const badge = label(badge_text);
+            badge.as(gtk.Widget).addCssClass("warning");
+            badge.as(gtk.Widget).addCssClass("caption");
+            content.append(badge.as(gtk.Widget));
+        }
+    }
     const date = glib.DateTime.newFromUnixLocal(thread.recency_at orelse thread.updated_at);
     defer if (date) |v| v.unref();
     const time = if (date) |v| v.format("%m-%d %H:%M") else null;
@@ -895,6 +955,49 @@ pub fn showHistoryOptions(self: anytype, history: bool) void {
     self.session_editor_scroll.?.as(gtk.Widget).setVisible(@intFromBool(!history));
 }
 
+pub fn upgradeCard(self: anytype, notice: anytype) void {
+    const card = gtk.Box.new(.vertical, 8);
+    card.as(gtk.Widget).addCssClass("card");
+    const owned_title = self.allocator.dupeSentinel(u8, notice.title, 0) catch return;
+    defer self.allocator.free(owned_title);
+    const heading = label(owned_title);
+    heading.setWrap(1);
+    heading.as(gtk.Widget).addCssClass("heading");
+    heading.as(gtk.Widget).addCssClass(if (std.mem.eql(u8, notice.state, "success")) "success" else if (std.mem.eql(u8, notice.state, "pending")) "accent" else if (std.mem.eql(u8, notice.state, "failed") or std.mem.eql(u8, notice.state, "unknown")) "error" else "warning");
+    const header = gtk.Box.new(.horizontal, 8);
+    margins(header.as(gtk.Widget), 8);
+    header.as(gtk.Widget).setMarginBottom(0);
+    heading.as(gtk.Widget).setHexpand(1);
+    header.append(heading.as(gtk.Widget));
+    card.append(header.as(gtk.Widget));
+    const message = self.allocator.dupeSentinel(u8, notice.message, 0) catch return;
+    defer self.allocator.free(message);
+    const body = label(message);
+    body.setWrap(1);
+    body.setWrapMode(.word_char);
+    margins(body.as(gtk.Widget), 8);
+    body.as(gtk.Widget).setMarginTop(0);
+    card.append(body.as(gtk.Widget));
+    if (notice.action) |action| {
+        const caption = self.allocator.dupeSentinel(u8, action, 0) catch return;
+        defer self.allocator.free(caption);
+        const control = button(caption);
+        control.as(gtk.Widget).setValign(.center);
+        const tooltip = self.allocator.dupeSentinel(u8, notice.accessibility, 0) catch return;
+        defer self.allocator.free(tooltip);
+        control.as(gtk.Widget).setTooltipText(tooltip);
+        if (notice.check_only) {
+            clicked(@TypeOf(self.*), control, @TypeOf(self.*).historyDetailRetryClicked, self);
+        } else {
+            clicked(@TypeOf(self.*), control, @TypeOf(self.*).historyUpgradeClicked, self);
+        }
+        header.append(control.as(gtk.Widget));
+    }
+    const slot = self.editor.upgrade_slot orelse return;
+    slot.append(card.as(gtk.Widget));
+    slot.as(gtk.Widget).setVisible(1);
+}
+
 pub fn detailCard(self: anytype, title: [:0]const u8, text: []const u8) void {
     const card = gtk.Box.new(.vertical, 8);
     card.as(gtk.Widget).addCssClass("card");
@@ -919,6 +1022,10 @@ pub fn detailCard(self: anytype, title: [:0]const u8, text: []const u8) void {
 }
 pub fn clearDetails(self: anytype) void {
     if (self.editor.detail_retry) |retry| retry.as(gtk.Widget).setVisible(0);
+    if (self.editor.upgrade_slot) |slot| {
+        while (slot.as(gtk.Widget).getFirstChild()) |child| slot.remove(child);
+        slot.as(gtk.Widget).setVisible(0);
+    }
     const cards = self.editor.detail_cards orelse return;
     while (cards.as(gtk.Widget).getFirstChild()) |child| cards.remove(child);
 }
@@ -943,13 +1050,6 @@ pub fn showMetadata(self: anytype, json: []const u8) void {
     const time = if (date) |v| v.format(if (value.recency_at != null) "Last activity %Y-%m-%d %H:%M" else "Updated %Y-%m-%d %H:%M") else null;
     defer if (time) |v| glib.free(v);
     self.editor.detail_time.?.setLabel(if (time) |v| v else "Unknown update time");
-    const identity = self.allocator.dupeSentinel(u8, value.thread_id, 0) catch return;
-    defer self.allocator.free(identity);
-    self.session_history_copy.?.as(gtk.Widget).setTooltipText(identity);
-    const short = self.allocator.dupeSentinel(u8, value.thread_id[0..@min(8, value.thread_id.len)], 0) catch return;
-    defer self.allocator.free(short);
-    self.editor.detail_identity.?.setLabel(short);
-    self.editor.detail_identity.?.as(gtk.Widget).setTooltipText(identity);
     clearDetails(self);
     if (value.preview) |preview| if (!std.mem.eql(u8, preview, value.display_name) and preview.len > 0) detailCard(self, "Opening preview", preview);
 }
@@ -981,8 +1081,7 @@ fn commandEntryChanged(value: *gtk.Editable, buffer: *gtk.TextBuffer) callconv(.
 
 pub fn resetDetails(self: anytype) void {
     clearDetails(self);
-    inline for (.{self.editor.detail_path, self.editor.detail_status, self.editor.detail_time, self.editor.detail_identity}) |value| {
+    inline for (.{self.editor.detail_path, self.editor.detail_status, self.editor.detail_time}) |value| {
         if (value) |field_label| field_label.setLabel("");
     }
-    if (self.session_history_copy) |copy| copy.as(gtk.Widget).setTooltipText(null);
 }

@@ -1,6 +1,7 @@
 //! Receipt and authorization owner for the Messages capability embedded in Host.
 use crate::host_identity::CredentialStore;
-use polar_station_settings::{ImessageSenderSettingsV1, SettingsRepository, UpdateError};
+use polar_station_settings::ImessageSenderSettingsV1;
+use polar_station_store_sqlite::{SettingsRepository, UpdateError};
 use polar_station_store_sqlite::{ImessageReceiptRow, SqliteCodexStore};
 use polar_station_protocol::{
     NotificationCommandV1, NotificationReceiptStatusV1, NotificationReceiptV1,

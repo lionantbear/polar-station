@@ -417,7 +417,12 @@ impl MobileCache {
         let Some((value, time)) = row else {
             return Ok(serde_json::json!({"items": [], "updated_at_ms": 0}));
         };
-        let items = Self::inbox_items(host, serde_json::from_str(&value)?)?;
+        let mut items = Self::inbox_items(host, serde_json::from_str(&value)?)?;
+        let now = now_ms().max(0) as u64;
+        if let Some(rows) = items.as_array_mut() {
+            rows.retain(|row| row["created_at_ms"].as_u64().is_some_and(|stamp|
+                stamp.saturating_add(polar_station_protocol::mobile_wire::NOTICE_RETENTION_MS) > now));
+        }
         Ok(serde_json::json!({"items": items, "updated_at_ms": time}))
     }
 
@@ -433,6 +438,7 @@ impl MobileCache {
     }
 
     pub fn apply_inbox(&self, host: &str, page: MobileInboxPageV1) -> Result<Value> {
+        ensure!(serde_json::to_vec(&page)?.len() <= 32 * 1024, "Station notification page exceeds budget");
         ensure!(page.items.len() <= MOBILE_INBOX_PAGE_SIZE && page.removed.len() <= MOBILE_INBOX_PAGE_SIZE, "Invalid Station notifications");
         for item in &page.items {
             ensure!(item.id.split_once('/').is_some_and(|(owner, id)| owner == host && !id.is_empty()),
@@ -452,8 +458,9 @@ impl MobileCache {
         };
         rows.retain(|row| !page.removed.contains(&row.id) && !page.items.iter().any(|item| item.id == row.id));
         rows.extend(page.items);
-        rows.sort_by(|left, right|
-            (right.created_at_ms, right.id.as_str()).cmp(&(left.created_at_ms, left.id.as_str())));
+        // The Host owns ordering. A no-change response preserves the cached
+        // order, including mixed sources with identical timestamps.
+        if !page.replace { rows.sort_by_key(|row| std::cmp::Reverse(row.created_at_ms)); }
         let view = serde_json::json!({"items":rows,"next":page.next,"cursor":cursor});
         let data = serde_json::to_string(&view)?;
         ensure!(rows.len() <= MOBILE_INBOX_PAGE_SIZE && data.len() <= 32 * 1024, "Station notifications exceed cache limit");

@@ -76,6 +76,14 @@ pub(crate) async fn open<H: client::Handler + 'static>(
                 }
             }
         }
+        // Advertise the terminal encoding without forwarding arbitrary local
+        // environment values. AcceptEnv is optional, so request no replies.
+        for name in ["LANG", "LC_CTYPE"] {
+            channel
+                .set_env(false, name, "C.UTF-8")
+                .await
+                .map_err(io::Error::other)?;
+        }
         // The worker also treats a rejected exec request as a terminal error.
         // It handles output that arrives immediately after the acknowledgement.
         channel
@@ -147,3 +155,5 @@ async fn pump(
 mod openssh;
 
 pub(crate) use openssh::open_on_master;
+
+

@@ -9,7 +9,9 @@ publish = false
 default = ["desktop"]
 desktop = ["dep:polar-dictate", "dep:polar-local-access-contract", "dep:polar-local-access-runtime", "dep:polar-runtime-paths", "dep:polar-tmux-types", "dep:tempfile", "dep:tracing", "dep:async-trait"]
 desktop-pairing = ["desktop", "dep:qrcode", "polar-station-protocol/mobile-pairing"]
+pairing-frames = ["polar-station-protocol/mobile-pairing"]
 station-mobile = [
+    "pairing-frames",
     "dep:polar-connect-race",
     "dep:polar-edge-presentation",
     "dep:polar-pki",
@@ -20,7 +22,6 @@ station-mobile = [
     "dep:tokio-tungstenite",
     "dep:uuid",
     "dep:zeroize",
-    "polar-station-protocol/mobile-pairing",
     "polar-station-protocol/mobile-terminal",
 ]
 

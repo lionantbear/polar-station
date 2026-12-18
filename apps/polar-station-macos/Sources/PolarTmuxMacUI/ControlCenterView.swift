@@ -130,7 +130,6 @@ public struct ControlCenterView: View {
     public let presentation: ControlCenterBodyPresentation
     public let backendAvailability: PolarStationBackendAvailability
     public let liveSessions: [PolarTmuxSessionProjection]
-    public let inboxOverview: InboxOverviewV1?
     public let inboxMessages: [InboxMessageProjectionV1]?
     private let inboxLoading: Bool
     private let inboxError: String?
@@ -152,6 +151,7 @@ public struct ControlCenterView: View {
     public let openColumbusExplorer: ColumbusExplorer?
     public let columbusActions: ColumbusResultActions?
     public let searchColumbus: ColumbusSearch?
+    public let newChat: (() -> Void)?
     public let requestCodex: CodexRequestHandler?
     public let columbusRevision: UInt64
     public let codexStateRevision: UInt64
@@ -177,7 +177,6 @@ public struct ControlCenterView: View {
         backendAvailability: PolarStationBackendAvailability = .starting,
         liveSessions: [PolarTmuxSessionProjection] = [],
         inboxMessages: [InboxMessageProjectionV1]? = nil,
-        inboxOverview: InboxOverviewV1? = nil,
         inboxLoading: Bool = false,
         inboxError: String? = nil,
         submitInboxReply: @escaping @MainActor (InboxMessageProjectionV1, String) -> Void = { _, _ in },
@@ -195,6 +194,7 @@ public struct ControlCenterView: View {
             @escaping @MainActor (String?) -> Void
         ) -> Void)? = nil,
         applicationShortcuts: ApplicationShortcutCommandState = .init(),
+        newChat: (() -> Void)? = nil,
         requestCodex: CodexRequestHandler? = nil,
         searchColumbus: ColumbusSearch? = nil,
         columbusActions: ColumbusResultActions? = nil,
@@ -222,7 +222,6 @@ public struct ControlCenterView: View {
         self.presentation = presentation
         self.backendAvailability = backendAvailability
         self.liveSessions = liveSessions
-        self.inboxOverview = inboxOverview
         self.inboxMessages = inboxMessages
         self.inboxLoading = inboxLoading
         self.inboxError = inboxError
@@ -245,6 +244,7 @@ public struct ControlCenterView: View {
         self.openColumbusExplorer = openColumbusExplorer
         self.columbusActions = columbusActions
         self.searchColumbus = searchColumbus
+        self.newChat = newChat
         self.requestCodex = requestCodex
         self.columbusRevision = columbusRevision
         self.codexStateRevision = codexStateRevision
@@ -255,6 +255,11 @@ public struct ControlCenterView: View {
         return VStack(spacing: 0) {
             HStack {
                 Text("Layout").font(.headline).lineLimit(1)
+                if let newChat {
+                    Button(action: newChat) { Image(systemName: "bubble.left.and.text.bubble.right") }
+                        .accessibilityLabel("New Chat")
+                        .help("New Chat (⌘⌥P)")
+                }
                 if requestCodex != nil {
                     Button { codexBrowserOpen = true } label: { Image(systemName: "bubble.left.and.bubble.right") }
                         .accessibilityLabel("Codex sessions")
@@ -269,6 +274,7 @@ public struct ControlCenterView: View {
                         controlRevision: projection.controlRevision,
                         nativeView: nativeLayoutView,
                         sessions: projection.sessions.rows,
+                        agents: projection.agentSessions,
                         liveSessions: liveSessions,
                         restartCodex: workspacePreviewOnly ? nil : applicationShortcuts.openCodexRestart,
                         emitIntent: emitIntent
@@ -367,7 +373,6 @@ public struct ControlCenterView: View {
                 controlRevision: projection.controlRevision,
                 layoutVisible: bodyPresentation.layoutMapVisible,
                 inboxVisible: bodyPresentation.inboxVisible,
-                inboxUnreadCount: inboxUnreadCount,
                 applicationShortcuts: applicationShortcuts,
                 emitPresentationAction: emitPresentationAction,
                 emitWorkspaceOperation: emitWorkspaceOperation,
@@ -444,17 +449,6 @@ public struct ControlCenterView: View {
             }
             Spacer(minLength: 0)
         }
-    }
-
-    private var inboxUnreadCount: Int {
-        let history = inboxMessages?.filter(\.unread).count ?? 0
-        let tabs = NativeWorkspaceLayoutProjection.tabs(
-            nativeView: nativeLayoutView,
-            sessions: projection.sessions.rows,
-            liveSessions: liveSessions
-        )
-        let live = InboxAttentionMessage.current(from: tabs).filter(\.unread).count
-        return history + live
     }
 }
 

@@ -50,17 +50,21 @@ impl TerminalServices {
                     return;
                 }
             };
-            let result = {
+            #[cfg(feature = "codex-control")]
+            let codex = lifecycle.codex.get().and_then(std::sync::Weak::upgrade);
+            let access = SettingsSessionAccess {
+                lifecycle: &lifecycle,
+                terminals: &terminals,
+                targets: &targets,
+                ssh: &ssh,
                 #[cfg(feature = "codex-control")]
-                let codex = lifecycle.codex.get().and_then(std::sync::Weak::upgrade);
-                let access = SettingsSessionAccess {
-                    lifecycle: &lifecycle,
-                    terminals: &terminals,
-                    targets: &targets,
-                    ssh: &ssh,
-                    #[cfg(feature = "codex-control")]
-                    codex: codex.as_deref(),
-                };
+                codex: codex.as_deref(),
+            };
+            // Subscribe before the first read, including the gap while the
+            // initial status is in flight over SSH. Never hold up PTY output.
+            #[cfg(feature = "codex-control")]
+            let changes = codex.as_ref().map(|c| c.publisher.subscribe_codex_status());
+            let render = || async {
                 timeout(
                     Duration::from_secs(8),
                     lifecycle.attach_status_bar(
@@ -75,8 +79,39 @@ impl TerminalServices {
                 .context("timed out applying tmux status")
                 .and_then(|r| r)
             };
-            if let Err(error) = result {
+            let initial = render().await;
+            if let Err(error) = &initial {
                 tracing::warn!(%error, consumer_id=%id, "Could not apply tmux client status");
+            }
+            #[cfg(feature = "codex-control")]
+            if let (Ok(Some(mut observed)), Some(codex), Some(mut changes)) =
+                (initial, codex.as_deref(), changes)
+            {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = receipt.changed() => break,
+                        result = changes.changed() => if result.is_err() { break; },
+                    }
+                    if !observed.changed(codex, &pane).await {
+                        continue;
+                    }
+                    if !terminals
+                        .status_clients(pane.execution_target.as_str(), view.session())
+                        .await
+                        .iter()
+                        .any(|v| Arc::ptr_eq(v, &view))
+                    {
+                        break;
+                    }
+                    match render().await {
+                        Ok(Some(current)) => observed = current,
+                        Ok(None) => break,
+                        Err(error) => {
+                            tracing::warn!(%error, consumer_id=%id, "Could not refresh tmux client status")
+                        }
+                    }
+                }
             }
             // BackendPty's reader owns the sender. Its exit retires this exact
             // client, even on SSH loss or a replacement in the same Pane.
@@ -87,3 +122,5 @@ impl TerminalServices {
         });
     }
 }
+
+

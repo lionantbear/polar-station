@@ -48,3 +48,5 @@ pub(crate) fn safe_debug_text(text: &str) -> String {
         text.len().saturating_sub(end)
     )
 }
+
+pub use codex_app_server_bootstrap::user_profile::{resolve_remote_profile, resolve_user_profile, user_profile_path, UserProfile};

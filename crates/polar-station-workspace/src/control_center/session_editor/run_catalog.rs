@@ -3,6 +3,11 @@ use polar_station_protocol::{CodexCatalogChoiceV1, CodexModelSelectionV1, CodexR
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunCatalogView {
+    pub profiles: Vec<String>,
+    pub profile_status: Option<String>,
+    pub profiles_loading: bool,
+    pub saved_profile: Option<String>,
+    pub efforts: Vec<String>,
     pub revision: u64,
     pub providers: Vec<CodexCatalogChoiceV1>,
     pub default_provider_id: Option<String>,
@@ -18,16 +23,16 @@ pub struct RunCatalogView {
 
 #[derive(Debug, Default)]
 pub(super) struct RunCatalog {
-    revision: u64,
+    pub(super) revision: u64,
     pub(super) visible: bool,
     pub(super) error: Option<String>,
-    scope: Option<(String, String)>,
+    pub(super) scope: Option<(String, String)>,
     provider_choices: Vec<CodexCatalogChoiceV1>,
     default_provider: Option<String>,
     models: Vec<CodexCatalogChoiceV1>,
     models_for: Option<String>,
     selection: Option<CodexModelSelectionV1>,
-    read: Option<u64>,
+    pub(super) read: Option<u64>,
 }
 
 impl RunCatalog {
@@ -66,13 +71,18 @@ impl SessionEditorEngine {
         } else {
             "Choose a model".into()
         };
-        let error = self.run_catalog.error.clone().or_else(|| {
+        let error = self.profile_error().or_else(||self.run_catalog.error.clone()).or_else(|| {
             let model = self.draft.codex_options.model.as_ref()?;
             (self.run_catalog.selection.is_some() && !self.run_catalog.models.iter().any(|choice| &choice.id == model))
                 .then(|| "The selected model is unavailable. Choose another model.".into())
         });
         let reset_label = error.as_ref().and(self.run_catalog_reset_label()).map(str::to_owned);
         RunCatalogView {
+            profiles: self.profile_choices(),
+            profiles_loading: self.profiles.read.is_some(),
+            profile_status: self.profile_summary(),
+            saved_profile: self.selected_profile().map(|p|p.name.clone()),
+            efforts: self.selected_profile().map(|p|p.efforts.clone()).unwrap_or_default(),
             revision: self.run_catalog.revision,
             providers: self.run_catalog.provider_choices.clone(),
             default_provider_id: self.run_catalog.default_provider.clone(),
@@ -99,7 +109,7 @@ impl SessionEditorEngine {
         options.model.as_ref().map(|_| "Keep conversation model")
     }
 
-    fn opens_new_codex_thread(&self) -> bool {
+    pub(super) fn opens_new_codex_thread(&self) -> bool {
         self.draft.codex_options.fork
             || (self.review_request.is_none() && self.draft.mode == "new"
                 && matches!(self.draft.session_type.as_str(), "codex" | "codex_terminal"))
@@ -112,6 +122,7 @@ impl SessionEditorEngine {
 
     pub(super) fn catalog_allows_submit(&self) -> bool {
         let options = &self.draft.codex_options;
+        if self.opens_new_codex_thread() && (self.profiles.read.is_some() || self.profile_error().is_some()) {return false;}
         if options.fork && (options.model_provider.is_none() || options.model.is_none()) {
             return false;
         }
@@ -127,7 +138,7 @@ impl SessionEditorEngine {
     }
 
     pub(super) fn submitted_run_options(&self) -> CodexRunOptionsV1 {
-        let mut options = self.draft.codex_options.clone();
+        let mut options = self.profile_overrides();
         if self.opens_new_codex_thread() && options.model.is_some() {
             options.model_provider.clone_from(&self.run_catalog.models_for);
         }

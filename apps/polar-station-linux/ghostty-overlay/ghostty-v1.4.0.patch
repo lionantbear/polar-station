@@ -1117,7 +1117,7 @@ diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
 +        const priv = self.private();
 +        priv.station_visibility_pending = false;
 +        const surface = priv.core_surface orelse return;
-+        surface.occlusionCallback(self.as(gtk.Widget).getMapped() != 0) catch |err| {
++        surface.occlusionCallback(self.as(gtk.Widget).getMapped() != 0 and !self.windowSuspended()) catch |err| {
 +            log.warn("error in visibility callback err={}", .{err});
 +        };
 +    }
@@ -1134,7 +1134,24 @@ diff --git a/src/apprt/gtk/class/surface.zig b/src/apprt/gtk/class/surface.zig
              priv.suppress_left_mouse_release = true;
              return;
          }
-@@ -3500,6 +3600,10 @@
+@@ -3430,5 +3530,11 @@
+             v.displayRealized() catch |err| {
+                 log.warn("core displayRealized failed err={}", .{err});
+             };
++            // Unrealize dropped the GTK texture. Reparenting can preserve
++            // visibility, size and focus, so no other event owes us a frame.
++            if (comptime @import("build_options").polar_tmux) {
++                if (v.visible) v.queueRender() catch |err|
++                    log.warn("error scheduling reattached surface err={}", .{err});
++            }
+             self.redraw();
+         }
+@@ -3483,3 +3583,4 @@
+     pub fn updateOcclusion(self: *Self) void {
++        if (comptime @import("build_options").polar_tmux) return self.stationQueueVisibility();
+         const surface = self.core() orelse return;
+         const visible = self.private().mapped and !self.windowSuspended();
+@@ -3500,6 +3601,10 @@
          height: c_int,
          self: *Self,
      ) callconv(.c) void {
@@ -1307,7 +1324,7 @@ diff --git a/src/apprt/gtk/class/window.zig b/src/apprt/gtk/class/window.zig
 +            var diagnostics_label: [160]u8 = undefined;
 +            station_menu.append(polar_tmux.shortcutMenuLabel(22, &diagnostics_label), "app.polar-local-diagnostics");
 +            station_menu.append("Open Selected File", "app.polar-open-image");
-+            station_menu.append("Open Polar Conversation…", "app.polar-lgp");
++            station_menu.append(polar_tmux.shortcutMenuLabel(24, &diagnostics_label), "app.polar-lgp");
 +            var idea_label: [160]u8 = undefined;
 +            station_menu.append(polar_tmux.shortcutMenuLabel(12, &idea_label), "app.polar-idea-tree");
 +            var resume_label: [160]u8 = undefined;
@@ -2292,6 +2309,16 @@ diff --git a/src/config/Config.zig b/src/config/Config.zig
      try result.finalize();
  
      return result;
+@@ -7120,6 +7135,7 @@
+-        // Toggle command palette, matches VSCode
+-        try self.set.put(
++        // Station reserves Ctrl+Shift+P for New Chat. Keep the palette menu action.
++        if (comptime !(@import("build_options").polar_tmux and
++            @import("build_options").app_runtime == .gtk)) try self.set.put(
+             alloc,
+             .{ .key = .{ .unicode = 'p' }, .mods = inputpkg.ctrlOrSuper(.{ .shift = true }) },
+             .toggle_command_palette,
+         );
 diff --git a/src/main_ghostty.zig b/src/main_ghostty.zig
 --- a/src/main_ghostty.zig
 +++ b/src/main_ghostty.zig

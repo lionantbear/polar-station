@@ -237,6 +237,7 @@ struct WorkspaceLayoutDetail: View {
                     controlRevision: model.projection?.controlRevision ?? 0,
                     nativeView: layout,
                     sessions: model.projection?.sessions.rows ?? [],
+                    agents: model.projection?.agentSessions ?? [],
                     liveSessions: Array(model.sessionRuntime.values),
                     expanded: true, readOnly: manager.isPreview
                 ) { if !manager.isPreview { emit($0) } }

@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+STATION_VERSION = '0.2.0'
+
 
 def run(*command, **kwargs):
     started = time.monotonic()
@@ -203,21 +205,22 @@ def main():
                          args.editor.resolve(), rust / 'libpolar_graphics_godot.dylib',
                          args.graphviz.resolve(), graphics)
         run('ditto', '--rsrc', '--extattr', graphics, resources / 'graphics')
+        from macho_bundle import embed_host, package_fido
         prepare_bundle(app, compiled_app, not args.debug)
-        helpers = app / 'Contents/Helpers'
-        helpers.mkdir(exist_ok=True)
-        shutil.copy2(rust / 'polar-tmux', helpers)
+        package_fido(app / 'Contents', root, receipt=app.parent / 'graphics/provenance.json')
         info = app / 'Contents/Info.plist'
         data = plistlib.loads(info.read_bytes())
-        data.update(PolarStationBuildConfiguration=configuration, PolarStationSourceCommit='local',
+        data.update(CFBundleShortVersionString=STATION_VERSION, CFBundleVersion=STATION_VERSION,
+                    PolarStationBuildConfiguration=configuration, PolarStationSourceCommit='local',
                     PolarStationDesktopContract=2,
                     NSAppleEventsUsageDescription='Send enabled Codex completion notifications through Messages.')
         if not data.get('NSMicrophoneUsageDescription', '').strip():
             raise ValueError('application is missing NSMicrophoneUsageDescription')
         info.write_bytes(plistlib.dumps(data))
+        host = embed_host(app, rust / 'polar-tmux')
         host_entitlements = root / 'apps/polar-station-macos/host.entitlements'
         run('codesign', '--force', '--identifier', 'com.polarealm.polar-station.host',
-            '--options', 'runtime', '--entitlements', host_entitlements, '--sign', '-', helpers / 'polar-tmux')
+            '--options', 'runtime', '--entitlements', host_entitlements, '--sign', '-', host)
         for path in (resources / 'graphics').rglob('*'):
             if path.is_file() and 'Mach-O' in subprocess.check_output(['file', '-b', str(path)], text=True):
                 run('codesign', '--force', '--options', 'runtime', '--sign', '-', path)
@@ -235,7 +238,7 @@ def main():
         if actual.get('com.apple.security.device.audio-input') is not True:
             raise ValueError('final application signature is missing microphone permission')
         host_actual = plistlib.loads(subprocess.check_output([
-            'codesign', '-d', '--entitlements', ':-', str(helpers / 'polar-tmux')]))
+            'codesign', '-d', '--entitlements', ':-', str(host)]))
         if host_actual != {'com.apple.security.automation.apple-events': True}:
             raise ValueError('unexpected staging Host entitlements')
         output = target / 'macos' / configuration / app.name

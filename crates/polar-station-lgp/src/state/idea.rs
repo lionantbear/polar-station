@@ -127,7 +127,7 @@ impl Engine {
                 placeholder: "Describe the change…",
                 can_send: polar_station_protocol::validate_codex_input(&draft.idea_document_text()).is_ok() && draft.idea_submission.is_none() && draft.idea_target.is_some() && self.idea_codex.host.is_some(),
                 binding_id: draft.idea_target.as_ref().map(|b| b.thread_id.clone()),
-                target_label: draft.idea_target.as_ref().map(|b| if b.title.is_empty() { b.thread_id.clone() } else { b.title.clone() }).unwrap_or_else(|| "Bind Codex…".into()),
+                target_label: draft.idea_target.as_ref().map(|b| if b.title.trim().is_empty() || b.title == b.thread_id { "Codex".into() } else { b.title.clone() }).unwrap_or_else(|| "Bind Codex…".into()),
                 can_open_session: draft.idea_target.is_some() && self.idea_codex.host.is_some(),
                 can_check_receipt: draft.idea_submission.is_some() && draft.pending.is_none() && self.idea_codex.host.is_some(),
                 references: json!([]),

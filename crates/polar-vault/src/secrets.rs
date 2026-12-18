@@ -48,6 +48,7 @@ pub enum SecretKind {
     PolarIdentity = 4,
     /// Dedicated CA initializer/opener only; never a generic credential lease.
     CertificateAuthority = 5,
+    FidoAuthenticator = 6,
 }
 impl TryFrom<u16> for SecretKind {
     type Error = anyhow::Error;
@@ -58,13 +59,14 @@ impl TryFrom<u16> for SecretKind {
             3 => Ok(Self::GitSshPrivateKey),
             4 => Ok(Self::PolarIdentity),
             5 => Ok(Self::CertificateAuthority),
+            6 => Ok(Self::FidoAuthenticator),
             _ => anyhow::bail!("unsupported credential kind"),
         }
     }
 }
 impl SecretKind {
     pub fn requires_dedicated_management(self) -> bool {
-        matches!(self, Self::PolarIdentity | Self::CertificateAuthority)
+        matches!(self, Self::PolarIdentity | Self::CertificateAuthority | Self::FidoAuthenticator)
     }
 }
 
@@ -527,12 +529,24 @@ impl PolarVault {
         expected_version: u64,
         input: SecretInput,
     ) -> Result<u64> {
+        self.rotate_managed(authority, id, expected_version, input, None).await
+    }
+
+    async fn rotate_managed(
+        &self,
+        authority: &VaultAuthority,
+        id: SecretId,
+        expected_version: u64,
+        input: SecretInput,
+        dedicated: Option<SecretKind>,
+    ) -> Result<u64> {
         self.authorize_secret_operation(authority, id, SecretOperation::Rotate)
             .await?;
         let mut record = self.authorized_secret(authority.owner, id).await?;
+        let kind = record.metadata.kind;
         ensure!(
-            !record.metadata.kind.requires_dedicated_management(),
-            "fixed identity requires dedicated management"
+            kind.requires_dedicated_management().then_some(kind) == dedicated,
+            "credential management scope mismatch"
         );
         ensure!(!record.metadata.revoked, "credential unavailable");
         ensure!(

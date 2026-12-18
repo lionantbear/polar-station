@@ -17,7 +17,7 @@ pub const Lifecycle = enum {
 
 pub const AttentionState = enum { idle, unknown, working, review_ready, needs_attention, approval_required, decision_required, permission_required, failed };
 pub const SummaryFreshness = enum { analyzing, fresh, stale, unavailable };
-pub const AttentionSource = enum { unspecified, tmux_activity, tmux_bell, pane_title, agent_hook, ai_classification };
+pub const AttentionSource = enum { unspecified, tmux_activity, tmux_bell, pane_title, agent_hook, ai_classification, program_status };
 pub const AttentionConfidence = enum { direct, inferred };
 pub const MonitorHealth = enum { connected, degraded, disconnected };
 pub const Attention = struct {
@@ -185,6 +185,11 @@ pub const Cache = struct {
     /// Returns without mutation for a duplicate delta. A gap or Host epoch
     /// change is explicit so the caller can request one replacement snapshot.
     pub fn applyEvent(self: *Cache, json: []const u8) !void {
+        _ = try self.applyFeedChange(json);
+    }
+
+    /// Only transitions into or out of notification sources need Inbox origins.
+    pub fn applyFeedChange(self: *Cache, json: []const u8) !bool {
         var parsed = try std.json.parseFromSlice(
             EventFrame,
             self.allocator,
@@ -202,7 +207,7 @@ pub const Cache = struct {
         {
             return error.FeedGap;
         }
-        if (frame.event.revision <= self.revision) return;
+        if (frame.event.revision <= self.revision) return false;
         if (frame.event.revision != self.revision + 1 or
             frame.event.changes.len == 0)
         {
@@ -237,14 +242,23 @@ pub const Cache = struct {
             } else return error.InvalidFrame;
         }
 
+        var observe = false;
         for (frame.event.changes) |change| {
+            const key = try changeKey(change);
+            if (self.attention(key.execution_target, key.tmux_session_id)) |prior| {
+                if (prior.primary_source != .program_status) observe = true;
+            }
             if (std.mem.eql(u8, change.type, "upsert")) {
+                if (change.session.?.attention) |next| {
+                    if (next.primary_source != .program_status) observe = true;
+                }
                 try self.put(change.session.?);
             } else {
                 try self.remove(change.key.?);
             }
         }
         self.revision = frame.event.revision;
+        return observe;
     }
 
     pub fn encodeSubscription(
@@ -404,6 +418,8 @@ fn cacheKey(
         .{ execution_target, tmux_session_id },
     );
 }
+
+
 
 
 

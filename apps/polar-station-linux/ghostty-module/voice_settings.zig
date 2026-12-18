@@ -59,6 +59,7 @@ pub const Panel = struct {
     checking_account: bool = false,
     account_error: ?[]u8 = null,
     account_connected: ?bool = null,
+    direct_asr: bool = false,
     setup_trial_verified: bool = false,
     service_available: ?bool = null,
     actual_device_count: usize = 1,
@@ -67,6 +68,13 @@ pub const Panel = struct {
     root_status:*gtk.Label,
     account: *gtk.Label,
     transcription_mode: *gtk.Box,
+    profile_rows: *gtk.Box = undefined,
+    profile_hint: *gtk.Label = undefined,
+    profile_result: *gtk.Label = undefined,
+    profile_revision: i64 = -1,
+    profile_fields: [4]*gtk.Entry = undefined,
+    profile_adapter: *gtk.DropDown = undefined,
+    profile_wav: *gtk.CheckButton = undefined,
     shortcut_mode: *gtk.Label,
     output_mode:*gtk.Box,
     retention_enabled:*gtk.CheckButton,
@@ -167,6 +175,33 @@ pub const Panel = struct {
         self.devices.setModel(self.device_names.as(gio.ListModel));
         microphone_setup.append(self.devices.as(gtk.Widget));
         button(microphone_setup, "Save microphone", saveField(.microphone), self);
+        self.profile_rows = gtk.Box.new(.vertical, 4);
+        transcription.append(self.profile_rows.as(gtk.Widget));
+        self.profile_hint = label("");
+        self.profile_result = label("");
+        transcription.append(self.profile_hint.as(gtk.Widget));
+        const editor = gtk.Expander.new("Add an API profile");
+        const form = gtk.Box.new(.vertical, 6);
+        editor.setChild(form.as(gtk.Widget));
+        transcription.append(editor.as(gtk.Widget));
+        const types = [_:null]?[*:0]const u8{ "Audio Transcriptions", "Responses", "Chat Completions" };
+        self.profile_adapter = gtk.DropDown.newFromStrings(@ptrCast(&types));
+        form.append(self.profile_adapter.as(gtk.Widget));
+        for ([_][:0]const u8{ "Profile name", "Base URL including /v1", "Model", "API key (optional)" }, 0..) |caption, index| {
+            const entry = gtk.Entry.new();
+            entry.setPlaceholderText(caption);
+            if (index == 3) entry.setVisibility(0);
+            self.profile_fields[index] = entry;
+            form.append(entry.as(gtk.Widget));
+        }
+        self.profile_wav = gtk.CheckButton.newWithLabel("Upload WAV instead of WebM (ASR)");
+        form.append(self.profile_wav.as(gtk.Widget));
+        const profile_actions = gtk.Box.new(.horizontal, 4);
+        form.append(profile_actions.as(gtk.Widget));
+        button(profile_actions, "Test", profileTest, self);
+        button(profile_actions, "Save and use", profileSave, self);
+        button(profile_actions, "Cancel", profileCancel, self);
+        transcription.append(self.profile_result.as(gtk.Widget));
         transcription.append(self.transcription_mode.as(gtk.Widget));
         output.append(self.output_mode.as(gtk.Widget));
         transcription.append(self.context.as(gtk.Widget));
@@ -257,7 +292,7 @@ pub const Panel = struct {
             .voice = .{ .microphone = "not_required", .input_device = input,
                 .input_name = if (name) |n| @as(?[]const u8,std.mem.span(n)) else null,
                 .external_input_permission = @import("main.zig").voiceExternalAccess(),
-                .account_signed_in = self.account_connected, .service_available = self.service_available,
+                .direct_asr = self.direct_asr, .account_signed_in = self.account_connected, .service_available = self.service_available,
                 .setup_trial_verified = self.setup_trial_verified },
             .output = field(config,"output_mode"), .transcription = field(config,"transcription_mode"),
             .shortcut = binding, .retention = field(config,"retention"),
@@ -409,7 +444,62 @@ pub const Panel = struct {
     fn learningClear(_: *gtk.Button,self:*Panel) callconv(.c) void {self.learningUpdate(null,true);}
     fn learningRetire(button_:*gtk.Button,self:*Panel) callconv(.c) void {const index=button_.as(gobject.Object).getData("rule-index") orelse return;self.learningUpdate(@intFromPtr(index)-1,false);}
 
+    fn profileCancel(_: *gtk.Button, self: *Panel) callconv(.c) void {
+        self.resetProfile();
+    }
+    fn resetProfile(self: *Panel) void {
+        for (self.profile_fields) |entry| entry.as(gtk.Editable).setText("");
+        self.profile_wav.setActive(0);
+        self.profile_result.setText("");
+    }
+    fn profileTest(_: *gtk.Button, self: *Panel) callconv(.c) void {
+        self.submitProfile("voice_profile_test");
+    }
+    fn profileSave(_: *gtk.Button, self: *Panel) callconv(.c) void {
+        self.submitProfile("voice_profile_update");
+    }
+    fn submitProfile(self: *Panel, op: []const u8) void {
+        const adapter: []const u8 = switch (self.profile_adapter.getSelected()) {
+            0 => "audio_transcriptions", 1 => "responses", 2 => "chat_completions", else => return,
+        };
+        var values: [4][]const u8 = undefined;
+        for (self.profile_fields, 0..) |entry, i| values[i] = std.mem.span(entry.as(gtk.Editable).getText());
+        self.send(.{ .op=op, .revision=self.profile_revision, .adapter=adapter, .name=values[0], .base_url=values[1], .model=values[2], .api_key=values[3], .format=@as([]const u8, if (self.profile_wav.getActive()!=0) "wav" else "webm") });
+    }
+    fn profilePick(comptime kind: []const u8) *const fn(*gtk.Button,*Panel) callconv(.c) void {
+        return struct {
+            fn pick(control: *gtk.Button, self: *Panel) callconv(.c) void {
+                self.send(.{ .op="voice_profile_update", .revision=self.profile_revision, .kind=kind, .name=std.mem.span(control.as(gtk.Widget).getName()) });
+            }
+        }.pick;
+    }
+    fn renderProfiles(self: *Panel, payload: Value) void {
+        if (number(payload,"revision") < self.profile_revision) return;
+        self.profile_revision=number(payload,"revision");
+        const choices=field(payload,"choices");
+        if (choices != .array) return;
+        setText(self.profile_hint,string(payload,"hint"));
+        while (self.profile_rows.as(gtk.Widget).getFirstChild()) |child| self.profile_rows.remove(child);
+        inline for (.{ "asr", "editing" }) |kind| {
+            self.profile_rows.append(label(if (comptime eq(kind,"asr")) "Speech recognition" else "Text refinement and learning").as(gtk.Widget));
+            for (choices.array.items) |choice| {
+                if (!eq(string(choice,"kind"),kind)) continue;
+                const name=a.dupeSentinel(u8,string(choice,"name"),0) catch continue;
+                defer a.free(name);
+                const selected=eq(name,string(payload,kind));
+                const title=std.fmt.allocPrintSentinel(a,"{s}{s}",.{if (selected) @as([]const u8,"✓ ") else "",string(choice,"label")},0) catch continue;
+                defer a.free(title);
+                const item=gtk.Button.newWithLabel(title);
+                item.as(gtk.Widget).setName(name);
+                wrapCaption(item.getChild());
+                _=gtk.Button.signals.clicked.connect(item,*Panel,profilePick(kind),self,.{});
+                self.profile_rows.append(item.as(gtk.Widget));
+            }
+        }
+        self.transcription_mode.as(gtk.Widget).setSensitive(@intFromBool(string(payload,"asr").len==0));
+    }
     fn reload(self: *Panel) void {
+        self.send(.{ .op = "voice_profiles" });
         self.send(.{ .op = "transcription_modes" });
         self.send(.{ .op = "shortcut_modes" });
         self.send(.{ .op = "voice_status" });
@@ -460,11 +550,19 @@ pub const Panel = struct {
             if (job.result == null) {
                 if(job.edit_id) |id| self.edit_lease.failed(id);
                 if (job.prompt != .none) if (self.prompt_editor) |editor| editor.failed(job.prompt == .save, "Voice client returned no result");
+                if (std.mem.indexOf(u8,job.request,"voice_profile_") != null) {
+                    setText(self.profile_result,"Voice client returned no result");
+                    self.send(.{.op="voice_profiles"});
+                }
                 self.observeFailure(job.request, "Voice client returned no result");
                 self.setStatus("Voice client returned no result");
                 continue;
             }
             var response = std.json.parseFromSlice(Value, a, std.mem.span(job.result), .{ .allocate = .alloc_always }) catch {
+                if (std.mem.indexOf(u8,job.request,"voice_profile_") != null) {
+                    setText(self.profile_result,"Voice client returned invalid JSON");
+                    self.send(.{.op="voice_profiles"});
+                }
                 self.observeFailure(job.request, "Voice client returned invalid JSON");
                 if(job.edit_id) |id| self.edit_lease.failed(id);
                 if (job.prompt != .none) if (self.prompt_editor) |editor| editor.failed(job.prompt == .save, "Voice client returned invalid JSON");
@@ -481,6 +579,7 @@ pub const Panel = struct {
                     const payload = field(response.value,"payload");
                     if (self.config) |*config| config.deinit();
                     self.config=std.json.parseFromSlice(Value,a,std.mem.span(job.result),.{.allocate=.alloc_always}) catch null;
+                    self.profile_revision=@max(self.profile_revision,number(payload,"revision"));
                     if(number(payload,"revision")>=0) self.edit_lease.observe(@intCast(number(payload,"revision")));
                     if(job.prompt == .save) if(self.callback) |cb| cb(self.callback_context,false);
                 }
@@ -494,6 +593,10 @@ pub const Panel = struct {
                 self.pending_test = null;
             }
             if (!boolean(response.value, "ok")) {
+                if (std.mem.indexOf(u8,job.request,"voice_profile_") != null) {
+                    setText(self.profile_result,string(response.value,"error"));
+                    self.send(.{.op="voice_profiles"});
+                }
                 self.observeFailure(job.request, string(response.value, "error"));
                 self.setStatus(string(response.value, "error"));
                 if(self.mode_saving and std.mem.indexOf(u8,job.request,"voice_transcription_mode_update") != null) {
@@ -522,7 +625,16 @@ pub const Panel = struct {
             var request = std.json.parseFromSlice(Value, a, job.request, .{}) catch continue;
             defer request.deinit();
             const op = string(request.value, "op");
-            if (eq(op, "voice_login")) {
+            if (eq(op,"voice_profile_test")) {
+                setText(self.profile_result,string(payload,"message"));
+            } else if (eq(op,"voice_profiles") or eq(op,"voice_profile_update")) {
+                self.renderProfiles(payload);
+                if (eq(op,"voice_profile_update")) {
+                    self.resetProfile();
+                    self.send(.{.op="voice_settings"});
+                    self.send(.{.op="voice_status"});
+                }
+            } else if (eq(op, "voice_login")) {
                 const url = a.dupeSentinel(u8, string(payload, "authorization_url"), 0) catch continue;
                 defer a.free(url);
                 _ = gio.AppInfo.launchDefaultForUri(url, null, null);
@@ -568,7 +680,7 @@ pub const Panel = struct {
                     if (self.account_error) |old| a.free(old);
                     self.account_error = null;
                 }
-                setText(self.account, if (boolean(payload, "signed_in") and string(payload, "account").len == 0) "Account connected" else if (boolean(payload, "signed_in")) string(payload, "account") else "Sign in to enable transcription. No CLI installation is needed.");
+                setText(self.account, if (boolean(payload, "signed_in") and string(payload, "account").len == 0) "Account connected" else if (boolean(payload, "signed_in")) string(payload, "account") else "Sign in for Codex or account editing. Direct APIs use their own settings.");
                 setText(self.status,string(payload, "message"));
                 self.setup_trial_verified = boolean(payload, "setup_trial_verified");
                 self.account_connected = boolean(payload, "signed_in"); self.service_available = true;
@@ -576,6 +688,8 @@ pub const Panel = struct {
             } else if (eq(op,"voice_transcription_mode_update")) {
                 if(self.config) |*v| v.deinit();
                 self.config=std.json.parseFromSlice(Value,a,std.mem.span(job.result),.{.allocate=.alloc_always}) catch null;
+                self.profile_revision=@max(self.profile_revision,number(payload,"revision"));
+                self.direct_asr=string(field(payload,"profiles"),"asr").len>0;
                 self.edit_lease.observe(@intCast(number(payload,"revision")));
                 self.mode_saving=false;self.transcription_mode.as(gtk.Widget).setSensitive(1);self.showChoices(self.transcription_mode, string(payload,"transcription_mode"));
                 self.setStatus("Transcription mode saved · applies to the next recording");
@@ -587,6 +701,8 @@ pub const Panel = struct {
                 self.config = std.json.parseFromSlice(Value, a, std.mem.span(job.result), .{ .allocate = .alloc_always }) catch null;
                 if (self.prompt_editor) |editor| editor.input(.{ .type="snapshot", .settings=payload });
                 self.showChoices(self.transcription_mode, string(payload,"transcription_mode"));
+                self.profile_revision=@max(self.profile_revision,number(payload,"revision"));
+                self.direct_asr=string(field(payload,"profiles"),"asr").len>0;
                 self.edit_lease.observe(@intCast(number(payload,"revision")));
                 self.rendering_settings=true;defer self.rendering_settings=false;
                 self.showChoices(self.output_mode, string(payload,"output_mode"));

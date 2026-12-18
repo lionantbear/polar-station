@@ -29,11 +29,6 @@ public enum SessionAssignmentPresentation: Equatable, Sendable {
             )
         }
 
-        let identity = SessionRowProjectionV1.Identity(executionTargetID: executionTargetID, tmuxSessionID: tmuxSessionID)
-        if let tabID = nativeView.otherOpenSessionTabs[identity] {
-            return .assignedElsewhere(tabID: tabID)
-        }
-
         if selectedTab.panes.count >= 9 {
             return .tabFull(tabID: selectedTab.tabID)
         }

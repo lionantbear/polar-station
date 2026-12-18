@@ -1,5 +1,7 @@
 //! Layout card composition shared by Control Center and Workspace Settings.
 const std = @import("std");
+const glib = @import("glib");
+const InputBar = @import("input_bar.zig").InputBar;
 const gtk = @import("gtk");
 const gobject = @import("gobject");
 const control = @import("control_center/model.zig");
@@ -254,7 +256,7 @@ fn makePaneTile(
         @intFromBool(card_layout.pane_tile_vexpand),
     );
     tile.as(gtk.Widget).addCssClass("card");
-    if (pane.selected) tile.as(gtk.Widget).addCssClass("accent");
+    if (pane.selected) tile.as(gtk.Widget).addCssClass("pane-selected");
     const button = gtk.Button.new();
     button.setCanShrink(1);
     button.as(gtk.Widget).addCssClass("polar-station-pane-action");
@@ -275,54 +277,84 @@ fn makePaneTile(
     content.as(gtk.Widget).setMarginEnd(
         layout_policy.pane_tile_horizontal_padding,
     );
-    const primary = gtk.Box.new(.horizontal, 2);
+    const choice = pane.choice orelse return error.InvalidPane;
+    const primary = gtk.Box.new(.horizontal, 4);
+    const identity = gtk.Box.new(.horizontal, 3);
+    const number_text = try std.fmt.allocPrint(allocator, "{d}", .{choice.number});
+    defer allocator.free(number_text);
+    const number = try ownedLabel(allocator, number_text, "heading");
+    number.setWrap(0);
+    number.setXalign(0.5);
+    const icon = InputBar.paneIcon();
+    InputBar.setPaneIcon(icon, choice.icon_path);
+    identity.append(number.as(gtk.Widget));
+    identity.append(icon.as(gtk.Widget));
+    primary.append(identity.as(gtk.Widget));
     const status = label("●", "caption");
     status.as(gtk.Widget).addCssClass(
-        if (pane.transport_status == .online) "success" else "error",
-    );
-    status.as(gtk.Widget).setTooltipText(
-        if (pane.session_presence == .ended) "Session ended" else if (pane.transport_status == .online) "Connected" else "Disconnected",
+        if (pane.transport_status == .online and pane.session_presence != .ended) "success" else "error",
     );
     const session = label("", "heading");
     session.setWrap(0);
     session.setWidthChars(1);
     session.setEllipsize(.end);
     session.as(gtk.Widget).setHexpand(1);
-    try setLabel(allocator, session, pane.session_name);
+    try setLabel(allocator, session, choice.title);
     const source = label("", "caption");
     source.setWrap(0);
     source.setWidthChars(1);
-    source.as(gtk.Widget).setHexpand(1);
+    source.as(gtk.Widget).setHexpand(0);
     source.setEllipsize(.end);
     source.as(gtk.Widget).addCssClass("dim-label");
-    try setLabel(allocator, source, saved_binding orelse switch (pane.target_kind) {
-        .local => "Local",
-        .ssh => "SSH",
-        .wsl => "WSL",
-    });
-    primary.append(status.as(gtk.Widget));
-    if (saved_binding != null and tab.display_mode == .focus and std.mem.eql(u8, tab.focused_pane_id orelse "", pane.id)) {
-        const main = label("MAIN", "caption");
-        main.setWidthChars(1);
-        main.setWrap(0);
-        main.setEllipsize(.end);
-        primary.append(main.as(gtk.Widget));
+    if (choice.host) |host| try setLabel(allocator, source, host);
+    const project = label("", "caption");
+    if (choice.project) |folder| {
+        const suffix = try std.fmt.allocPrint(allocator, "·  {s}", .{folder});
+        defer allocator.free(suffix);
+        try setLabel(allocator, project, suffix);
     }
+    project.setWrap(0);
+    project.setEllipsize(.end);
+    project.as(gtk.Widget).addCssClass("dim-label");
+    const secondary = gtk.Box.new(.horizontal, 5);
+    secondary.append(source.as(gtk.Widget));
+    secondary.append(project.as(gtk.Widget));
     primary.append(session.as(gtk.Widget));
     if (pane.session_presence == .ended) {
         const ended = label("Ended", "caption");
+        ended.setWrap(0);
+        ended.setEllipsize(.end);
         ended.as(gtk.Widget).addCssClass("error");
-        primary.append(ended.as(gtk.Widget));
+        secondary.prepend(ended.as(gtk.Widget));
     }
+    primary.append(status.as(gtk.Widget));
     content.append(primary.as(gtk.Widget));
-    content.append(source.as(gtk.Widget));
+    const short_title = try ownedLabel(allocator, choice.title, "caption-heading");
+    short_title.setWrap(0);
+    short_title.setEllipsize(.end);
+    content.append(short_title.as(gtk.Widget));
+    content.append(secondary.as(gtk.Widget));
     const attention = paneAttentionStateLabel(
         allocator,
         pane.attention,
     ) catch null;
     if (attention) |value| content.append(value.as(gtk.Widget));
     button.setChild(content.as(gtk.Widget));
+    if (pane.attention.state.isRed()) {
+        tile.as(gtk.Widget).addCssClass("pane-alert");
+    } else if (pane.attention.state.isOrange()) {
+        tile.as(gtk.Widget).addCssClass("pane-review");
+    } else if (pane.attention.state == .working) {
+        tile.as(gtk.Widget).addCssClass("pane-working");
+    }
     const pane_ref: PaneButtonRef = .{
+        .identity = identity,
+        .title = session,
+        .short_title = short_title,
+        .secondary = secondary,
+        .project = project,
+        .has_source = choice.host != null or pane.session_presence == .ended,
+        .terminal = pane.content == null,
         .pane_id = pane.id,
         .tile = tile.as(gtk.Widget),
         .button = button,
@@ -333,19 +365,86 @@ fn makePaneTile(
         .column_span = column_span,
         .total_columns = total_columns,
     };
-    const tooltip = try std.fmt.allocPrintSentinel(allocator, "{s}\n{s}\n{s}\n{s}", .{
-        pane.session_name,
-        saved_binding orelse pane.target_label,
-        if (pane.session_presence == .ended) "Session ended" else if (pane.transport_status == .online) "Connected" else "Disconnected",
-        if (attention) |value| std.mem.span(value.getLabel()) else "",
-    }, 0);
-    defer allocator.free(tooltip);
-    button.as(gtk.Widget).setTooltipText(tooltip);
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const kind = try a.dupe(u8, choice.kind);
+    if (kind.len != 0) kind[0] = std.ascii.toUpper(kind[0]);
+    const shortcut = if (tab.selected and saved_binding == null)
+        try std.fmt.allocPrint(a, "    Ctrl + Shift + {d}", .{choice.number})
+    else "";
+    var lines: std.ArrayList([]const u8) = .empty;
+    try lines.append(a, try std.fmt.allocPrint(a, "{d}  {s}{s}", .{choice.number, kind, shortcut}));
+    try lines.append(a, choice.title);
+    if (choice.host) |host| try lines.append(a, try std.fmt.allocPrint(a, "Host    {s}", .{host}));
+    if (choice.cwd) |cwd| try lines.append(a, try std.fmt.allocPrint(a, "Directory    {s}", .{cwd}));
+    if (choice.updated_at) |time| {
+        if (glib.DateTime.newFromUnixLocal(time)) |date| {
+            defer date.unref();
+            if (date.format("%Y-%m-%d %H:%M")) |stamp| {
+                defer glib.free(stamp);
+                try lines.append(a, try std.fmt.allocPrint(a, "Updated    {s}", .{std.mem.span(stamp)}));
+            }
+        }
+    }
+    if (pane.content == null) try lines.append(a, if (pane.session_presence == .ended) "Session ended" else switch (pane.transport_status) {
+        .online => "Connected",
+        .offline => "Disconnected",
+        .recovering => "Reconnecting",
+    });
+    if (pane_ref.attention_visible) if (attention) |value| try lines.append(a, std.mem.span(value.getLabel()));
+    if (saved_binding) |binding| try lines.append(a, binding);
+    const bubble = gtk.Box.new(.vertical, 4);
+    for (lines.items, 0..) |line, index| {
+        const text = try ownedLabel(a, line, if (index == 1) "heading" else "body");
+        text.setMaxWidthChars(48);
+        text.setWrapMode(.word_char);
+        if (index == 0) {
+            const heading = gtk.Box.new(.horizontal, 4);
+            const glyph = InputBar.paneIcon();
+            InputBar.setPaneIcon(glyph, choice.icon_path);
+            heading.append(glyph.as(gtk.Widget));
+            heading.append(text.as(gtk.Widget));
+            bubble.append(heading.as(gtk.Widget));
+        } else bubble.append(text.as(gtk.Widget));
+    }
+    if (choice.preview) |preview| {
+        bubble.append(label("Thread preview", "caption-heading").as(gtk.Widget));
+        const snippet = try ownedLabel(a, preview, "body");
+        snippet.setMaxWidthChars(42);
+        snippet.setWrapMode(.word_char);
+        snippet.setLines(2);
+        snippet.setEllipsize(.end);
+        bubble.append(snippet.as(gtk.Widget));
+        try lines.append(a, "Thread preview");
+        try lines.append(a, preview);
+    }
+    const accessible = try std.mem.joinZ(a, "\n", lines.items);
+    button.as(gtk.Accessible).updateProperty(.label, accessible.ptr, @as(c_int, -1));
+    _ = bubble.as(gobject.Object).refSink();
+    button.as(gtk.Widget).setHasTooltip(1);
+    _ = gtk.Widget.signals.query_tooltip.connect(button.as(gtk.Widget), *gtk.Box, showPaneDetails, bubble, .{ .destroyData = releasePaneDetails });
     tile.append(button.as(gtk.Widget));
     return pane_ref;
 }
 
+fn showPaneDetails(_: *gtk.Widget, _: c_int, _: c_int, _: c_int, tooltip: *gtk.Tooltip, bubble: *gtk.Box) callconv(.c) c_int {
+    tooltip.setCustom(bubble.as(gtk.Widget));
+    return 1;
+}
+
+fn releasePaneDetails(bubble: *gtk.Box) callconv(.c) void {
+    bubble.as(gobject.Object).unref();
+}
+
 pub const PaneButtonRef = struct {
+    identity: *gtk.Box,
+    title: *gtk.Label,
+    short_title: *gtk.Label,
+    secondary: *gtk.Box,
+    project: *gtk.Label,
+    has_source: bool,
+    terminal: bool,
     pane_id: []const u8,
     tile: *gtk.Widget,
     button: *gtk.Button,
@@ -360,14 +459,33 @@ pub const PaneButtonRef = struct {
         const gap = layout_policy.scaledPaneGridGap(map_width);
         const available = layout_policy.layoutMapPaneBodyWidth(map_width) - gap * (self.total_columns - 1);
         const slot_width = @divTrunc(available * self.column_span, self.total_columns);
-        const compact = slot_width < 64;
+        self.fit(slot_width);
+    }
+
+    pub fn fitExpanded(self: PaneButtonRef, card_width: c_int) void {
+        const gap = layout_policy.pane_grid_gap;
+        const available = card_width - (self.total_columns - 1) * gap;
+        self.fit(@divTrunc(available * self.column_span, self.total_columns));
+    }
+
+    fn fit(self: PaneButtonRef, slot_width: c_int) void {
+        const compact = slot_width < 79;
+        const stacked = slot_width < 50;
+        self.identity.as(gtk.Orientable).setOrientation(if (stacked) .vertical else .horizontal);
+        self.identity.as(gtk.Widget).setHalign(if (compact) .center else .start);
+        self.content.as(gtk.Widget).setHalign(if (compact) .center else .fill);
+        self.content.as(gtk.Widget).setValign(if (compact) .center else .start);
+        self.title.as(gtk.Widget).setVisible(@intFromBool(slot_width >= 140));
+        self.short_title.as(gtk.Widget).setVisible(@intFromBool(!compact and slot_width < 140));
+        self.secondary.as(gtk.Widget).setVisible(@intFromBool(!compact and self.has_source));
+        self.project.as(gtk.Widget).setVisible(@intFromBool(slot_width >= 204));
         const padding: c_int = if (compact) 2 else layout_policy.pane_tile_horizontal_padding;
         self.content.as(gtk.Widget).setMarginStart(padding);
         self.content.as(gtk.Widget).setMarginEnd(padding);
         self.content.as(gtk.Widget).setMarginTop(if (compact) 2 else layout_policy.pane_tile_vertical_padding);
         self.content.as(gtk.Widget).setMarginBottom(if (compact) 2 else layout_policy.pane_tile_vertical_padding);
-        self.status.as(gtk.Widget).setVisible(@intFromBool(!compact));
-        if (self.attention) |attention| attention.as(gtk.Widget).setVisible(@intFromBool(!compact and self.attention_visible));
+        self.status.as(gtk.Widget).setVisible(@intFromBool(!compact and self.terminal));
+        if (self.attention) |attention| attention.as(gtk.Widget).setVisible(@intFromBool(slot_width >= 140 and self.attention_visible));
     }
 };
 

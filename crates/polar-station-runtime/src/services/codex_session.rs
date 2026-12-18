@@ -16,8 +16,21 @@ fn error(code: &str, message: impl Into<String>) -> ControlCenterErrorV1 {
 
 fn catalog_error_message(code: &str) -> Option<&'static str> {
     Some(match code {
-        "codex_gateway_catalog_unavailable" => "This App server cannot verify this gateway’s model list.",
-        "codex_gateway_catalog_unreachable" => "Could not load models from this provider. Check that the provider is running.",
+        "profile_missing" => "The saved Profile file is missing on the selected Host. Restore it or choose another Profile for New.",
+        "profile_changed" => "The Profile or model catalog changed while being read. Retry after saving the file.",
+        "profile_invalid" | "profile_empty" | "profile_unreadable" => "Cannot load this Profile. Check the TOML and file access on the selected Host.",
+        "catalog_unreadable" | "catalog_invalid" => "Cannot load model_catalog_json on the App server Host. Check the path and catalog format.",
+        "profile_reader_unavailable" | "profile_home_unavailable" => "Cannot inspect Profiles on this Host. Check the Codex App server connection and access to its configuration directory.",
+        "profile_provider_mismatch" | "profile_gateway_mismatch" => "The Profile does not match this registered provider and gateway.",
+        "profile_model_mismatch" | "profile_model_missing" => "The selected model does not match the Profile catalog.",
+        "profile_effort_invalid" => "This model does not support the selected reasoning level.",
+        "loaded_settings_conflict" => "Codex returned another model or provider. Check the original Thread before reconnecting.",
+        "codex_gateway_catalog_unavailable" => "This gateway requires authentication. Station cannot read its models without credentials.",
+        "codex_gateway_address_unsupported" => "The gateway must use an HTTP or HTTPS loopback address on the App server machine.",
+        "codex_gateway_ssh_unavailable" => "Could not forward the model request over SSH. Reconnect to the selected Host and retry.",
+        "codex_gateway_catalog_timeout" => "The gateway model request timed out after 5 seconds. Retry when the provider is ready.",
+        "codex_gateway_http_error" => "The gateway returned an HTTP error for its model list. Check the provider URL and access settings.",
+        "codex_gateway_catalog_unreachable" => "Could not reach the gateway on the selected Host. Check the provider is running and the port is correct.",
         "codex_model_not_in_catalog" => "This model is unavailable from the selected provider. Refresh the model list and choose again.",
         "codex_model_required" => "Choose a model for the selected provider.",
         "codex_provider_not_in_catalog" => "This model provider is no longer configured on the App server.",
@@ -100,7 +113,7 @@ impl CodexControlService {
                 _ => return None,
             },
         };
-        let endpoints = self.catalog_endpoints().await;
+        let endpoints = if exact.is_none() { self.catalog_endpoints().await } else { Vec::new() };
         let states = self.states.read().await;
         let candidates = states.values().filter(|state| {
             let binding = &state.binding;
@@ -138,21 +151,29 @@ impl CodexControlService {
         &self, owner: &str, target: &str, runtime: &str, reference: Option<&str>, thread: Option<&str>,
     ) -> Option<CodexBindingV1> {
         if owner != self.owner { return None; }
+        let mut bindings = self.session_bindings(target, runtime, reference, thread).await.ok()?;
+        (bindings.len() == 1).then(|| bindings.remove(0))
+    }
+
+    pub(super) async fn session_bindings(
+        &self, target: &str, runtime: &str, reference: Option<&str>, thread: Option<&str>,
+    ) -> Result<Vec<CodexBindingV1>, &'static str> {
+        let owner = self.owner.as_str();
         let saved=self.registered_original(target,reference).await;
         if let Some((stored_owner,_,id))=&saved {
-            if owner!=stored_owner || thread.is_some_and(|value|value!=id) { return None; }
+            if owner!=stored_owner || thread.is_some_and(|value|value!=id) { return Err("binding_conflict"); }
         }
         let endpoints: Vec<_> = {
             let config = self.config.read().await;
-            if !config.enabled { return None; }
+            if !config.enabled { return Err("codex_disabled"); }
             config.endpoints.iter()
                 .filter(|endpoint| endpoint.owner_host_id == owner && endpoint.execution_target_id == target
                     && saved.as_ref().is_none_or(|(_,id,_)|id==&endpoint.id))
                 .map(|endpoint| endpoint.id.clone()).collect()
         };
-        if endpoints.is_empty() { return None; }
+        if endpoints.is_empty() { return Err("endpoint_not_found"); }
         let states = self.states.read().await;
-        let mut matches = states.values().map(|state| &state.binding).filter(|binding| {
+        let matches = states.values().map(|state| &state.binding).filter(|binding| {
             let original = match saved.as_ref().map(|(_,_,id)|id.as_str()).or(thread) {
                 Some(thread) => binding.thread_id == thread,
                 None => binding.session.as_ref().is_some_and(|session|
@@ -161,8 +182,7 @@ impl CodexControlService {
             };
             original && binding.owner_host_id == owner && endpoints.contains(&binding.endpoint_id)
         });
-        let binding = matches.next()?;
-        matches.next().is_none().then(|| binding.clone())
+        Ok(matches.take(2).cloned().collect())
     }
 
     async fn registered_original(
@@ -171,43 +191,52 @@ impl CodexControlService {
         reference: Option<&str>,
     ) -> Option<(String, String, String)> {
         let record = self.lifecycle.get()?.record_for(target, reference?).await?;
-        super::session_lifecycle::original_key(&record.launch.process)
+        super::session_lifecycle::codex_key(&record.launch.process)
     }
 
-    pub async fn catalog_for_session(
-        &self,
-        target: &str,
-        runtime: &str,
-        reference: &str,
-        thread: Option<&str>,
-    ) -> Vec<AgentSessionCatalogRowV1> {
-        let saved = self.registered_original(target, Some(reference)).await;
-        let states = self
-            .states
-            .read()
-            .await
-            .values()
-            .filter(|s| {
-                if let Some((owner, ep, id)) = &saved {
-                    return &s.binding.owner_host_id == owner
-                        && &s.binding.endpoint_id == ep
-                        && &s.binding.thread_id == id;
-                }
-                thread == Some(s.binding.thread_id.as_str())
-                    || s.binding.session.as_ref().is_some_and(|key| {
-                        key.execution_target.as_str() == target
-                            && (key.tmux_session_id == runtime || key.tmux_session_id == reference)
-                    })
-            })
-            .cloned()
-            .collect();
-        self.catalog_rows(states, &mut []).await
+    /// Already observed metadata is optional. It does not authorize sending.
+    pub async fn input_thread_context(
+        &self, source: &polar_station_session::discovery::SessionSource,
+    ) -> Option<polar_station_session::AgentContext> {
+        let states = self.states.read().await;
+        let state = states.values().find(|state| {
+            let binding = &state.binding;
+            binding.owner_host_id == source.owner && binding.endpoint_id == source.endpoint
+                && binding.thread_id == source.thread
+        })?;
+        Some(Self::observed_context(state))
+    }
+
+    /// Selected Session metadata only. Never project the terminal or agent catalog.
+    pub async fn agent_context(
+        &self, row: &polar_station_session::SessionView,
+    ) -> Option<polar_station_session::AgentContext> {
+        if row.kind != "codex_plane" { return None; }
+        let binding = self.original_session_binding(&self.owner, &row.target_id, &row.session_id,
+            row.managed_reference.as_deref(), row.original_agent_id.as_deref()).await?;
+        let states = self.states.read().await;
+        let state = states.get(&binding.binding_id).filter(|state| state.binding == binding)?;
+        Some(Self::observed_context(state))
+    }
+
+    fn observed_context(state: &CodexStateV1) -> polar_station_session::AgentContext {
+        polar_station_session::AgentContext {
+            title: catalog_title(state),
+            preview: state.metadata.preview.clone(),
+            status: catalog_status(state).into(),
+            updated_at: state.metadata.updated_at,
+            project_directory: state.metadata.cwd.clone(),
+        }
     }
 
     async fn catalog_rows(&self, bindings: Vec<CodexStateV1>, terminals: &mut [SessionRowProjectionV1]) -> Vec<AgentSessionCatalogRowV1> {
         // Take one consistent view of all managed terminals for the whole catalog.
         let records = if let Some(lifecycle) = self.lifecycle.get() { lifecycle.snapshot().await.sessions } else { Vec::new() };
         let config = self.config.read().await.clone();
+        let mut live = match self.lifecycle.get() {
+            Some(lifecycle) => lifecycle.live_codex_presentations(&records).await,
+            None => Default::default(),
+        };
         let mut rows: Vec<AgentSessionCatalogRowV1> = Vec::new();
         for state in bindings {
             let Some(endpoint) = config.endpoints.iter().find(|e| e.id == state.binding.endpoint_id) else { continue };
@@ -239,6 +268,7 @@ impl CodexControlService {
             }
             rows.push(AgentSessionCatalogRowV1 {
                 metadata: *state.metadata.clone(),
+                live_terminals: live.remove(&(state.binding.owner_host_id.clone(), endpoint.id.clone(), state.binding.thread_id.clone())).unwrap_or_default(),
                 terminals: associated,
                 terminal_aliases: Vec::new(),
                 execution_target_id: endpoint.execution_target_id.clone(), owner_host_id: state.binding.owner_host_id,
@@ -281,7 +311,7 @@ impl CodexControlService {
                 }
             }
             if record.is_none_or(|r| !matches!(r.status, polar_station_workspace::SessionRecoveryStatus::Ended | polar_station_workspace::SessionRecoveryStatus::Manual)
-                && super::session_lifecycle::original_key(&r.launch.process).is_some_and(|(owner,ep,id)|
+                && super::session_lifecycle::codex_key(&r.launch.process).is_some_and(|(owner,ep,id)|
                     owner==state.binding.owner_host_id && ep==state.binding.endpoint_id && id==state.binding.thread_id)) {
                 let identity = SessionIdentityV1 { execution_target_id:session.execution_target.to_string(),
                     tmux_session_id:record.map_or_else(|| session.tmux_session_id.clone(), |r| r.reference()) };
@@ -369,6 +399,7 @@ impl CodexControlService {
         let gate = target.operation_gate(); let _guard = gate.write().await;
         let terminal = target.managed_client(&network.ssh).await.map_err(|e|error("local_tmux_unavailable",e.to_string()))?;
         if let Some(record) = self.existing_terminal(&terminal, local.as_str(), &binding.thread_id).await? {
+            self.recover_terminal_binding(&record, &binding.owner_host_id, &binding.endpoint_id, &binding.thread_id).await?;
             return Ok(record);
         }
         let thread = history_thread(&read["thread"]);
@@ -397,6 +428,8 @@ impl CodexControlService {
             request_id: crate::host_identity::random_uuid_v4(), owner_host_id: owner.into(), command,
         }).await;
         match response.result {
+            CodexResultV1::Error { code } if code == Self::HISTORY_MIGRATION_REQUIRED =>
+                Err(error(&code, super::codex_conversation::MIGRATION_NOTICE)),
             CodexResultV1::Error { code } if code == "thread_release_pending" => Err(error(&code, "Station has stopped this task, closed its terminals and released its subscription. The app server still reports the conversation loaded; another client or its unload delay may be holding it. History is kept for Resume.")),
             CodexResultV1::Error { code } => Err(error(&code, format!("Cannot confirm the original Codex operation ({code}). Refresh its current state before retrying."))),
             result => Ok(result),
@@ -491,10 +524,14 @@ impl CodexControlService {
         }
     }
 
-    pub async fn history_detail_entry(&self, target: &str, endpoint: &str, thread_id: String) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
+    pub async fn history_detail_entry(&self, target: &str, endpoint: &str, thread_id: String, upgrade: Option<String>) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
         let owner = self.config.read().await.endpoints.iter().find(|e|e.id == endpoint && e.execution_target_id == target)
             .map(|e|e.owner_host_id.clone()).ok_or_else(||error("endpoint_changed","The app server no longer belongs to this Host."))?;
-        match self.end_rpc("desktop-history-detail", &owner, CodexCommandV1::ReadHistoryDetail { endpoint_id:endpoint.into(), thread_id }).await? {
+        let command = match upgrade {
+            Some(expected_revision) => CodexCommandV1::UpgradeHistory { endpoint_id: endpoint.into(), thread_id, expected_revision },
+            None => CodexCommandV1::ReadHistoryDetail { endpoint_id:endpoint.into(), thread_id },
+        };
+        match self.end_rpc("desktop-history-detail", &owner, command).await? {
             CodexResultV1::HistoryDetail { detail } => Ok(SessionEditorResultV1::HistoryDetail { detail }),
             _ => Err(error("invalid_history_response","The Host returned no conversation details.")),
         }
@@ -517,6 +554,29 @@ impl CodexControlService {
             CodexResultV1::Error { code } => Err(error(&code, format!("Could not connect to app server {endpoint} ({code})."))),
             _ => Err(error("invalid_endpoint_response", "The Host did not confirm the app server connection.")),
         }
+    }
+
+    pub(super) async fn read_run_profiles(&self, target: &str, endpoint: &str, model_provider: String, cwd: String, thread_id: Option<String>) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
+        let owner = self.config.read().await.endpoints.iter()
+            .find(|entry| entry.id == endpoint && entry.execution_target_id == target)
+            .map(|entry| entry.owner_host_id.clone())
+            .ok_or_else(|| error("endpoint_changed", "The App server changed."))?;
+        let command = CodexCommandV1::ReadRunProfiles { endpoint_id: endpoint.into(), model_provider: model_provider.clone(), cwd, thread_id: thread_id.clone() };
+        let remembered = if thread_id.is_none() {
+            self.ledger.profile_preference(target, &model_provider).map_err(|_|error("profile_store","Cannot read the last Profile."))?
+        } else { None };
+        let result = self.end_rpc("desktop-codex-run-profiles", &owner, command).await;
+        let mut profiles = match result {
+            Ok(CodexResultV1::RunProfiles { profiles }) => profiles,
+            other => {
+                let code = other.err().map(|e| e.code).unwrap_or_else(||"profile_reader_unavailable".into());
+                let mut unavailable = CodexProfilesV1::default();
+                unavailable.errors.insert(String::new(), format!("Cannot read Profiles on {target} ({code})."));
+                unavailable
+            }
+        };
+        if thread_id.is_none() { profiles.remembered = remembered; }
+        Ok(SessionEditorResultV1::RunProfiles { profiles })
     }
 
     pub(super) async fn read_run_catalog(&self, target: &str, endpoint: &str, model_provider: Option<String>) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
@@ -746,13 +806,13 @@ impl CodexControlService {
             .map_err(|e| error("existing_terminal_unavailable", e.to_string()))
     }
 
-    async fn recover_terminal_binding(
+    pub(super) async fn recover_terminal_binding(
         &self, record: &SessionFact, owner: &str, endpoint: &str, thread: &str,
     ) -> Result<(), ControlCenterErrorV1> {
         let stored = self.lifecycle.get().ok_or_else(|| error("terminal_unregistered", "Session service unavailable."))?
             .record_for(record.identity.execution_target_id.as_str(), record.identity.tmux_session_id.as_str()).await
             .ok_or_else(|| error("terminal_unregistered", "The original conversation has no saved terminal."))?;
-        if super::session_lifecycle::original_key(&stored.launch.process).as_ref()
+        if super::session_lifecycle::codex_key(&stored.launch.process).as_ref()
             .is_none_or(|(o,e,t)| o != owner || e != endpoint || t != thread) {
             return Err(error("terminal_endpoint_changed", "The terminal belongs to a different Codex conversation."));
         }
@@ -762,14 +822,34 @@ impl CodexControlService {
                 .map_err(|_| error("invalid_target", "Invalid original terminal target."))?,
             tmux_session_id: record.identity.tmux_session_id.to_string(),
         };
-        let binding = self.states.read().await.values()
+        let mut binding = self.states.read().await.values()
             .find(|state| state.binding.endpoint_id == endpoint && state.binding.thread_id == thread)
             .map(|state| state.binding.clone());
+        // A live TUI can outlive an explicit release. Only a verified user Open
+        // may reactivate that observation. OpenThread checks ambiguous bindings
+        // and the resumed identity before publishing the subscription.
+        if binding.is_none() && matches!(self.stored_thread(endpoint, thread), Err("thread_released")) {
+            binding = Some(self.open_agent_thread(
+                record.identity.execution_target_id.as_str(), endpoint, String::new(), None,
+                CodexTerminalStart { thread_id: Some(thread.to_owned()), ..Default::default() },
+            ).await?);
+        }
         if let Some(binding) = binding.filter(|b| b.session.as_ref() != Some(&session)) {
             self.associate_terminal_session(&binding.binding_id, session).await
                 .map_err(|code| error(code, "The terminal exists. Retry to reconnect its original conversation."))?;
         }
         Ok(())
+    }
+
+    /// Serialize New / Resume, Columbus Open and mutations of this same thread.
+    pub(super) async fn thread_operation(
+        &self, endpoint: &str, thread: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>, ControlCenterErrorV1> {
+        let gate = self.connection_attempts.gate(super::codex_connections::ConnectionKey::Thread(
+            endpoint.to_owned(), thread.to_owned(),
+        )).await;
+        tokio::time::timeout_at(super::control_center_service::attempt::deadline(), gate.lock_owned()).await
+            .map_err(|_| error("session_attempt_timeout", "Timed out waiting for another operation on this conversation."))
     }
 
     pub async fn create_terminal(
@@ -827,6 +907,15 @@ impl CodexControlService {
         ensure_codex_launcher(&client,Some(&directory)).await.map_err(|e|error("codex_dependency_unavailable",e.to_string()))?;
         let display_name = saved.as_ref().map(|t|t.display_name.clone()).or(name).unwrap_or_else(||
             std::path::Path::new(&directory).file_name().map(|v|v.to_string_lossy().into_owned()).unwrap_or_else(||"Codex".into()));
+        use super::session_lifecycle::shared_recovery::{ClaimedRecovery, Work};
+        let claim = if let Some(thread) = original {
+            let work = Work::Codex { socket:endpoint.socket_path.clone(), thread:thread.to_owned() };
+            let saved = lifecycle.saved_codex_id(&target_id, &endpoint.owner_host_id, &endpoint.id, thread, &endpoint.socket_path)
+                .await.map_err(|e| error("recovery_unavailable", e.to_string()))?;
+            Some(ClaimedRecovery::acquire(&client,work,saved,&display_name,Some(directory.clone()),None)
+                .await.map_err(|e|error("recovery_unavailable",e.to_string()))?)
+        } else { None };
+        let original_thread = original.is_some();
         mark("waiting for Codex",None,None)?;
         let response=self.dispatch("desktop-session-create",true,CodexRequestEnvelopeV1 {
             protocol_version:PROTOCOL_VERSION,api:CodexApiV1::CodexV1,request_id:crate::host_identity::random_uuid_v4(),
@@ -860,7 +949,7 @@ impl CodexControlService {
         let command=codex_cli_command(&endpoint.socket_path, &binding.thread_id, Some(&directory));
         launch.process=ProcessRestoreSpec::CodexAppServer{owner_host_id:binding.owner_host_id.clone(),endpoint_id:endpoint.id.clone(),thread_id:binding.thread_id.clone(),socket_path:endpoint.socket_path,tui_workspace:false};
         launch.startup_permission = permission;
-        let record=lifecycle.create_with_public_name(&client,ExecutionTargetId::new(&target_id).map_err(|e|error("invalid_target",e.to_string()))?,launch,Some(command),true).await
+        let record=lifecycle.create_claimed(&client,ExecutionTargetId::new(&target_id).map_err(|e|error("invalid_target",e.to_string()))?,launch,Some(command),true,claim).await
             .map_err(|e| { let mut failure = error("codex_terminal_failed",format!("The conversation exists, but its terminal could not open: {e}. Retry resumes the same conversation.")); failure.resume = Some(recovery.clone()); failure })?;
         mark("registering the terminal",Some(&binding.thread_id),Some(&record.reference()))?;
         let session=SessionKeyV1{execution_target:ExecutionTarget::new(target_id.clone()).expect("validated target"),tmux_session_id:record.reference()};
@@ -871,7 +960,11 @@ impl CodexControlService {
                 .map_err(|code| { let mut failure = error(code,"The conversation and terminal exist. Retry reuses them."); failure.resume = Some(recovery.clone()); failure })?;
         }
         self.publisher.publish(ApplicationStateApiV1::CodexV1);
-        Ok(lifecycle.created_fact(&record,&target.descriptor().display_name,network.ssh.transport_generation(&target_id).await).await)
+        let fact = lifecycle.created_fact(&record,&target.descriptor().display_name,network.ssh.transport_generation(&target_id).await).await;
+        if original_thread {
+            let _ = lifecycle.recovery_events.send((target_id, super::session_lifecycle::pane_recovery::Recheck::Session(record.reference())));
+        }
+        Ok(fact)
     }
 
     pub(super) async fn associate_terminal_session(
@@ -1005,16 +1098,11 @@ fn agreed_status_value<'a>(mut values: impl Iterator<Item = &'a str>) -> Option<
     values.all(|candidate| candidate == value).then(|| value.to_owned())
 }
 
-fn meaningful_thread_name(name: &str) -> Option<&str> {
-    let name = name.trim();
-    let generated = name.strip_prefix("Session-").is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()));
-    (!name.is_empty() && !generated && !matches!(name, "Codex conversation" | "Codex Session" | "New conversation")).then_some(name)
-}
+use polar_station_session::meaningful_thread_name;
 
 pub(super) fn catalog_title(state: &CodexStateV1) -> String {
-    if let Some(name) = state.thread_name.as_deref().and_then(meaningful_thread_name) { return name.into(); }
-    if let Some(preview) = state.metadata.preview.as_deref().filter(|p| !p.trim().is_empty()) {
-        return preview.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+    if let Some(title) = polar_station_session::thread_title(state.thread_name.as_deref(), state.metadata.preview.as_deref()) {
+        return title;
     }
     let time = state.metadata.created_at.and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
         .map(|t| format!("{} {:02}:{:02} UTC", t.date(), t.hour(), t.minute())).unwrap_or_else(|| "Undated".into());
@@ -1047,6 +1135,7 @@ pub(super) fn history_text(value: &serde_json::Value, limit: usize) -> Option<St
 }
 pub(super) fn history_thread(thread: &serde_json::Value) -> CodexHistoryThreadV1 {
     CodexHistoryThreadV1 {
+        history_mode: history_text(&thread["historyMode"], 32),
         model_provider: history_text(&thread["modelProvider"], 256),
         model: history_text(&thread["model"], 256),
         reasoning_effort: history_text(&thread["reasoningEffort"], 64),
@@ -1063,7 +1152,7 @@ pub(super) fn history_thread(thread: &serde_json::Value) -> CodexHistoryThreadV1
     }
 }
 pub(super) fn history_detail(thread: CodexHistoryThreadV1, turn: &serde_json::Value) -> CodexHistoryDetailV1 {
-    let mut detail = CodexHistoryDetailV1 { thread, turn_id:history_text(&turn["id"],256), turn_status:history_text(&turn["status"],64), user_text:None, assistant_text:None };
+    let mut detail = CodexHistoryDetailV1 { thread, upgrade: None, upgrade_revision: None, turn_id:history_text(&turn["id"],256), turn_status:history_text(&turn["status"],64), user_text:None, assistant_text:None };
     for item in turn["items"].as_array().into_iter().flatten() {
         match item["type"].as_str() {
             Some("userMessage") => {

@@ -16,6 +16,29 @@ pub const CODEX_COMPLETION_REPLY_ITEM_LIMIT: usize = 32;
 
 pub use polar_station_settings::{CodexRunOptionsV1, CodexSessionTemplateV1};
 
+/// Only displayable settings cross the desktop boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexProfileChoiceV1 {
+    pub name: String,
+    pub revision: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_window: Option<u64>,
+    pub web_search: Option<String>,
+    pub apps: Option<bool>,
+    #[serde(default)]
+    pub catalog_bound: bool,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexProfilesV1 {
+    pub choices: Vec<CodexProfileChoiceV1>,
+    pub remembered: Option<String>,
+    pub errors: std::collections::BTreeMap<String, String>,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexCatalogChoiceV1 {
     pub id: String,
@@ -214,7 +237,9 @@ pub enum CodexCommandV1 {
         file_reference: Option<String>,
     },
     ReadThreadPage { endpoint_id: String, thread_id: String, before: Option<polar_station_session::ConversationCursor>, #[serde(default, skip_serializing_if = "std::ops::Not::not")] watch: bool },
+    UpgradeHistory { endpoint_id: String, thread_id: String, expected_revision: String },
     ReadHistoryDetail { endpoint_id: String, thread_id: String },
+    ReadRunProfiles { endpoint_id: String, model_provider: String, cwd: String, thread_id: Option<String> },
     ReadRunCatalog { endpoint_id: String, model_provider: Option<String> },
     RenameThread { endpoint_id: String, thread_id: String, name: String },
     ReadDirectory { endpoint_id: String, path: String },
@@ -242,6 +267,13 @@ pub enum CodexCommandV1 {
     },
     ReleaseThread { binding_id: String, expected_revision: u64, turn_id: Option<String> },
     GetBindings,
+    /// Resolve only the selected original Session. Two matches signal a conflict.
+    GetSessionBindings {
+        target_id: String,
+        session_id: String,
+        managed_reference: Option<String>,
+        thread_id: Option<String>,
+    },
     GetCompletions {
         endpoint_id: Option<String>,
         before: Option<CodexCompletionCursor>,
@@ -314,6 +346,13 @@ impl CodexCommandV1 {
                 Ok(())
             }
             Self::GetUi | Self::GetSettings | Self::GetBindings | Self::GetTelegramStatus => Ok(()),
+            Self::GetSessionBindings { target_id, session_id, managed_reference, thread_id } => {
+                validate_stable_identifier(target_id, "Codex target")?;
+                validate_stable_identifier(session_id, "Codex Session")?;
+                if let Some(id) = managed_reference { validate_stable_identifier(id, "Managed Session")?; }
+                if let Some(id) = thread_id { validate_stable_identifier(id, "Codex Thread ID")?; }
+                Ok(())
+            }
             Self::SetupCurrentTelegram {
                 allowed_sender_id, ..
             } => {
@@ -391,6 +430,16 @@ impl CodexCommandV1 {
                 }
                 Ok(())
             }
+            Self::ReadRunProfiles { endpoint_id, model_provider, cwd, thread_id } => {
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                validate_stable_identifier(model_provider, "Codex model provider")?;
+                if let Some(id) = thread_id {
+                    validate_stable_identifier(id, "Codex Thread ID")?;
+                } else if !cwd.starts_with('/') || cwd.len() > 4096 || cwd.chars().any(char::is_control) {
+                    return Err(ProtocolValidationError::InvalidIdentifier("Profile working directory"));
+                }
+                Ok(())
+            }
             Self::ReadRunCatalog { endpoint_id, model_provider } => {
                 validate_stable_identifier(endpoint_id, "Codex endpoint")?;
                 if let Some(provider) = model_provider {
@@ -407,6 +456,14 @@ impl CodexCommandV1 {
                 }
                 if working_directory.as_ref().is_some_and(|v| v.is_empty() || v.len()>4096 || v.chars().any(char::is_control)) {
                     return Err(ProtocolValidationError::InvalidIdentifier("working directory"));
+                }
+                Ok(())
+            }
+            Self::UpgradeHistory { endpoint_id, thread_id, expected_revision } => {
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                if uuid::Uuid::parse_str(thread_id).is_err() || expected_revision.len() != 64
+                    || !expected_revision.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
                 }
                 Ok(())
             }
@@ -564,6 +621,7 @@ pub enum CodexResultV1 {
     },
     ThreadPage { page: polar_station_session::ConversationPage },
     HistoryDetail { detail: CodexHistoryDetailV1 },
+    RunProfiles { profiles: CodexProfilesV1 },
     RunCatalog { catalog: CodexRunCatalogV1 },
     Directories { paths: Vec<String> },
     History {
@@ -589,6 +647,8 @@ pub enum CodexResultV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexHistoryThreadV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -790,11 +850,21 @@ impl CodexResponseEnvelopeV1 {
 /// Read-only text for the selected history row. Never a generated summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexHistoryDetailV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<HistoryUpgradeV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_revision: Option<String>,
     pub thread: CodexHistoryThreadV1,
     pub turn_id: Option<String>,
     pub turn_status: Option<String>,
     pub user_text: Option<String>,
     pub assistant_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryUpgradeV1 {
+    Ready, Busy, Unsupported, Upgraded, Failed, Unknown,
 }
 
 

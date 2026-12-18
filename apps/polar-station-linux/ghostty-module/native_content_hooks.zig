@@ -10,7 +10,11 @@ pub const Hooks = struct {
     on_activated: ?*const fn (?*anyopaque, []const u8) void = null,
     on_selected: ?*const fn (?*anyopaque, []const u8) void = null,
     on_deselected: ?*const fn (?*anyopaque, *Window, []const u8, []const u8, []const u8) void = null,
+    on_seed_file: ?*const fn (?*anyopaque, *Window, []const u8) void = null,
     on_non_input: ?*const fn (?*anyopaque, *Window, []const u8) void = null,
+    pub fn seedFile(self: Hooks, window: *Window, pane: []const u8) void {
+        if (self.on_seed_file) |callback| callback(self.context, window, pane);
+    }
     pub fn nonInput(self: Hooks, window: *Window, pane: []const u8) void {
         if (self.on_non_input) |callback| callback(self.context, window, pane);
     }

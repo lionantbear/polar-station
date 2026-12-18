@@ -59,6 +59,10 @@ impl ToolSetupLaunchV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionEditorRequestV1 {
+    ListRecoverable { execution_target_id: String, cursor: Option<String> },
+    ResumeSelected { execution_target_id: String, operation_id: String, selections: Vec<RecoverySelectionV1> },
+    ReadRecoveryReceipt { execution_target_id: String, operation_id: String },
+    SessionsVisible,
     ListSshAliases,
     ListSshSetups,
     NoteSshSetup { setup_id: String, phase: SshSetupPhaseV1 },
@@ -71,6 +75,8 @@ pub enum SessionEditorRequestV1 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tpm_key: Option<polar_ssh::HardwareKeyRequest>,
     },
+    SaveFidoHandle { identity: polar_ssh::DeviceKey },
+    RestoreFidoHandle,
     ReleaseSshKey { identity: polar_ssh::DeviceKey },
     InspectTools { execution_target_id:String },
     DiscoverSshHostKey { destination: String, route_profile: crate::SshRouteProfileV1 },
@@ -89,7 +95,9 @@ pub enum SessionEditorRequestV1 {
     SetCreationYolo { yolo: bool },
     CheckEndpoint { execution_target_id: String, endpoint_id: String },
     EnsureLocalCodex { endpoint_id: String },
+    UpgradeHistory { execution_target_id: String, endpoint_id: String, thread_id: String, expected_revision: String },
     HistoryDetail { execution_target_id: String, endpoint_id: String, thread_id: String },
+    ReadRunProfiles { execution_target_id: String, endpoint_id: String, model_provider: String, cwd: String, thread_id: Option<String> },
     ReadRunCatalog { execution_target_id: String, endpoint_id: String, model_provider: Option<String> },
     ListCodexTemplates,
     SaveCodexTemplate { template: crate::CodexSessionTemplateV1 },
@@ -123,12 +131,50 @@ pub enum SessionEditorRequestV1 {
     },
 }
 impl SessionEditorRequestV1 {
+    pub fn ssh_probe_timeout(source: Option<polar_ssh::AgentSource>, jump: bool) -> std::time::Duration {
+        use polar_ssh::AgentSource;
+        let base = match source {
+            Some(AgentSource::PasswordFido2) => 120,
+            Some(_) => 45,
+            None => 15,
+        };
+        let hop = if jump { AgentSource::HANDSHAKE_SECS + AgentSource::PRIVATE_SIGN_SECS } else { 0 };
+        std::time::Duration::from_secs(base + hop) + source.map(AgentSource::signing_allowance).unwrap_or_default()
+    }
+
+    /// User interaction happens before and during the SSH probe. Neither phase should
+    /// consume the ordinary desktop write slot or its eight-second deadline.
+    pub fn ssh_interaction_timeout(&self) -> Option<std::time::Duration> {
+        use polar_ssh::{AgentSource, HardwareKeySource};
+        let seconds = match self {
+            Self::PrepareHardwareKey { key } => match key.kind.source() {
+                // Two password dialogs, device PIN, touch and encrypted storage.
+                HardwareKeySource::PasswordFido2 => 240,
+                HardwareKeySource::PrivateFido2 => 105,
+                _ => return None,
+            },
+            Self::SaveFidoHandle { .. } | Self::RestoreFidoHandle => 180,
+            Self::ReleaseSshKey { identity } if identity.source == AgentSource::PasswordFido2 => 90,
+            Self::DiscoverSshHostKey { route_profile, .. } if route_profile.0.uses_jump_hosts() =>
+                Self::ssh_probe_timeout(None, true).as_secs() + 5,
+            Self::ProbeSshDestination { identity, route_profile, .. } =>
+                Self::ssh_probe_timeout(identity.as_ref().map(|k| k.source), route_profile.as_ref().is_some_and(|p| p.0.uses_jump_hosts())).as_secs() + 5,
+            Self::ApplySshHost { machine, .. } =>
+                Self::ssh_probe_timeout(machine.identity.as_ref().map(|k| k.source), machine.route_profile.as_ref().is_some_and(|p| p.0.uses_jump_hosts())).as_secs() + 10,
+            _ => return None,
+        };
+        Some(std::time::Duration::from_secs(seconds))
+    }
+
     pub fn is_read_only(&self) -> bool {
         match self {
+            Self::SaveFidoHandle { .. } | Self::RestoreFidoHandle => false,
             Self::InstallReplacementSshKey { .. } | Self::RevokePreviousSshKey { .. } | Self::InspectSshConfiguration { .. } => false,
-            Self::NoteSshSetup { .. } | Self::ListSshSetups | Self::ReleaseSshKey { .. } | Self::PrepareDeviceKey { .. } | Self::ReadCreatedHardwareKey { .. } | Self::PrepareHardwareKey { .. } | Self::ListSshKeys { .. } | Self::SetCreationYolo { .. } | Self::PrepareTools { .. } | Self::EnsureLocalCodex { .. } | Self::DiscoverSshHostKey { .. } | Self::ProbeSshDestination { .. } | Self::ApplySshHost { .. } | Self::PrepareSshLogin { .. } | Self::SaveCodexTemplate { .. } => false,
+            Self::ListRecoverable { .. } | Self::ReadRecoveryReceipt { .. } => true,
+            Self::ResumeSelected { .. } | Self::UpgradeHistory { .. } => false,
+            Self::SessionsVisible | Self::NoteSshSetup { .. } | Self::ListSshSetups | Self::ReleaseSshKey { .. } | Self::PrepareDeviceKey { .. } | Self::ReadCreatedHardwareKey { .. } | Self::PrepareHardwareKey { .. } | Self::ListSshKeys { .. } | Self::SetCreationYolo { .. } | Self::PrepareTools { .. } | Self::EnsureLocalCodex { .. } | Self::DiscoverSshHostKey { .. } | Self::ProbeSshDestination { .. } | Self::ApplySshHost { .. } | Self::PrepareSshLogin { .. } | Self::SaveCodexTemplate { .. } => false,
             Self::ListTpmKeyTypes | Self::ListHardwareKeyTypes { .. } | Self::ListSshAliases | Self::InspectTools { .. } | Self::CheckEndpoint { .. } | Self::HistoryDetail { .. }
-            | Self::History { .. } | Self::ReadRunCatalog { .. } | Self::ListCodexTemplates
+            | Self::History { .. } | Self::ReadRunProfiles { .. } | Self::ReadRunCatalog { .. } | Self::ListCodexTemplates
             | Self::LaunchContext { .. }
             | Self::BrowseDirectory { .. }
             | Self::PreviewEndAgent { .. }
@@ -138,6 +184,22 @@ impl SessionEditorRequestV1 {
 
     pub(crate) fn validate(&self) -> Result<(), ProtocolValidationError> {
         let target = match self {
+            Self::ListRecoverable { execution_target_id, cursor } => {
+                if cursor.as_ref().is_some_and(|s| !hex_id(s,64)) {return Err(ProtocolValidationError::InvalidControlCenterCommand);}
+                execution_target_id
+            }
+            Self::ResumeSelected { execution_target_id, selections, operation_id } => {
+                crate::validate_stable_identifier(operation_id, "operation ID")?;
+                let mut unique = std::collections::BTreeSet::new();
+                if !(1..=9).contains(&selections.len()) || !selections.iter().all(|s| s.valid() && unique.insert(&s.reference[..64])) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                execution_target_id
+            }
+            Self::ReadRecoveryReceipt { execution_target_id, operation_id } => {
+                crate::validate_stable_identifier(operation_id, "operation ID")?;
+                execution_target_id
+            }
             Self::InstallReplacementSshKey { execution_target_id, identity, expected_revision } => {
                 if !identity.validate() || expected_revision.len() != 64 { return Err(ProtocolValidationError::InvalidControlCenterCommand); }
                 execution_target_id
@@ -150,7 +212,7 @@ impl SessionEditorRequestV1 {
             }
             Self::PrepareTools { execution_target_id,tmux,codex,codex_service,claude,claude_login,.. } => { if (!codex && !tmux && !claude) || (*codex_service && !codex) || (*claude_login && !claude) {return Err(ProtocolValidationError::InvalidControlCenterCommand)} execution_target_id },
             Self::InspectTools { execution_target_id } => execution_target_id,
-            Self::ListSshSetups | Self::ListTpmKeyTypes | Self::ListHardwareKeyTypes { .. } | Self::ListSshAliases => return Ok(()),
+            Self::SessionsVisible | Self::ListSshSetups | Self::ListTpmKeyTypes | Self::ListHardwareKeyTypes { .. } | Self::ListSshAliases => return Ok(()),
             Self::PrepareDeviceKey { tpm_key } => return if tpm_key.as_ref().is_none_or(|key| key.kind.source() == polar_ssh::HardwareKeySource::Tpm && key.valid_name()) {
                 Ok(())
             } else {
@@ -162,7 +224,11 @@ impl SessionEditorRequestV1 {
                 Err(ProtocolValidationError::InvalidControlCenterCommand)
             },
             Self::NoteSshSetup { setup_id, .. } => return crate::validate_stable_identifier(setup_id,"SSH setup"),
-            Self::ReleaseSshKey { identity } => return if identity.validate() && identity.wait_for_unlock { Ok(()) } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
+            Self::RestoreFidoHandle => return Ok(()),
+            Self::SaveFidoHandle { identity } => return if identity.validate() && identity.source == polar_ssh::AgentSource::PasswordFido2 && !identity.wait_for_unlock {
+                Ok(())
+            } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
+            Self::ReleaseSshKey { identity } => return if identity.validate() && (identity.wait_for_unlock || identity.source == polar_ssh::AgentSource::PasswordFido2) { Ok(()) } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
             Self::ListSshKeys { destination, .. } | Self::InspectSshConfiguration { destination } => return if crate::is_canonical_ssh_destination(destination) { Ok(()) } else { Err(ProtocolValidationError::InvalidControlCenterCommand) },
             Self::ApplySshHost { machine, expected_revision, confirmation } => {
                 crate::validate_stable_identifier(&machine.id, "execution target")?;
@@ -205,8 +271,16 @@ impl SessionEditorRequestV1 {
                 crate::validate_stable_identifier(endpoint_id, "Codex endpoint")?;
                 execution_target_id
             }
+            Self::UpgradeHistory { execution_target_id, endpoint_id, thread_id, expected_revision } => {
+                crate::CodexCommandV1::UpgradeHistory { endpoint_id: endpoint_id.clone(), thread_id: thread_id.clone(), expected_revision: expected_revision.clone() }.validate()?;
+                execution_target_id
+            }
             Self::HistoryDetail { execution_target_id, endpoint_id, thread_id } => {
                 crate::CodexCommandV1::ReadHistoryDetail { endpoint_id: endpoint_id.clone(), thread_id: thread_id.clone() }.validate()?;
+                execution_target_id
+            }
+            Self::ReadRunProfiles { execution_target_id, endpoint_id, model_provider, cwd, thread_id } => {
+                crate::CodexCommandV1::ReadRunProfiles { endpoint_id: endpoint_id.clone(), model_provider: model_provider.clone(), cwd: cwd.clone(), thread_id: thread_id.clone() }.validate()?;
                 execution_target_id
             }
             Self::ReadRunCatalog { execution_target_id, endpoint_id, model_provider } => {
@@ -356,10 +430,13 @@ pub struct SessionTargetToolsV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEditorResultV1 {
+    RecoverablePage { items: Vec<RecoveryCandidateV1>, next_cursor: Option<String> },
+    RecoveryReceipt { operation_id: String, items: Vec<RecoveryItemResultV1> },
     Tools { tools:Vec<SessionTargetToolsV1> },
     SshKeyReleased,
     SshAuthorizationChanged,
     SshConfiguration { summary: polar_ssh::SshConfigurationSummary },
+    SessionsVisibilityNoted,
     SshSetupNoted,
     SshSetups { machines: Vec<crate::MachineConnectionV1> },
     SshKeys { keys: Vec<polar_ssh::AgentKey> },
@@ -381,7 +458,9 @@ pub enum SessionEditorResultV1 {
     },
     SshHostKeyDiscovered { observation: polar_ssh::SshServerKeyObservation },
     SshHostKeyChanged { change: polar_ssh::SshServerKeyChange },
+    HistoryCommandOpened { session: crate::SessionIdentityV1 },
     HistoryDetail { detail: crate::CodexHistoryDetailV1 },
+    RunProfiles { profiles: crate::CodexProfilesV1 },
     RunCatalog { catalog: crate::CodexRunCatalogV1 },
     CodexTemplates { templates: Vec<crate::CodexSessionTemplateV1> },
     History { threads: Vec<crate::CodexHistoryThreadV1>, next_cursor: Option<String> },
@@ -467,6 +546,10 @@ impl SessionEditorResultV1 {
                     Err(ProtocolValidationError::InvalidControlCenterCommand)
                 }
             }
+            Self::HistoryCommandOpened { session } => {
+                crate::validate_stable_identifier(&session.execution_target_id, "execution target")?;
+                crate::validate_stable_identifier(&session.tmux_session_id, "Command session")
+            }
             Self::ToolsPrepared {setup} => setup.validate(),
             Self::ToolsLaunched {execution_target_id} => crate::validate_stable_identifier(execution_target_id,"execution target"),
             Self::Tools { tools } => {
@@ -479,8 +562,21 @@ impl SessionEditorResultV1 {
                 }
                 Ok(())
             }
-            Self::History { .. } | Self::HistoryDetail { .. } | Self::RunCatalog { .. } | Self::CreationYolo { .. }
-            | Self::SshSetupNoted | Self::SshKeyReleased | Self::SshAuthorizationChanged | Self::EndpointReady | Self::EndpointLoginRequired => Ok(()),
+            Self::RecoverablePage { items, next_cursor } => {
+                if items.len()>30 || items.iter().any(|i|!i.selection.valid() || i.title.len()>768 || i.original.len()>1024 || i.directory.as_ref().is_some_and(|d|d.len()>4096)) || next_cursor.as_ref().is_some_and(|c| !hex_id(c,64)) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                Ok(())
+            }
+            Self::RecoveryReceipt { operation_id, items } => {
+                if items.len()>9 || items.iter().any(|i| !hex_id(&i.reference,128) ||
+                    i.session.is_some()!=matches!(i.outcome,RecoveryOutcomeV1::Reused|RecoveryOutcomeV1::Restored)) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                crate::validate_stable_identifier(operation_id, "operation ID")
+            }
+            Self::History { .. } | Self::HistoryDetail { .. } | Self::RunProfiles { .. } | Self::RunCatalog { .. } | Self::CreationYolo { .. }
+            | Self::SessionsVisibilityNoted | Self::SshSetupNoted | Self::SshKeyReleased | Self::SshAuthorizationChanged | Self::EndpointReady | Self::EndpointLoginRequired => Ok(()),
             Self::LaunchContext { directory, .. } | Self::Directory { directory } => {
                 crate::validate_stable_identifier(
                     &directory.execution_target_id,
@@ -538,6 +634,45 @@ impl SessionEditorResultV1 {
             }
         }
     }
+}
+
+
+
+
+fn hex_id(s:&str, len:usize) -> bool {
+    s.len()==len && s.bytes().all(|c|c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoverySelectionV1 {
+    pub reference: String,
+    pub revision: String,
+}
+impl RecoverySelectionV1 {
+    fn valid(&self)->bool {hex_id(&self.reference,128) && hex_id(&self.revision,32)}
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryCandidateV1 {
+    pub selection: RecoverySelectionV1,
+    pub harness: String,
+    pub title: String,
+    pub directory: Option<String>,
+    pub original: String,
+    pub verified_ms: u64,
+    pub state: String,
+    pub selectable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum RecoveryOutcomeV1 { Reused, Restored, InProgress, Stale, Conflict, Unavailable, Unknown }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryItemResultV1 {
+    pub reference: String,
+    pub outcome: RecoveryOutcomeV1,
+    pub session: Option<crate::SessionIdentityV1>,
 }
 
 

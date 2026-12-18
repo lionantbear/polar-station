@@ -1,4 +1,6 @@
 mod pty;
+#[cfg(unix)]
+mod program_status;
 pub(super) mod terminfo;
 mod lifetime;
 pub use lifetime::TerminalLifetimes;
@@ -200,13 +202,15 @@ pub async fn attach_terminal(
     if let Some(backend) = prepared.as_mut() {
         backend.wait_prepared().await?;
     }
-    if desktop && (!remote_confirmed || lifecycle.record_for(binding.execution_target.as_str(),&binding.tmux_session_id).await.is_none()) {
-        lifecycle.inspect_pane(&attach.client,binding.execution_target.as_str(),&binding.tmux_session_id,attach.transport_generation.as_ref()).await?;
-    }
+    let rejoin = if desktop && (!remote_confirmed || lifecycle.record_for(binding.execution_target.as_str(),&binding.tmux_session_id).await.is_none()) {
+        lifecycle.inspect_pane(&attach.client,binding.execution_target.as_str(),&binding.tmux_session_id,attach.transport_generation.as_ref()).await?
+    } else { None };
     let gate = target.operation_gate();
     let _operation = tracing::Instrument::instrument(gate.read(),
         tracing::info_span!(target: "polar_station_operation", "terminal_gate_wait", component="Terminal")).await;
-    let identity = if remote_confirmed {
+    let identity = if let Some(proof) = rejoin {
+        proof.finish(&lifecycle, attach.transport_generation.as_ref()).await?
+    } else if remote_confirmed {
         tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_remote_attach_confirmed");
         speculative
             .as_ref()
@@ -253,10 +257,14 @@ pub async fn attach_terminal(
             && reference.server_generation == observed_generation,
             "Original mobile Session changed during attach");
     }
+    let reports_program = lifecycle.reports_program_status(
+        binding.execution_target.as_str(), &binding.tmux_session_id, &identity,
+    ).await;
     let plan = attach
         .client
         .prepare_terminal_session(&identity.session_id)?
-        .read_only(consumer.read_only_reference.is_some());
+        .read_only(consumer.read_only_reference.is_some())
+        .program_status(reports_program);
     anyhow::ensure!(
         attach.transport_generation
             == ssh
@@ -288,6 +296,7 @@ pub async fn attach_terminal(
     } else {
         spawn_backend(&consumer, terminal_type, plan, Some(identity), false, &lifetimes, transport).await?
     };
+    backend.reports_program = reports_program;
     backend.trace_consumer_id = consumer.status().consumer_id.clone();
     backend.size_client_provider = Some((target, ssh, attach.transport_generation.clone()));
     tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_backend_released",
@@ -670,6 +679,7 @@ pub struct BackendPty {
     stop_request: Option<lifetime::Stop>,
     exited: watch::Receiver<Option<BackendPtyEvent>>,
     completion: Option<tokio::sync::oneshot::Receiver<Result<lifetime::Cleanup>>>,
+    reports_program: bool,
     first_output_pending: bool,
     terminal_size: TerminalSizeV1,
     tmux_client: TmuxClient,
@@ -1148,6 +1158,7 @@ impl BackendPty {
             stop_request: Some(stop),
             exited,
             completion: Some(completion),
+            reports_program: false,
             first_output_pending: true,
             terminal_size: size,
             tmux_client: guarded

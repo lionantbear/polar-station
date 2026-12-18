@@ -5,14 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
-pub const MOBILE_VERSION: u16 = 6;
+pub const MOBILE_VERSION: u16 = 7;
 pub const MOBILE_WSS_PATH: &str = "/v1/station/mobile";
-pub const MOBILE_WSS_SUBPROTOCOL: &str = "polar.station.mobile.v6";
+pub const MOBILE_WSS_SUBPROTOCOL: &str = "polar.station.mobile.v7";
 pub const MOBILE_WSS_SERVICE: &str = "_polar-stn-mob._tcp.local.";
 pub const MOBILE_PAIR_SERVICE: &str = "_polar-stn-pair._tcp.local.";
 pub const MOBILE_SERVICE_PORT: u16 = 47821;
 pub const MOBILE_ADDRESS_LIMIT: usize = 8;
 pub const MOBILE_INBOX_PAGE_SIZE: usize = 20;
+pub use polar_station_inbox::RETENTION_MS as NOTICE_RETENTION_MS;
 pub const MOBILE_MAX_MESSAGE_BYTES: usize = 64 * 1024;
 pub const MOBILE_MAX_PAIR_FRAME_BYTES: usize = 16 * 1024;
 pub const MOBILE_LIST_METHOD: &str = "station.mobile.sessions.list";
@@ -120,9 +121,28 @@ pub struct MobileInboxReadV1 {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct MobileInboxPositionV1 {
+    pub token: String,
     pub created_at_ms: u64,
     pub id: String,
 }
+
+impl MobileInboxPositionV1 {
+    fn authenticated(scope:&str, stamp:u64,id:&str)->Vec<u8>{
+        serde_json::to_vec(&("polar-station-mobile/notices/v1",scope,stamp,id)).expect("notice position")
+    }
+    pub fn issue(key:&[u8;32],scope:&str,created_at_ms:u64,id:String)->Self{
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        let tag=crate::crypto::hmac_sha256(key,&Self::authenticated(scope,created_at_ms,&id));
+        Self{token:URL_SAFE_NO_PAD.encode(tag),created_at_ms,id}
+    }
+    pub fn matches_scope(&self,key:&[u8;32],scope:&str)->bool{
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        self.token.len()==43 && self.id.len()<=768 && URL_SAFE_NO_PAD.decode(&self.token).is_ok_and(|tag|
+            crate::crypto::verify_proof(key,&Self::authenticated(scope,self.created_at_ms,&self.id),&tag).is_ok())
+    }
+}
+
+
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

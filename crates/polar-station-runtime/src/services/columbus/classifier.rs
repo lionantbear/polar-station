@@ -16,12 +16,12 @@ impl ColumbusStore {
         &self,
         mut doc: SessionDocument,
         params: &Value,
-    ) -> Result<()> {
+    ) -> Result<super::capture::Admission> {
         let item = &params["item"];
-        if item["type"] != "userMessage" { return Ok(()); }
+        if item["type"] != "userMessage" { return Ok(super::capture::Admission::Filtered); }
         let turn = params["turnId"].as_str().context("missing turn")?;
         let Some((id, _, text)) = crate::services::codex_conversation::message(params) else {
-            return Ok(());
+            return Ok(super::capture::Admission::Filtered);
         };
         doc.record_input(
             id,
@@ -39,9 +39,9 @@ impl ColumbusStore {
         )?;
         if !doc.inputs.is_empty() && !doc.path.as_deref().is_some_and(super::is_assistant_workdir) {
             doc.normalize_inputs();
-            self.capture.offer(doc)?;
+            return self.capture.offer(doc);
         }
-        Ok(())
+        Ok(super::capture::Admission::Filtered)
     }
 }
 

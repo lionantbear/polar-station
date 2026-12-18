@@ -20,7 +20,7 @@ impl crate::runtime::DictateRuntime {
         let original = polar_voice::transcription::clean_transcript_spacing(&record.confirmed_transcript[record.cleaned_prefix_parts..].join(" "));
         // Only provider-confirmed segments reach this path. Missing punctuation
         // does not make that confirmation provisional or justify delaying work.
-        let cleanup = self.cleanup_provider()?;
+        let cleanup = self.cleanup_provider(record)?;
         self.cancel_preparation(&record.id);
         let context = record.cleanup_reference_context(self.recording_context(record)?)?;
         let source = record.confirmed_transcript.clone();

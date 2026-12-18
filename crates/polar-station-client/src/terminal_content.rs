@@ -148,7 +148,7 @@ impl ResponseIdentity {
         self.response(PaneContentResultV1::Accepted { binding })
     }
 
-    fn detached(self) -> PaneContentResponseV1 {
+    pub(crate) fn detached(self) -> PaneContentResponseV1 {
         self.response(PaneContentResultV1::Detached)
     }
 

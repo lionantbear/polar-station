@@ -28,10 +28,8 @@
                     windowContext.settingsNavigation.completeBack()
                 }
             case "station_backend":
-                Color.clear.onAppear {
-                    PolarStationRuntime.shared.openBackendSettings()
-                    windowContext.settingsNavigation.completeBack()
-                }
+                StationHostPreferences(socket: model.selectedBackendSocket ?? PolarTmuxSocketPath.resolve(), model: model)
+                    .id(model.selectedBackendSocket)
             case "workspace_layout":
                 Button("Open Layout") {
                     PolarStationRuntime.shared.previewWorkspace(windowContext.executor.workspaceID, in: windowContext)
@@ -156,7 +154,6 @@
                 updateSessionSummary: {model.updateSessionSummarySettings($0,editLease:editLease)},
                 testSessionSummary: model.testSessionSummaryProvider,
                 inspectCodexNotify: model.inspectCodexNotify,
-                configureCodexNotify: model.configureCodexNotify,
                 openConnections: { PolarStationRuntime.shared.openSettingsRoute(.init(page:"connections"), in: windowContext) },
                 openResources: openResources,
                 openConnectors:openConnectors,
@@ -914,6 +911,162 @@
                     if preference?.workspace_id == id { message = error.localizedDescription }
                 }
             }
+        }
+    }
+    struct StationHostPreferences: View {
+        struct Projection: Decodable {
+            let enabled, follow, running: Bool
+            let detail, impact: String
+            let status, scope, heading, background, background_detail, default_label: String
+            let app, app_detail, note, warning, apply, cancel, advanced, error: String
+            let `switch`: String
+        }
+
+        let socket: URL
+        @ObservedObject var model: ControlCenterStore
+        private var connected: Bool {
+            guard case .ready = model.backendAvailability else { return false }
+            return (model.selectedBackendSocket ?? PolarTmuxSocketPath.resolve()).standardizedFileURL == socket.standardizedFileURL
+        }
+        @State private var view: Projection?
+        @State private var follow = false
+        @State private var failure: String?
+
+        @State private var busy = false
+        @State private var confirm: UInt8?
+
+        private func refresh(_ action: UInt8, keepDraft: Bool = false) {
+            guard !busy else { return }
+            let local = socket.standardizedFileURL == PolarTmuxSocketPath.resolve().standardizedFileURL
+            busy = true
+            Task {
+                defer { busy = false }
+                let payload = await Task.detached {
+                    guard let raw = polar_station_host_lifetime(local, action) else { return Data() }
+                    defer { polar_station_desktop_string_free(raw) }
+                    return Data(String(cString: raw).utf8)
+                }.value
+                do {
+                    let result = try JSONDecoder().decode(Projection.self, from: payload)
+                    failure = result.error.isEmpty ? nil : result.error
+                    if result.error.isEmpty {
+                        let editing = view.map { $0.follow != follow } ?? false
+                        view = result
+                        if action < 3 && !(keepDraft && editing) { follow = result.follow }
+                        if action >= 3 && result.running { PolarStationRuntime.shared.reconnectLocalHost() }
+                    }
+                } catch { failure = error.localizedDescription }
+            }
+        }
+
+        var body: some View {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let v = view {
+                        HStack {
+                            Circle().fill(v.running ? Color.green : Color.secondary).frame(width: 8, height: 8)
+                            Text(v.status).bold()
+                            if v.enabled, let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                                Text("v" + version).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(v.scope).font(.caption).foregroundStyle(.secondary)
+                            if v.enabled {
+                                Button { refresh(0, keepDraft: true) } label: { Image(systemName: "arrow.clockwise") }
+                                    .buttonStyle(.plain).help("Refresh Host status").accessibilityLabel("Refresh Host status")
+                            }
+                        }
+                        if v.enabled {
+                            if v.running {
+                                Text(connected ? "Desktop connected" : "Desktop disconnected. Check for a macOS authorization prompt.")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            if !v.detail.isEmpty {
+                                Text(v.detail).font(.callout).foregroundStyle(.secondary)
+                            }
+                            HStack {
+                                if v.running {
+                                    Button("Restart Host…") { confirm = 5 }
+                                    Button("Stop Host…", role: .destructive) { confirm = 4 }
+                                } else {
+                                    Button("Start Host") { refresh(3) }.buttonStyle(.borderedProminent)
+                                }
+                                if busy { ProgressView().controlSize(.small) }
+                            }
+                            Divider()
+                        }
+                        Text(v.heading).font(.headline)
+                        VStack(spacing: 10) {
+                            option(false, v.background, v.background_detail, v.default_label)
+                            option(true, v.app, v.app_detail, nil)
+                        }.disabled(!v.enabled)
+                        Text(v.note).font(.callout).foregroundStyle(.secondary)
+                        if v.enabled && follow != v.follow {
+                            Text("Current: " + (v.follow ? v.app : v.background)).font(.callout).foregroundStyle(.secondary)
+                            if follow { Text(v.warning).foregroundStyle(.orange) }
+                            HStack {
+                                Spacer()
+                                Button(v.cancel) { refresh(0) }.keyboardShortcut(.cancelAction)
+                                Button(v.apply) { refresh(follow ? 2 : 1) }.buttonStyle(.borderedProminent)
+                            }
+                        }
+                        Divider()
+                        Text(v.advanced.uppercased()).font(.caption).foregroundStyle(.secondary)
+                        Button {
+                            PolarStationRuntime.shared.openBackendSettings()
+                        } label: {
+                            HStack { Text(v.switch); Spacer(); Image(systemName: "chevron.right") }
+                                .contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                    }
+                    if let failure {
+                        Text(failure).foregroundStyle(.red)
+                        Button("Retry") { refresh(0) }
+                    }
+                }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            }.disabled(busy)
+            .onAppear { refresh(0) }
+            .onChange(of: connected) { _ in refresh(0, keepDraft: true) }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
+                if confirm == nil { refresh(0, keepDraft: true) }
+            }
+            .alert(isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } })) {
+                let action = confirm ?? 4
+                let title = action == 4 ? "Stop Host" : "Restart Host"
+                let effect = action == 4 ? " Select Start Host to resume service." : " The Host will start again automatically."
+                let button: Alert.Button = action == 4
+                    ? .destructive(Text(title)) { refresh(action) }
+                    : .default(Text(title)) { refresh(action) }
+                return Alert(title: Text(title + "?"), message: Text((view?.impact ?? "") + effect),
+                             primaryButton: .cancel(), secondaryButton: button)
+            }
+        }
+
+        private func option(_ value: Bool, _ title: String, _ detail: String, _ badge: String?) -> some View {
+            let selected = follow == value
+            return Button { follow = value } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(title).bold()
+                        Text(detail).font(.callout).foregroundStyle(.secondary)
+                        if let badge { Text(badge).font(.caption).foregroundStyle(Color.accentColor) }
+                    }.fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(selected ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? Color.accentColor : Color.secondary.opacity(0.3)))
+                    .contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
+                .onMoveCommand { direction in
+                    switch direction {
+                    case .up, .left: follow = false
+                    case .down, .right: follow = true
+                    default: break
+                    }
+                }
         }
     }
 #endif

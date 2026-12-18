@@ -11,12 +11,13 @@ diff --git a/include/ghostty.h b/include/ghostty.h
  GHOSTTY_API void ghostty_surface_free(ghostty_surface_t);
  GHOSTTY_API void* ghostty_surface_userdata(ghostty_surface_t);
  GHOSTTY_API ghostty_app_t ghostty_surface_app(ghostty_surface_t);
-@@ -1188,6 +1191,8 @@
+@@ -1188,6 +1191,9 @@
  GHOSTTY_API void ghostty_surface_draw(ghostty_surface_t);
  GHOSTTY_API void ghostty_surface_set_content_scale(ghostty_surface_t, double, double);
  GHOSTTY_API void ghostty_surface_set_focus(ghostty_surface_t, bool);
 +GHOSTTY_API void ghostty_surface_set_polar_native_control(ghostty_surface_t, bool);
 +GHOSTTY_API bool ghostty_surface_synchronize_polar_font_size(ghostty_surface_t, float);
++GHOSTTY_API bool ghostty_surface_set_station_visibility(ghostty_surface_t, bool);
  GHOSTTY_API void ghostty_surface_set_occlusion(ghostty_surface_t, bool);
  GHOSTTY_API void ghostty_surface_set_size(ghostty_surface_t, uint32_t, uint32_t);
  GHOSTTY_API ghostty_surface_size_s ghostty_surface_size(ghostty_surface_t);
@@ -669,16 +670,19 @@ diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/maco
              surfaceView.focusDidChange(focused)
              if focused { newlyFocused = surfaceView }
          }
-@@ -425,6 +440,9 @@
- 
-     /// Prompt the user to change the tab/window title.
-     func promptTabTitle() {
-+        #if POLAR_STATION
-+        if PolarStationRuntime.shared.nativeAction("rename_tab", controller: self) { return }
-+        #endif
-         guard let window else { return }
- 
-         let alert = NSAlert()
+@@ -444,3 +459,3 @@
+-        alert.beginSheetModal(for: window) { [weak self] response in
++        alert.beginSheetModal(for: window.tabGroup?.selectedWindow ?? window) { [weak self] response in
+             guard let self else { return }
+             guard response == .alertFirstButtonReturn else { return }
+@@ -448,4 +463,7 @@
+             let newTitle = textField.stringValue
++            #if POLAR_STATION
++            if PolarStationRuntime.shared.nativeAction("rename_tab", controller: self, title: newTitle) { return }
++            #endif
+             if newTitle.isEmpty {
+                 self.titleOverride = nil
+             } else {
 @@ -470,6 +488,9 @@
          _ node: SplitTree<Ghostty.SurfaceView>.Node,
          withConfirmation: Bool = true
@@ -750,8 +754,10 @@ diff --git a/macos/Sources/Features/Terminal/BaseTerminalController.swift b/maco
 +        #endif
          for view in surfaceTree {
 +            let visible = windowVisible && !view.isHiddenOrHasHiddenAncestor
-             if let surface = view.surface, view.isWindowVisible != visible {
-                 ghostty_surface_set_occlusion(surface, visible)
+-            if let surface = view.surface, view.isWindowVisible != visible {
+-                ghostty_surface_set_occlusion(surface, visible)
++            if let surface = view.surface, view.isWindowVisible != visible,
++               ghostty_surface_set_station_visibility(surface, visible) {
                  view.isWindowVisible = visible
 @@ -1308,6 +1354,12 @@
      // MARK: First Responder
@@ -802,6 +808,26 @@ diff --git a/macos/Sources/Features/Terminal/TerminalController.swift b/macos/So
      ) -> TerminalController? {
          // Making sure that we're dealing with a TerminalController. If not,
          // then we just create a new window.
+@@ -448,8 +448,17 @@
+             return nil
+         }
+ 
+-        // Create a new window and add it to the parent
+-        let controller = TerminalController.init(ghostty, withBaseConfig: baseConfig)
++        // A managed Tab gets its real tree from the coordinator immediately.
++        // Never launch a throwaway login process for this intermediate view.
++        var initialTree: SplitTree<Ghostty.SurfaceView>?
++        if !activate, let app = ghostty.app {
++            initialTree = .init(view: Ghostty.SurfaceView(
++                app, baseConfig: baseConfig, stationDisplayOnly: true
++            ))
++        }
++        let controller = TerminalController.init(
++            ghostty, withBaseConfig: baseConfig, withSurfaceTree: initialTree
++        )
+         controller.isBackgroundOpaque = parentController.isBackgroundOpaque
+         guard let window = controller.window else { return controller }
+ 
 @@ -503,6 +510,7 @@
          // take effect after position in `showWindow`. Our best theory is there is some
          // next-event-loop-tick logic that Cocoa is doing that we need to be after.
@@ -1211,7 +1237,20 @@ diff --git a/macos/Sources/Features/Terminal/Window Styles/TerminalWindow.swift 
  
      // Return a styled representation of our title property.
      var attributedTitle: NSAttributedString? {
-@@ -878,6 +889,9 @@
+@@ -773,6 +784,12 @@
+             .flatMap { $0.target as? NSWindow }
+             .flatMap { $0.windowController as? TerminalController }
+ 
++        #if POLAR_STATION
++        if let targetController, PolarStationRuntime.shared.configureStationTabMenu(menu, controller: targetController, appendModifiers: {
++            self.appendTabModifierSection(to: menu, target: targetController)
++        }) { return }
++        #endif
++
+         // Close tabs to the right
+         let item = NSMenuItem(title: "Close Tabs to the Right", action: #selector(TerminalController.closeTabsOnTheRight(_:)), keyEquivalent: "")
+         item.identifier = Self.closeTabsOnRightMenuItemIdentifier
+@@ -878,6 +895,9 @@
          for targetWindow: NSWindow
      ) {
          guard let targetController = targetWindow.windowController as? BaseTerminalController else { return }
@@ -1451,6 +1490,15 @@ diff --git a/macos/Sources/Ghostty/Surface View/SurfaceScrollView.swift b/macos/
 diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
 --- a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
 +++ b/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift
+@@ -97,7 +97,7 @@
+         ///
+         /// We track this to restore surface occlusion state
+         /// after this surface is dragged to another window
+-        var isWindowVisible = false
++        var isWindowVisible: Bool?
+ 
+         /// The configuration derived from the Ghostty config so we don't need to rely on references.
+         @Published private(set) var derivedConfig: DerivedConfig
 @@ -203,7 +203,9 @@
  
          // True when we've consumed a left mouse-down only to move focus and
@@ -1522,7 +1570,7 @@ diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos
              // We only care about events with "command" because all others will
              // trigger the normal responder chain.
              if !event.modifierFlags.contains(.command) { return event }
-@@ -847,8 +866,20 @@
+@@ -847,8 +866,25 @@
          override func becomeFirstResponder() -> Bool {
              let result = super.becomeFirstResponder()
              if result { focusDidChange(true) }
@@ -1535,6 +1583,11 @@ diff --git a/macos/Sources/Ghostty/Surface View/SurfaceView_AppKit.swift b/macos
 +        #if POLAR_STATION
 +        override func viewDidMoveToWindow() {
 +            super.viewDidMoveToWindow()
++            if window == nil, let surface {
++                isWindowVisible = ghostty_surface_set_station_visibility(surface, false) ? false : nil
++            } else if let controller = window?.windowController as? BaseTerminalController {
++                controller.synchronizeStationSurfaceVisibility()
++            }
 +            if window != nil {
 +                NotificationCenter.default.post(name: .init("PolarStationTerminalMounted"), object: self)
 +            }
@@ -1676,6 +1729,21 @@ diff --git a/src/apprt/embedded.zig b/src/apprt/embedded.zig
      }
  
      /// Update the focused state of a surface.
+@@ -2044,6 +2044,14 @@
+     }
+ 
+     /// Update the occlusion state of a surface.
++    export fn ghostty_surface_set_station_visibility(surface: *Surface, visible: bool) bool {
++        surface.core_surface.occlusionCallback(visible) catch |err| {
++            log.err("Station visibility change failed: {}", .{err});
++            return false;
++        };
++        return true;
++    }
++
+     export fn ghostty_surface_set_occlusion(surface: *Surface, visible: bool) void {
+         surface.occlusionCallback(visible);
+     }
 diff --git a/src/build/Config.zig b/src/build/Config.zig
 --- a/src/build/Config.zig
 +++ b/src/build/Config.zig
@@ -1742,6 +1810,15 @@ diff --git a/src/renderer/State.zig b/src/renderer/State.zig
 diff --git a/src/renderer/Thread.zig b/src/renderer/Thread.zig
 --- a/src/renderer/Thread.zig
 +++ b/src/renderer/Thread.zig
+@@ -93,7 +93,7 @@
+ 
+     /// This is true when the view is visible. This is used to determine
+     /// if we should be rendering or not.
+-    visible: bool = true,
++    visible: bool = !@import("build_options").polar_tmux,
+ 
+     /// This is true when the view is focused. This defaults to true
+     /// and it is up to the apprt to set the correct value.
 @@ -236,8 +236,8 @@
      // Send an initial wakeup message so that we render right away.
      try self.wakeup.notify();
@@ -1794,10 +1871,19 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
  
          /// True if the window is visible.
          visible: bool,
-+        station_frame_fresh: bool = true,
++        station_frame_fresh: bool = !@import("build_options").polar_tmux,
  
          /// Flag to indicate that our focus state changed for custom
          /// shaders to update their state.
+@@ -747,7 +747,7 @@
+                 .grid_metrics = font_critical.metrics,
+                 .size = options.size,
+                 .focused = true,
+-                .visible = true,
++                .visible = !@import("build_options").polar_tmux,
+                 .scrollbar = .zero,
+                 .scrollbar_dirty = false,
+                 .last_bottom_node = null,
 @@ -1194,10 +1195,7 @@
          /// Must be called on the render thread.
          pub fn setFocus(self: *Self, focus: bool) !void {
@@ -1809,7 +1895,7 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
              self.custom_shader_focused_changed = true;
  
              self.syncDisplayLink(null, null);
-@@ -1215,10 +1213,10 @@
+@@ -1215,10 +1213,17 @@
          }
  
          /// Callback when the window is visible or occluded.
@@ -1817,8 +1903,16 @@ diff --git a/src/renderer/generic.zig b/src/renderer/generic.zig
 -        /// Must be called on the render thread.
 +        /// Must be called on the render thread, independently of focus.
          pub fn setVisible(self: *Self, visible: bool) void {
-             self.visible = visible;
-+            if (!visible) self.station_frame_fresh = false;
+-            self.visible = visible;
++            {
++                self.draw_mutex.lockUncancelable(global.io());
++                defer self.draw_mutex.unlock(global.io());
++                self.visible = visible;
++                if (!visible) self.station_frame_fresh = false;
++                if (comptime @import("build_options").polar_tmux) {
++                    if (visible) self.api.stationPresentation +%= 1;
++                }
++            }
              self.syncDisplayLink(null, null);
  
              // When we're hidden, release our GPU resources.
@@ -2284,3 +2378,146 @@ diff --git a/macos/Sources/Features/Terminal/Window Styles/TitlebarTabsVenturaTe
      }
  
  	override func layoutIfNeeded() {
+diff --git a/src/renderer/metal/Frame.zig b/src/renderer/metal/Frame.zig
+--- a/src/renderer/metal/Frame.zig
++++ b/src/renderer/metal/Frame.zig
+@@ -48,6 +48,7 @@
+             .renderer = renderer,
+             .target = target,
+             .sync = false,
++            .presentation = renderer.api.stationPresentation,
+         },
+         &bufferCompleted,
+     );
+@@ -60,6 +61,7 @@
+     renderer: *Renderer,
+     target: *Target,
+     sync: bool,
++    presentation: u64,
+ }, .{
+     objc.c.id, // MTLCommandBuffer
+ }, void);
+@@ -82,6 +84,7 @@
+         block.renderer.api.present(
+             block.target.*,
+             block.sync,
++            block.presentation,
+         ) catch |err| {
+             log.err("Failed to present render target: err={}", .{err});
+         };
+diff --git a/src/renderer/Metal.zig b/src/renderer/Metal.zig
+--- a/src/renderer/Metal.zig
++++ b/src/renderer/Metal.zig
+@@ -40,6 +40,8 @@
+ const log = std.log.scoped(.metal);
+ 
+ layer: IOSurfaceLayer,
++// Advanced on the render thread on each ordered show, under draw_mutex.
++stationPresentation: u64 = 0,
+ 
+ /// The shared render device.
+ device: *const Device,
+@@ -234,11 +236,14 @@
+ }
+ 
+ /// Present the provided target.
+-pub inline fn present(self: *Metal, target: Target, sync: bool) !void {
++pub inline fn present(self: *Metal, target: Target, sync: bool, presentation: u64) !void {
++    if (comptime @import("build_options").polar_tmux) {
++        return self.layer.setSurface(target.surface, presentation);
++    }
+     if (sync) {
+         self.layer.setSurfaceSync(target.surface);
+     } else {
+-        try self.layer.setSurface(target.surface);
++        try self.layer.setSurface(target.surface, presentation);
+     }
+ }
+ 
+diff --git a/src/renderer/metal/IOSurfaceLayer.zig b/src/renderer/metal/IOSurfaceLayer.zig
+--- a/src/renderer/metal/IOSurfaceLayer.zig
++++ b/src/renderer/metal/IOSurfaceLayer.zig
+@@ -17,6 +17,17 @@
+ 
+ /// The underlying CALayer
+ layer: objc.Object,
++// Main-thread only. Clear the borrowed address before the wrapper is freed.
++// Pending blocks retain the CALayer, never a Surface or renderer pointer.
++stationPresentation: u64 = 0,
++
++pub fn stationVisibility(self: *IOSurfaceLayer, visible: bool) void {
++    if (visible) self.stationPresentation +%= 1;
++    self.layer.setInstanceVariable("stationPresentation", .{
++        .value = if (visible) @ptrCast(&self.stationPresentation) else null,
++    });
++    if (!visible) self.layer.setProperty("contents", @as(objc.c.id, null));
++}
+ 
+ pub fn init() !IOSurfaceLayer {
+     // The layer returned by `[CALayer layer]` is autoreleased, which means
+@@ -43,6 +54,7 @@
+     // The layer may be retained by the view after we release our reference.
+     // Clear the callback first so that a later display pass can't access the
+     // renderer that owned this wrapper after it has been freed.
++    if (comptime @import("build_options").polar_tmux) self.stationVisibility(false);
+     self.setDisplayCallback(null, null);
+     self.layer.release();
+ }
+@@ -50,7 +62,7 @@
+ /// Sets the layer's `contents` to the provided IOSurface.
+ ///
+ /// Makes sure to do so on the main thread to avoid visual artifacts.
+-pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface) !void {
++pub inline fn setSurface(self: *IOSurfaceLayer, surface: *IOSurface, presentation: u64) !void {
+     // We retain the surface to make sure it's not GC'd
+     // before we can set it as the contents of the layer.
+     //
+@@ -63,6 +75,7 @@
+     var block = SetSurfaceBlock.init(.{
+         .layer = self.layer.value,
+         .surface = surface,
++        .presentation = presentation,
+     }, &setSurfaceCallback);
+ 
+     // We check if we're on the main thread and run the block directly if so.
+@@ -91,6 +104,7 @@
+ const SetSurfaceBlock = objc.Block(struct {
+     layer: objc.c.id,
+     surface: *IOSurface,
++    presentation: u64,
+ }, .{}, void);
+ 
+ fn setSurfaceCallback(
+@@ -101,6 +115,12 @@
+ 
+     // See explanation of why we retain and release in `setSurface`.
+     defer surface.release();
++    if (comptime @import("build_options").polar_tmux) {
++        const current: *const u64 = @ptrCast(@alignCast(
++            layer.getInstanceVariable("stationPresentation").value orelse return,
++        ));
++        if (current.* != block.presentation) return;
++    }
+ 
+     // We check to see if the surface is the appropriate size for
+     // the layer, if it's not then we discard it. This is because
+@@ -149,6 +169,7 @@
+         objc.allocateClassPair(CALayer, "IOSurfaceLayer") orelse return error.ObjCFailed;
+     errdefer objc.disposeClassPair(subclass);
+ 
++    if (!subclass.addIvar("stationPresentation")) return error.ObjCFailed;
+     if (!subclass.addIvar("display_cb")) return error.ObjCFailed;
+     if (!subclass.addIvar("display_ctx")) return error.ObjCFailed;
+ 
+diff --git a/src/Surface.zig b/src/Surface.zig
+--- a/src/Surface.zig
++++ b/src/Surface.zig
+@@ -163,7 +163,7 @@
+ 
+ /// Whether this surface may be visible. Unknown visibility is considered
+ /// visible so reporting remains conservative.
+-visible: bool = true,
++visible: bool = !@import("build_options").polar_tmux,
+ 
+ /// Used to determine whether to continuously scroll.
+ selection_scroll_active: bool = false,

@@ -3,7 +3,7 @@
 //! This module owns tmux syntax only. Agent, Inbox, AI, and native presentation
 //! semantics belong to the Host and presentation crates.
 
-use std::{error::Error, fmt};
+use std::{collections::BTreeMap, error::Error, fmt, sync::Arc};
 
 pub const CONTROL_MODE_AGENT_EVENT_OPTION: &str = "@polar_station_agent_events_v1";
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
@@ -21,6 +21,7 @@ pub struct TmuxControlPlan {
 pub enum TmuxControlEvent {
     WindowGeometry {
         window_id: String,
+        pane_ids: Arc<[String]>,
         columns: u16,
         rows: u16,
     },
@@ -39,13 +40,105 @@ pub enum TmuxControlEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TmuxControlLifecycleEvent {
+    ActivePanes(Arc<TmuxActivePanes>),
     SessionsChanged,
-    SessionRenamed { name: String },
-    WindowAdded { window_id: String },
-    WindowClosed { window_id: String },
-    WindowRenamed { window_id: String },
-    WindowChanged { window_id: String },
-    PaneModeChanged { pane_id: String },
+    SessionRenamed {
+        session_id: Option<String>,
+        name: String,
+    },
+    ClientChanged {
+        client: String,
+        session_id: Option<String>,
+    },
+    UnlinkedWindowAdded {
+        window_id: String,
+    },
+    UnlinkedWindowClosed {
+        window_id: String,
+    },
+    UnlinkedWindowRenamed {
+        window_id: String,
+    },
+    WindowAdded {
+        window_id: String,
+    },
+    WindowClosed {
+        window_id: String,
+    },
+    WindowRenamed {
+        window_id: String,
+    },
+    SessionWindowChanged {
+        session_id: String,
+        window_id: String,
+    },
+    WindowPaneChanged {
+        window_id: String,
+        pane_id: String,
+    },
+    PaneModeChanged {
+        pane_id: String,
+    },
+}
+
+/// The existing pane-active subscription is a complete batch. Row-by-row
+/// notifications cannot represent removal of an inactive sibling.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TmuxActivePanes(BTreeMap<String, Vec<ActivePane>>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct ActivePane {
+    id: String,
+    pid: u32,
+    active: bool,
+    dead: bool,
+}
+
+impl TmuxActivePanes {
+    fn decode(rows: Vec<Vec<String>>) -> Result<Self, ControlModeDecodeError> {
+        let invalid = ControlModeDecodeError::MalformedSubscription;
+        let mut sessions = BTreeMap::<String, Vec<ActivePane>>::new();
+        for fields in rows {
+            let [session, id, pid, active, dead]: [String; 5] =
+                fields.try_into().map_err(|_| invalid)?;
+            if !valid_prefixed_id(&session, '$')
+                || !valid_prefixed_id(&id, '%')
+                || !matches!(active.as_str(), "0" | "1")
+                || !matches!(dead.as_str(), "0" | "1")
+            {
+                return Err(invalid);
+            }
+            sessions.entry(session).or_default().push(ActivePane {
+                id,
+                pid: pid.parse().map_err(|_| invalid)?,
+                active: active == "1",
+                dead: dead == "1",
+            });
+        }
+        Ok(Self(sessions))
+    }
+
+    pub fn contains_session(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    pub fn matches(&self, published: &BTreeMap<String, Vec<crate::TmuxObservedPane>>) -> bool {
+        self.0.len() == published.len()
+            && self.0.iter().all(|(session, panes)| {
+                let Some(known) = published.get(session) else {
+                    return false;
+                };
+                let mut expected = known.iter().filter(|pane| pane.window_active);
+                panes.iter().all(|pane| {
+                    expected.next().is_some_and(|p| {
+                        p.id == pane.id
+                            && p.pid == Some(pane.pid)
+                            && p.active == pane.active
+                            && p.dead == pane.dead
+                    })
+                }) && expected.next().is_none()
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +203,21 @@ impl ControlModeDecoder {
     }
 }
 
+fn layout_members(layout: &str) -> Arc<[String]> {
+    let mut members = Vec::new();
+    for part in layout.split(['[', ']', '{', '}']) {
+        let mut fields = part.split(',');
+        while let Some(field) = fields.next() {
+            if field.contains('x') {
+                if let Some(id) = fields.nth(2).and_then(|id| id.parse::<u32>().ok()) {
+                    members.push(format!("%{id}"));
+                }
+            }
+        }
+    }
+    members.into()
+}
+
 pub(crate) fn decode_line(line: &str) -> Result<Option<TmuxControlEvent>, ControlModeDecodeError> {
     // tmux -CC opens its private terminal protocol with this exact DCS frame.
     // Strip framing before all event and no-output checks, never payload text.
@@ -126,15 +234,59 @@ pub(crate) fn decode_line(line: &str) -> Result<Option<TmuxControlEvent>, Contro
     let lifecycle = if line == "%sessions-changed" {
         Some(TmuxControlLifecycleEvent::SessionsChanged)
     } else if let Some(name) = line.strip_prefix("%session-renamed ") {
+        let (session_id, name) = name
+            .split_once(' ')
+            .filter(|(id, _)| valid_prefixed_id(id, '$'))
+            .map_or((None, name), |(id, text)| (Some(id.to_owned()), text));
         Some(TmuxControlLifecycleEvent::SessionRenamed {
+            session_id,
             name: decode_tmux_value(name),
         })
+    } else if let Some(rest) = line.strip_prefix("%client-session-changed ") {
+        let mut fields = rest.split_whitespace();
+        fields
+            .next()
+            .zip(fields.next())
+            .filter(|(_, s)| valid_prefixed_id(s, '$'))
+            .map(|(c, s)| TmuxControlLifecycleEvent::ClientChanged {
+                client: c.into(),
+                session_id: Some(s.into()),
+            })
+    } else if let Some(client) = one_token(line, "%client-detached ") {
+        Some(TmuxControlLifecycleEvent::ClientChanged {
+            client,
+            session_id: None,
+        })
+    } else if let Some(window_id) = one_token(line, "%unlinked-window-add ") {
+        Some(TmuxControlLifecycleEvent::UnlinkedWindowAdded { window_id })
+    } else if let Some(window_id) = one_token(line, "%unlinked-window-close ") {
+        Some(TmuxControlLifecycleEvent::UnlinkedWindowClosed { window_id })
+    } else if let Some(window_id) = first_token(line, "%unlinked-window-renamed ") {
+        Some(TmuxControlLifecycleEvent::UnlinkedWindowRenamed { window_id })
     } else if let Some(window_id) = one_token(line, "%window-add ") {
         Some(TmuxControlLifecycleEvent::WindowAdded { window_id })
     } else if let Some(window_id) = one_token(line, "%window-close ") {
         Some(TmuxControlLifecycleEvent::WindowClosed { window_id })
     } else if let Some(window_id) = first_token(line, "%window-renamed ") {
         Some(TmuxControlLifecycleEvent::WindowRenamed { window_id })
+    } else if let Some(rest) = line.strip_prefix("%session-window-changed ") {
+        rest.split_once(' ').and_then(|(session, window)| {
+            (valid_prefixed_id(session, '$') && valid_prefixed_id(window, '@')).then(|| {
+                TmuxControlLifecycleEvent::SessionWindowChanged {
+                    session_id: session.into(),
+                    window_id: window.into(),
+                }
+            })
+        })
+    } else if let Some(rest) = line.strip_prefix("%window-pane-changed ") {
+        rest.split_once(' ').and_then(|(window, pane)| {
+            (valid_prefixed_id(window, '@') && valid_prefixed_id(pane, '%')).then(|| {
+                TmuxControlLifecycleEvent::WindowPaneChanged {
+                    window_id: window.into(),
+                    pane_id: pane.into(),
+                }
+            })
+        })
     } else if let Some(rest) = line.strip_prefix("%layout-change ") {
         let mut fields = rest.split_whitespace();
         let window_id = fields
@@ -155,6 +307,9 @@ pub(crate) fn decode_line(line: &str) -> Result<Option<TmuxControlEvent>, Contro
             .ok_or(ControlModeDecodeError::MalformedSubscription)?;
         return Ok(Some(TmuxControlEvent::WindowGeometry {
             window_id: window_id.into(),
+            // Leaf layout entries end with the numeric pane id. Container
+            // coordinates end at a bracket and never contribute an id.
+            pane_ids: layout_members(layout),
             columns: columns
                 .parse()
                 .map_err(|_| ControlModeDecodeError::MalformedSubscription)?,
@@ -287,45 +442,7 @@ pub(crate) fn initial_subscription_commands(session_id: &str) -> Vec<String> {
     commands
 }
 
-/// The same native formats across all tmux Sessions, using one Control Mode client.
-/// Values use tmux's q modifier so field/record separators cannot change identity.
-pub fn target_subscription_commands() -> Vec<String> {
-    let mut commands = Vec::new();
-    for (name, field, pane) in [
-        ("pane-title", "pane_title", true),
-        ("pane-command", "pane_current_command", true),
-        ("pane-active", "pane_active", true),
-        ("pane-dead", "pane_dead", true),
-        ("window-active", "window_active", false),
-        ("window-activity", "window_activity", false),
-        ("window-bell", "window_bell_flag", false),
-        ("agent-events", "@polar_station_agent_events_v1", true),
-    ] {
-        let format = if name == "window-active" {
-            "#{S:#{W:#{session_id}|#{window_id}|#{window_index}|-|#{window_active}:#{window_width}:#{window_height};}}".to_owned()
-        } else if pane {
-            [
-                "#{S:#{W:#{P:#{session_id}|#{window_id}|#{window_index}|#{pane_id}|#{q:",
-                field,
-                "};}}}",
-            ]
-            .concat()
-        } else {
-            [
-                "#{S:#{W:#{session_id}|#{window_id}|#{window_index}|-|#{q:",
-                field,
-                "};}}",
-            ]
-            .concat()
-        };
-        commands.push(format!("refresh-client -B 'target-{name}::{format}'"));
-    }
-    // L changes the client context but inherits the outer Session. Read the
-    // client's actual Session name and join with IDs from this same expansion.
-    // Two linear loops avoid a nested Session-by-client scan.
-    commands.push("refresh-client -B 'target-attached-clients::#{S:s|#{session_id}|#{q:session_name};}#{L:#{?client_session,c|#{q:client_session}|#{client_control_mode};,}}'".into());
-    commands
-}
+
 
 pub fn expand_target_subscription(
     event: TmuxControlEvent,
@@ -342,6 +459,11 @@ pub fn expand_target_subscription(
         return Ok(vec![event]);
     };
     let rows = split_format_records(value)?;
+    if name == "pane-active" {
+        return Ok(vec![TmuxControlEvent::Lifecycle(
+            TmuxControlLifecycleEvent::ActivePanes(Arc::new(TmuxActivePanes::decode(rows)?)),
+        )]);
+    }
     let mut expanded = Vec::new();
     if name == "attached-clients" {
         let mut sessions = std::collections::BTreeMap::new();
@@ -398,6 +520,7 @@ pub fn expand_target_subscription(
             }
             expanded.push(TmuxControlEvent::WindowGeometry {
                 window_id: fields[1].clone(),
+                pane_ids: Arc::default(),
                 columns: geometry[1]
                     .parse()
                     .map_err(|_| ControlModeDecodeError::MalformedSubscription)?,

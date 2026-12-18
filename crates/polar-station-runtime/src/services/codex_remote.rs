@@ -120,8 +120,10 @@ impl CodexControlService {
             | CodexCommandV1::RenameThread { endpoint_id, .. }
             | CodexCommandV1::ReadThread { endpoint_id, .. }
             | CodexCommandV1::ReadThreadPage { endpoint_id, .. }
+            | CodexCommandV1::UpgradeHistory { endpoint_id, .. }
             | CodexCommandV1::ReadHistoryDetail { endpoint_id, .. }
             | CodexCommandV1::ListHistory { endpoint_id, .. }
+            | CodexCommandV1::ReadRunProfiles { endpoint_id, .. }
             | CodexCommandV1::ReadRunCatalog { endpoint_id, .. }
             | CodexCommandV1::CheckEndpoint { endpoint_id }
             | CodexCommandV1::ListLoaded { endpoint_id }

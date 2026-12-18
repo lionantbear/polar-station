@@ -10,7 +10,12 @@ use polar_station_protocol::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod history_upgrade;
+use history_upgrade::UpgradeNotice;
 mod run_catalog;
+mod run_profiles;
+mod shared;
+use shared::RecoveryPanel;
 use run_catalog::{RunCatalog, RunCatalogView};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,6 +54,13 @@ impl Default for SessionEditorDraft {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEditorInput {
+    UpgradeHistory,
+    LoadRecovery,
+    NextRecovery,
+    ChooseRecovery { index:usize },
+    ResumeSelected,
+    CheckRecovery,
+    PlaceRecovered,
     RetrySetup { token: u64 },
     Open {
         draft: SessionEditorDraft,
@@ -121,6 +133,9 @@ pub enum SessionEditorInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEditorEffect {
+    UpgradeHistory { token:u64, request:SessionEditorRequestV1 },
+    Recover { token:u64, request:SessionEditorRequestV1 },
+    PlaceRecovered { token:u64, sessions:Vec<SessionIdentityV1> },
     SetupResult { token: u64, status: super::tool_preparation::SetupStatus },
     LaunchSetup {replace_setup_id:Option<String>,token:u64,setup:polar_station_protocol::ToolSetupLaunchV1},
     FocusSetup {token:u64,setup_id:String},
@@ -156,6 +171,7 @@ pub struct SessionConversationRow {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionEditorView {
+    pub recovery:RecoveryPanel,
     pub context_preserves_form:bool,
     pub prepare_label:Option<String>,
     pub diagnostics_section: Option<String>,
@@ -177,6 +193,10 @@ pub struct SessionEditorView {
     pub restart_waiting: bool,
     pub draft: SessionEditorDraft,
     pub history: Vec<CodexHistoryThreadV1>,
+    #[serde(default)]
+    pub history_upgrade: Option<UpgradeNotice>,
+    #[serde(default)]
+    pub legacy_label: Option<String>,
     pub history_terminals: BTreeMap<String, Vec<SessionIdentityV1>>,
     pub selected: Vec<String>,
     pub manual: bool,
@@ -222,6 +242,7 @@ struct Read {
 }
 #[derive(Debug, Default)]
 pub struct SessionEditorEngine {
+    recovery:RecoveryPanel,
     context_preserves_form:bool,
     tools:Option<Vec<polar_station_protocol::SessionTargetToolsV1>>,
     preparation:ToolPreparation,
@@ -249,6 +270,7 @@ pub struct SessionEditorEngine {
     detail_error: Option<String>,
     message: Option<String>,
     history_read: Option<Read>,
+    upgrade_request: Option<Read>,
     detail_read: Option<Read>,
     directory_read: Option<Read>,
     directory_browser: Option<DirectoryBrowser>,
@@ -269,6 +291,7 @@ pub struct SessionEditorEngine {
     endpoint_message: Option<String>,
     local_codex: LocalCodexPreparation,
     run_catalog: RunCatalog,
+    profiles: run_profiles::Profiles,
     before_fork: Option<(CodexRunOptionsV1, String)>,
     templates: Option<Vec<CodexSessionTemplateV1>>,
     template_read: Option<Read>,
@@ -621,6 +644,7 @@ impl SessionEditorEngine {
             }
         }
         SessionEditorView {
+            recovery:self.recovery.clone(),
             context_preserves_form:self.context_preserves_form,
             prepare_label:if self.preparation.focus().is_some(){Some("Show setup Pane".into())}else if self.preparation.is_pending(){Some("Opening setup Pane…".into())}else{prepare_label.clone()},
             diagnostics_section: diagnostics_section.map(str::to_owned),
@@ -647,6 +671,8 @@ impl SessionEditorEngine {
             codex_templates: self.compatible_templates().map(|template| template.name.clone()).collect(),
             codex_template_feedback: self.template_feedback.clone(),
             history,
+            history_upgrade: self.upgrade_notice(),
+            legacy_label: Some("Legacy".into()),
             history_terminals,
             selected: self.selected.clone(),
             manual: self.manual,
@@ -674,7 +700,7 @@ impl SessionEditorEngine {
                 && self.cursor.is_some()
                 && self.history_read.is_none()
                 && self.history_error.is_none(),
-            can_submit: self.open
+            can_submit: self.open && !self.recovery.busy && !self.upgrade_conflicts()
                 && !self.restart_waiting
                 && (known_selection.is_some() || !self.local_codex_waiting())
                 && !self.preparation.is_pending()
@@ -724,6 +750,8 @@ impl SessionEditorEngine {
     fn clear_resume_model_options(&mut self) {
         self.before_fork = None;
         let options = &mut self.draft.codex_options;
+        options.profile_name=None;
+        options.expected_profile_revision=None;
         options.fork = false;
         options.model_provider = None;
         options.model = None;
@@ -841,6 +869,7 @@ impl SessionEditorEngine {
     pub fn dispatch(&mut self, input: SessionEditorInput) -> Vec<SessionEditorEffect> {
         let mut effects = self.transition(input);
         effects.extend(self.refresh_run_catalog());
+        effects.extend(self.refresh_profiles());
         effects
     }
 
@@ -869,6 +898,9 @@ impl SessionEditorEngine {
 
     fn transition(&mut self, input: SessionEditorInput) -> Vec<SessionEditorEffect> {
         match input {
+            SessionEditorInput::LoadRecovery | SessionEditorInput::NextRecovery | SessionEditorInput::ChooseRecovery { .. }
+            | SessionEditorInput::ResumeSelected | SessionEditorInput::CheckRecovery | SessionEditorInput::PlaceRecovered =>
+                self.recovery_action(input),
             SessionEditorInput::BeginFork if self.can_fork() => {
                 let source = self.original_for_run_settings().expect("verified fork source").thread_id.clone();
                 let options = &mut self.draft.codex_options;
@@ -899,6 +931,9 @@ impl SessionEditorEngine {
                     self.draft.yolo = template.yolo;
                     self.yolo_edited = true;
                     self.draft.codex_options = template.options;
+                    self.profiles.origin=Some("Template");
+                    self.retry_profiles();
+                    if self.browsing(){self.reset_profile();}
                     self.draft.codex_options.tui_workspace = None;
                     self.template_feedback = Some(format!("Loaded template {name}."));
                 }
@@ -909,7 +944,7 @@ impl SessionEditorEngine {
                     return vec![];
                 }
                 let name = name.trim().to_owned();
-                let mut options = self.draft.codex_options.clone();
+                let mut options = self.profile_overrides();
                 options.fork = false;
                 options.tui_workspace = None;
                 if self.browsing() && options.model_provider.is_none() {
@@ -931,9 +966,13 @@ impl SessionEditorEngine {
             }
             SessionEditorInput::RetryCodexRunCatalog => {
                 self.run_catalog.retry();
+                self.retry_profiles();
                 vec![]
             }
             SessionEditorInput::UseCodexDefaults if self.run_catalog_reset_label().is_some() => {
+                self.reset_profile();
+                self.draft.codex_options.reasoning_effort = None;
+                self.draft.codex_options.context_window = None;
                 self.draft.codex_options.model_provider = None;
                 self.draft.codex_options.model = None;
                 vec![]
@@ -1017,6 +1056,7 @@ impl SessionEditorEngine {
                 effects
             }
             SessionEditorInput::Close => {
+                self.recovery=Default::default();
                 self.run_catalog.visible = false;
                 self.template_feedback = None;
                 self.before_fork = None;
@@ -1063,7 +1103,10 @@ impl SessionEditorEngine {
                     self.draft = draft;
                 }
                 self.draft.codex_options.fork = self.before_fork.is_some();
+                // Native controls edit names. Only a matching Host read supplies the revision.
+                self.draft.codex_options.expected_profile_revision.clone_from(&old.codex_options.expected_profile_revision);
                 let target_changed = old.target != self.draft.target;
+                if target_changed { self.recovery=Default::default(); }
                 if target_changed || old.session_type != self.draft.session_type
                     || (self.draft.session_type == "claude" && old.original_id != self.draft.original_id)
                 {
@@ -1082,13 +1125,17 @@ impl SessionEditorEngine {
                 if target_changed || old.endpoint != self.draft.endpoint || old.session_type != self.draft.session_type
                     || old.mode != self.draft.mode {
                     self.before_fork = None;
+                    self.reset_profile();
                     self.draft.codex_options = Default::default();
                 } else if old.codex_options.model_provider != self.draft.codex_options.model_provider {
+                    self.reset_profile();
                     self.draft.codex_options.model = None;
-                    if self.model_provider_changed(old.codex_options.model_provider.as_deref()) {
+                    if old.codex_options.profile_name.is_some() || self.model_provider_changed(old.codex_options.model_provider.as_deref()) {
                         self.draft.codex_options.reasoning_effort = None;
                         self.draft.codex_options.context_window = None;
                     }
+                } else if old.codex_options.profile_name != self.draft.codex_options.profile_name {
+                    self.choose_profile("Selected");
                 }
                 let scope_changed = old.target != self.draft.target
                     || old.endpoint != self.draft.endpoint
@@ -1171,7 +1218,7 @@ impl SessionEditorEngine {
                 })
             }
             SessionEditorInput::Activate { id }
-                if self.browsing() && self.pending.is_none() && self.before_fork.is_none() && self.history.iter().any(|t|t.thread_id==id) => {
+                if !self.is_upgrading(&id) && self.browsing() && self.pending.is_none() && self.before_fork.is_none() && self.history.iter().any(|t|t.thread_id==id) => {
                     if self.draft.original_id != id || !self.selected.is_empty() { self.clear_resume_model_options(); }
                     if self.draft.codex_options.fork { return vec![]; }
                     self.known_selection = None;
@@ -1265,6 +1312,7 @@ impl SessionEditorEngine {
                 vec![SessionEditorEffect::Read { token, request }]
             }
             SessionEditorInput::RetryHistory => self.history_request(self.cursor.is_some()),
+            SessionEditorInput::UpgradeHistory => self.begin_history_upgrade(),
             SessionEditorInput::RetryDetail => self.detail_request(),
             SessionEditorInput::KnownSessions { sessions } => {
                 self.known_sessions = sessions;
@@ -1396,6 +1444,29 @@ impl SessionEditorEngine {
         result: Option<SessionEditorResultV1>,
         error: Option<String>,
     ) -> Vec<SessionEditorEffect> {
+        if self.upgrade_request.as_ref().is_some_and(|read| read.token == token) {
+            if let Some(SessionEditorResultV1::HistoryCommandOpened { session }) = result {
+                let current = self.is_upgrading(&self.draft.original_id);
+                self.upgrade_request = None;
+                if self.open && current && self.pending.is_none() && session.execution_target_id == self.draft.target {
+                    let token = self.token();
+                    self.pending = Some(token);
+                    return vec![SessionEditorEffect::Attach {token, identity:session}];
+                }
+                return vec![];
+            }
+            if let Some(error) = error { self.message = Some(error); }
+            self.finish_history_upgrade(result);
+            return vec![];
+        }
+        if self.recovery.token==Some(token) {
+            self.recovery.complete(result,error);
+            return vec![];
+        }
+        if self.profiles.read == Some(token) {
+            self.complete_profiles(result,error);
+            return vec![];
+        }
         if self.complete_run_catalog(token, &result, error.as_deref()) {
             return vec![];
         }
@@ -1586,7 +1657,7 @@ impl SessionEditorEngine {
                 (Some(SessionEditorResultV1::HistoryDetail { detail }), None)
                     if detail.thread.thread_id == self.draft.original_id =>
                 {
-                    self.detail = Some(detail)
+                    self.set_history_detail(detail);
                 }
                 (_, error) => {
                     self.detail_error = Some(error.unwrap_or_else(|| {

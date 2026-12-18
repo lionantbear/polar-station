@@ -94,6 +94,7 @@ struct ColumbusView: View {
     @State private var generation = UUID()
     @State private var editorGeneration = UUID()
     @State private var condition = ""
+    @State private var showingHistory = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -106,6 +107,13 @@ struct ColumbusView: View {
                 ColumbusSavedResults(search: search, selected: savedRevision, open: openSaved)
                 if let savedError { Text(savedError).foregroundStyle(.secondary) }
             } else {
+                if let search {
+                    HStack {
+                        Text("Unscanned sessions may be missing from search.").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Scan history…") { showingHistory = true }
+                    }.sheet(isPresented: $showingHistory) { HistorySelection(search: search) }
+                }
                 searchContents
             }
         }.padding(10).font(.system(size: 14 * scale))
@@ -514,5 +522,91 @@ private struct ColumbusQueryField: NSViewRepresentable {
         field.submitQuery = submit
         field.pendingFocus = focusRequested ? didFocus : nil
         field.scheduleFocus()
+    }
+}
+
+private struct HistorySelection: View {
+    let search: ColumbusSearch
+    @Environment(\.dismiss) private var dismiss
+    @State private var scopes: [ColumbusHistoryScope] = []
+    @State private var gaps: [ColumbusHistoryScope] = []
+    @State private var selected = Set<ColumbusHistoryScope>()
+    @State private var ticket: UUID?
+    @State private var mode = "incremental"
+    @State private var progress: UInt64?
+    @State private var busy = false
+    @State private var paused = false
+    @State private var done = false
+    @State private var status = "Reading configured sources…"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Scan session history").font(.headline)
+            Text("Select up to 16 sources. Only Codex provides structured inputs. Claude and other harnesses are unavailable.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            List(scopes, id: \.self) { scope in
+                Toggle(isOn: Binding(get: { selected.contains(scope) }, set: { value in
+                    if value { selected.insert(scope) } else { selected.remove(scope) }
+                })) {
+                    Text("\(scope.host)   /   \(scope.endpoint)   /   \(scope.harness)")
+                    if gaps.contains(scope) { Text("Capture interrupted").foregroundStyle(.orange) }
+                }.toggleStyle(.checkbox)
+            }.disabled(busy || progress != nil)
+            Picker("Mode", selection: $mode) {
+                Text("Incremental").tag("incremental")
+                Text("Full history").tag("full")
+            }.pickerStyle(.segmented).disabled(busy || progress != nil)
+            Text(mode == "full" ? "Read stored user inputs, including closed sessions, on selected sources." :
+                 "Only sessions with a previous baseline can be updated. Other sessions will be skipped.")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(status).textSelection(.enabled).lineLimit(4)
+            HStack {
+                Button(done ? "Close" : "Cancel") {
+                    if let ticket, !done { Task { _ = try? await search(.init(history: "history_cancel", ticket: ticket)) } }
+                    dismiss()
+                }.disabled(busy)
+                Spacer()
+                if busy {
+                    ProgressView().controlSize(.small)
+                    Button(paused ? "Pausing…" : "Pause") { paused = true }.disabled(paused)
+                } else if !done {
+                    Button(progress == nil ? (mode == "full" ? "Start full scan" : "Start incremental scan") : "Resume") {
+                        busy = true
+                        paused = false
+                    }.disabled(ticket == nil || selected.isEmpty || selected.count > 16)
+                }
+            }
+        }.padding(20).frame(width: 530, height: 420)
+        .interactiveDismissDisabled(busy)
+        .task {
+            do {
+                let r = try await search(.init(history: "history_sources"))
+                ticket = r.ticket
+                scopes = r.scopes ?? []
+                gaps = r.gaps ?? []
+                status = r.code ?? (scopes.isEmpty ? "No available sources." : "Choose the sources to scan.")
+            } catch { status = error.localizedDescription }
+        }
+        .task(id: busy) {
+            guard busy, let ticket else { return }
+            defer { busy = false }
+            do {
+                while !Task.isCancelled && !paused {
+                    let request = progress.map { ColumbusRequest(history: "history_next", ticket: ticket, step: $0) }
+                        ?? ColumbusRequest(history: "history_start", ticket: ticket, selections: scopes.filter(selected.contains), mode: mode)
+                    let r = try await search(request)
+                    guard !Task.isCancelled else { return }
+                    guard r.ticket == ticket, let step = r.step, r.kind == "history_progress" else {
+                        status = r.code ?? "History request failed."
+                        return
+                    }
+                    progress = step
+                    done = r.done == true
+                    status = "\(done ? "Finished" : "Scanning") · \(r.scanned ?? 0) sessions · \(r.skipped ?? 0) missing a baseline"
+                    if done { return }
+                }
+                if paused { status = "Paused · " + status }
+            } catch { status = error.localizedDescription }
+        }
     }
 }

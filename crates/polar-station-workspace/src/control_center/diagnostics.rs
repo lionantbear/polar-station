@@ -63,6 +63,7 @@ pub struct VoiceDiagnosticsFacts {
     pub input_name: Option<String>,
     pub input_device: Option<polar_station_protocol::SessionToolStateV1>,
     pub account_signed_in: Option<bool>,
+    pub direct_asr: bool,
     pub service_available: Option<bool>,
     pub external_input_requested: bool,
     pub external_input_permission: DiagnosticPermission,
@@ -568,6 +569,14 @@ fn voice_rows(facts: &DiagnosticsFacts, host_online: bool) -> Vec<DiagnosticRow>
          "The local Voice service is available.",
          "The local Voice service is unavailable. Check its setup before recording."),
     ] {
+        if id == "voice_account" && voice.direct_asr && host_online {
+            rows.push(DiagnosticRow {
+                id:id.into(), title:"Transcription API".into(), state:DiagnosticState::Ready,
+                detail:"Direct API selected. Run a recording to test transcription. Account editing still requires sign-in.".into(),
+                action:None, action_label:None, explanation:None,
+            });
+            continue;
+        }
         let (state,detail) = match observation.filter(|_|host_online) {
             Some(true)=>(DiagnosticState::Ready,ready),
             Some(false)=>(missing_state(required),missing),

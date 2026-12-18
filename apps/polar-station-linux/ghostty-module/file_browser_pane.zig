@@ -11,6 +11,8 @@ const c = @import("gtk_c");
 const BrowserLocation = @import("station_content.zig").BrowserLocation;
 
 const Value = std.json.Value;
+const task_commands = [_][]const u8{ "pause_transfer", "resume_transfer", "cancel_transfer", "check_transfer" };
+const task_keys = [_][]const u8{ "pause", "resume", "cancel", "check" };
 const Send = *const fn (?*anyopaque, []const u8) ?[]u8;
 const Row = struct {
     host: []const u8,
@@ -20,85 +22,105 @@ const Row = struct {
     id: []const u8,
     notification: []const u8,
     rejected_intent: []const u8 = "",
+    origin: []const u8 = "",
+    session: []const u8 = "",
+    host_name: []const u8 = "",
+    title: []const u8 = "",
+    compact: [:0]const u8 = "",
+    medium: [:0]const u8 = "",
     when: []const u8 = "",
+    label: [:0]const u8 = "",
+};
+
+const Attachment = struct {
+    id: []const u8,
+    path: [:0]const u8,
+    origin: []const u8,
+    session: [:0]const u8,
+    fn copy(a: std.mem.Allocator, row: Row) !Attachment {
+        const id = try a.dupe(u8, row.id);
+        errdefer a.free(id);
+        const path = try a.dupeSentinel(u8, row.local, 0);
+        errdefer a.free(path);
+        const origin = try a.dupe(u8, row.origin);
+        errdefer a.free(origin);
+        return .{ .id = id, .path = path, .origin = origin, .session = try a.dupeSentinel(u8, row.session, 0) };
+    }
+    fn free(self: Attachment, a: std.mem.Allocator) void {
+        a.free(self.id);
+        a.free(self.origin);
+        a.free(self.path);
+        a.free(self.session);
+    }
 };
 
 const Review = struct {
     dialog: *adw.MessageDialog,
     id: []u8,
     filename: *gtk.Entry,
-    notify: *gtk.CheckButton,
-    editor: *gtk.TextView,
-    details: *gtk.Box,
-    reset: *gtk.Button,
-    suggestion: [:0]u8,
-    append_filename: bool,
-    edited: bool = false,
-    updating: bool = false,
 
     fn destroy(self: Review, allocator: std.mem.Allocator) void {
         self.dialog.as(gtk.Window).destroy();
         allocator.free(self.id);
-        allocator.free(self.suggestion);
-    }
-
-    fn sync(self: *Review) void {
-        const enabled = self.notify.getActive() != 0;
-        self.details.as(gtk.Widget).setVisible(@intFromBool(enabled));
-        self.reset.as(gtk.Widget).setSensitive(@intFromBool(self.edited));
-        self.dialog.setResponseLabel("upload", if (enabled) "Upload and Notify" else "Upload");
-        const name = std.mem.span(self.filename.as(gtk.Editable).getText());
-        var valid = name.len != 0;
-        if (enabled) {
-            const buffer = self.editor.getBuffer();
-            var first: gtk.TextIter = undefined;
-            var end: gtk.TextIter = undefined;
-            buffer.getBounds(&first, &end);
-            const text = buffer.getText(&first, &end, 0);
-            defer glib.free(text);
-            valid = valid and std.mem.trim(u8, std.mem.span(text), " \t\r\n").len != 0;
-        }
-        self.dialog.setResponseEnabled("upload", @intFromBool(valid));
-    }
-
-    fn restoreDefault(self: *Review) void {
-        const name = std.mem.span(self.filename.as(gtk.Editable).getText());
-        self.updating = true;
-        defer self.updating = false;
-        const buffer = self.editor.getBuffer();
-        // Hosts without the live filename binding supply a static suggestion.
-        buffer.setText(self.suggestion, @intCast(self.suggestion.len));
-        if (self.append_filename) {
-            var end: gtk.TextIter = undefined;
-            buffer.getEndIter(&end);
-            buffer.insert(&end, name.ptr, @intCast(name.len));
-        }
-        self.edited = false;
-        self.sync();
     }
 };
 
 pub const Pane = struct {
+    file_origin: ?@import("native_surface_transition.zig").FileOrigin = null,
     allocator: std.mem.Allocator,
     arena: std.heap.ArenaAllocator,
     root: *gtk.Box,
+    up: *gtk.Button,
+    crumbs: *gtk.Box,
+    trail_scroll: *gtk.ScrolledWindow,
+    remote_view: *gtk.ToggleButton,
+    search_button: *gtk.MenuButton,
+    history_search: *gtk.Entry,
     window: *gtk.Window,
     host: *gtk.ComboBoxText,
     order: *gtk.ComboBoxText,
     path: *gtk.Entry,
     history: *gtk.ToggleButton,
+    transfers_enabled: bool = false,
+    cancel_dialog: ?*adw.MessageDialog = null,
+    cancel_id: ?[]u8 = null,
+    task_view: *gtk.ToggleButton,
+    task_link: *gtk.Button,
+    task_list: *gtk.StringList,
+    task_selection: *gtk.SingleSelection,
+    list_is_history: bool = false,
+    task_request: ?[]u8 = null,
+    task_action: ?[]u8 = null,
+    tasks_dirty: bool = false,
+    tasks: ?std.json.Parsed(Value) = null,
+    task_buttons: [4]*gtk.Button,
+    navigation: *gtk.Box,
+    file_actions: *gtk.Box,
     folder_bar: *gtk.Box,
     folder_label: *gtk.Label,
     reset_folder: *gtk.Button,
     list: *gtk.StringList,
-    selection: *gtk.SingleSelection,
+    multi: *gtk.MultiSelection,
+    syncing: bool = false,
+    attached: std.ArrayList(Attachment) = .empty,
     status: *gtk.Label,
     more: *gtk.Button,
     toolbar: *gtk.Box,
     table: *gtk.ColumnView,
+    secondary: [4]*gtk.ColumnViewColumn,
+    viewport: *gtk.Adjustment,
+    width_handler: c_ulong = 0,
+    layout_source: c_uint = 0,
+    historyLayout: u8 = 1,
     reveal_button: *gtk.Button,
     remote_button: *gtk.Button,
     open_button: *gtk.Button,
+    quote_button: *gtk.Button,
+    upload_quote: *gtk.Button,
+    offer_upload: bool = false,
+    menu: ?*adw.MessageDialog = null,
+    menu_index: usize = 0,
+    download_next: ?usize = null,
     open_with: *gtk.Button,
     directory: ?[]const u8 = null,
     upload_button: *gtk.Button,
@@ -108,8 +130,10 @@ pub const Pane = struct {
     transfer_id: ?[]u8 = null,
     cancel_request: ?[]u8 = null,
     save_only: bool = false,
+    remote_selection: ?[]u8 = null,
     reveal_name: ?[]u8 = null,
     rows: std.ArrayList(Row) = .empty,
+    history_rows: std.ArrayList(Row) = .empty,
     send: Send,
     context: ?*anyopaque,
     request_id: ?[]u8 = null,
@@ -141,7 +165,20 @@ pub const Pane = struct {
         const self = try allocator.create(Pane);
         const root = gtk.Box.new(.vertical, 8);
         root.as(gtk.Widget).setFocusable(1);
-        const toolbar = gtk.Box.new(.horizontal, 6);
+        const navigation = gtk.Box.new(.vertical, 4);
+        root.append(navigation.as(gtk.Widget));
+        const modes = gtk.Box.new(.horizontal, 4);
+        navigation.append(modes.as(gtk.Widget));
+        const remote_view = gtk.ToggleButton.new();
+        remote_view.as(gtk.Button).setIconName("folder-symbolic");
+        remote_view.as(gtk.Widget).setTooltipText("Browse");
+        remote_view.setActive(1);
+        const views = gtk.Box.new(.horizontal, 0);
+        views.as(gtk.Widget).addCssClass("linked");
+        views.append(remote_view.as(gtk.Widget));
+        modes.append(views.as(gtk.Widget));
+        const toolbar = gtk.Box.new(.horizontal, 4);
+        toolbar.as(gtk.Widget).setHexpand(1);
         const host = gtk.ComboBoxText.new();
         const order = gtk.ComboBoxText.new();
         order.as(gtk.Widget).setTooltipText("Sort this directory");
@@ -149,7 +186,24 @@ pub const Pane = struct {
         const path = gtk.Entry.new();
         path.as(gtk.Widget).setHexpand(1);
         path.as(gtk.Editable).setText(initial_path orelse "/");
-        const history = gtk.ToggleButton.newWithLabel("Download History");
+        const task_view = gtk.ToggleButton.new();
+        task_view.as(gtk.Button).setIconName("folder-download-symbolic");
+        task_view.as(gtk.Widget).setTooltipText("Transfers");
+        task_view.setGroup(remote_view);
+        task_view.as(gtk.Widget).setSensitive(0);
+        views.append(task_view.as(gtk.Widget));
+        const task_buttons = [_]*gtk.Button{ gtk.Button.newWithLabel("Pause"), gtk.Button.newWithLabel("Resume"), gtk.Button.newWithLabel("Cancel…"), gtk.Button.newWithLabel("Check result") };
+        for (task_buttons) |button| {
+            modes.append(button.as(gtk.Widget));
+            _ = gtk.Button.signals.clicked.connect(button, *Pane, taskClicked, self, .{});
+        }
+        const task_list = gtk.StringList.new(null);
+        const task_selection = gtk.SingleSelection.new(task_list.as(gio.ListModel));
+        const history = gtk.ToggleButton.new();
+        history.as(gtk.Button).setIconName("document-open-recent-symbolic");
+        history.as(gtk.Widget).setTooltipText("History");
+        history.setGroup(remote_view);
+        views.append(history.as(gtk.Widget));
         const back = icon("go-previous-symbolic", "Back");
         const forward = icon("go-next-symbolic", "Forward");
         const up = icon("go-up-symbolic", "Parent directory");
@@ -164,9 +218,16 @@ pub const Pane = struct {
         toolbar.append(up.as(gtk.Widget));
         toolbar.append(refresh_button.as(gtk.Widget));
         toolbar.append(host.as(gtk.Widget));
+        const crumbs = gtk.Box.new(.horizontal, 1);
+        crumbs.as(gtk.Widget).setHexpand(1);
+        path.as(gtk.Editable).setWidthChars(6);
+        const trail_scroll = gtk.ScrolledWindow.new();
+        trail_scroll.setPolicy(.automatic, .never);
+        trail_scroll.setChild(crumbs.as(gtk.Widget));
+        trail_scroll.as(gtk.Widget).setHexpand(1);
+        toolbar.append(trail_scroll.as(gtk.Widget));
         toolbar.append(path.as(gtk.Widget));
-        toolbar.append(copy_dir.as(gtk.Widget));
-        root.append(toolbar.as(gtk.Widget));
+        navigation.append(toolbar.as(gtk.Widget));
         const filters = gtk.Box.new(.horizontal, 6);
         const search = gtk.Entry.new();
         search.setPlaceholderText("Search this directory");
@@ -174,18 +235,28 @@ pub const Pane = struct {
         const hidden = gtk.ToggleButton.new();
         hidden.as(gtk.Button).setIconName("view-reveal-symbolic");
         hidden.as(gtk.Widget).setTooltipText("Show hidden files");
-        filters.append(search.as(gtk.Widget));
+        const search_button = gtk.MenuButton.new();
+        search_button.setIconName("system-search-symbolic");
+        search_button.as(gtk.Widget).setTooltipText("Search (Ctrl+F)");
+        const search_popover = gtk.Popover.new();
+        const fields = gtk.Box.new(.vertical, 0);
+        const history_search = gtk.Entry.new();
+        history_search.setPlaceholderText("Filter downloaded files");
+        fields.append(search.as(gtk.Widget));
+        fields.append(history_search.as(gtk.Widget));
+        search_button.setPopover(search_popover);
+        search_popover.setChild(fields.as(gtk.Widget));
+        modes.append(search_button.as(gtk.Widget));
+        modes.append(filters.as(gtk.Widget));
+        filters.append(copy_dir.as(gtk.Widget));
         filters.append(hidden.as(gtk.Widget));
         filters.append(order.as(gtk.Widget));
         const actions = gtk.Box.new(.horizontal, 6);
-        filters.as(gtk.Widget).setHexpand(1);
-        actions.append(filters.as(gtk.Widget));
-        actions.append(history.as(gtk.Widget));
+        navigation.append(actions.as(gtk.Widget));
         const refresh_history = icon("view-refresh-symbolic", "Refresh history");
         actions.append(refresh_history.as(gtk.Widget));
         actions.append(copy_remote.as(gtk.Widget));
         actions.append(copy_local.as(gtk.Widget));
-        root.append(actions.as(gtk.Widget));
 
         const folder_bar = gtk.Box.new(.horizontal, 6);
         folder_bar.append(gtk.Label.new("Download folder").as(gtk.Widget));
@@ -202,20 +273,22 @@ pub const Pane = struct {
         folder_bar.append(folder_label.as(gtk.Widget));
         folder_bar.append(change_folder.as(gtk.Widget));
         folder_bar.append(reset_folder.as(gtk.Widget));
-        root.append(folder_bar.as(gtk.Widget));
 
         const list = gtk.StringList.new(null);
-        const selection = gtk.SingleSelection.new(list.as(gio.ListModel));
-        selection.setAutoselect(0);
-        selection.setCanUnselect(1);
-        const table = gtk.ColumnView.new(selection.as(gtk.SelectionModel));
-        inline for (.{ "Name", "Details", "Size" }, 0..) |title, index| {
+        const multi = gtk.MultiSelection.new(list.as(gio.ListModel));
+        _ = multi.as(gobject.Object).ref();
+        const table = gtk.ColumnView.new(multi.as(gtk.SelectionModel));
+        var secondary: [4]*gtk.ColumnViewColumn = undefined;
+        inline for (.{ "Name", "Details", "Size", "Original path", "When" }, 0..) |title, index| {
             const factory = gtk.SignalListItemFactory.new();
-            _ = gtk.SignalListItemFactory.signals.setup.connect(factory, ?*anyopaque, setupCell, null, .{});
+            _ = gtk.SignalListItemFactory.signals.setup.connect(factory, *Pane, setupCell, self, .{});
             _ = gtk.SignalListItemFactory.signals.bind.connect(factory, ?*anyopaque, bindCell, @ptrFromInt(index + 1), .{});
             const column = gtk.ColumnViewColumn.new(title, factory.as(gtk.ListItemFactory));
-            if (index != 2) column.setExpand(1);
+            if (index != 2 and index != 4) column.setExpand(1);
+            if (index > 2) column.setVisible(0);
             table.appendColumn(column);
+            if (index != 0) secondary[index - 1] = column;
+            column.as(gobject.Object).unref();
         }
         const scroll = gtk.ScrolledWindow.new();
         scroll.setChild(table.as(gtk.Widget));
@@ -223,7 +296,7 @@ pub const Pane = struct {
         root.append(scroll.as(gtk.Widget));
 
         const footer = gtk.Box.new(.horizontal, 6);
-        const status = gtk.Label.new("Choose an SSH host");
+        const status = gtk.Label.new("Choose a Host");
         status.as(gtk.Widget).setHexpand(1);
         status.setXalign(0);
         status.setWrap(1);
@@ -232,28 +305,56 @@ pub const Pane = struct {
         reveal.as(gtk.Widget).setTooltipText("Show in Local Folder");
         const remote = gtk.Button.newFromIconName("folder-remote-symbolic");
         remote.as(gtk.Widget).setTooltipText("Show Remote Directory");
-        const open_with = gtk.Button.newWithLabel("Open With…");
-        const open_button = gtk.Button.newWithLabel("Open");
-        const upload = gtk.Button.newWithLabel("Upload…");
-        const retry = gtk.Button.newWithLabel("Retry Notification");
-        const save = gtk.Button.newWithLabel("Download To…");
-        const cancel = gtk.Button.newWithLabel("Cancel Transfer");
+        const open_with = icon("document-open-symbolic", "Open With…");
+        const open_button = gtk.Button.newWithLabel("Download");
+        const quote_button = gtk.Button.newWithLabel("Quote");
+        const upload_quote = gtk.Button.newWithLabel("Upload & Quote…");
+        quote_button.as(gtk.Widget).setSensitive(0);
+        const upload = icon("document-send-symbolic", "Upload…");
+        const retry = icon("mail-send-symbolic", "Retry Notification");
+        const save = icon("document-save-as-symbolic", "Download To…");
+        const cancel = gtk.Button.newWithLabel("Cancel Transfer…");
+        const task_link = gtk.Button.newWithLabel("");
+        task_link.as(gtk.Widget).addCssClass("flat");
+        task_link.as(gtk.Widget).setTooltipText("Show transfer");
+        if (task_link.getChild()) |widget| if (gobject.ext.cast(gtk.Label, widget.as(gobject.Object))) |label| {
+            label.setEllipsize(.middle);
+            label.setMaxWidthChars(24);
+        };
+        _ = gtk.Button.signals.clicked.connect(task_link, *Pane, showTasks, self, .{});
+        footer.append(task_link.as(gtk.Widget));
         footer.append(status.as(gtk.Widget));
         footer.append(more.as(gtk.Widget));
-        footer.append(reveal.as(gtk.Widget));
-        footer.append(remote.as(gtk.Widget));
-        footer.append(open_button.as(gtk.Widget));
-        footer.append(open_with.as(gtk.Widget));
-        footer.append(save.as(gtk.Widget));
-        footer.append(upload.as(gtk.Widget));
+        actions.append(reveal.as(gtk.Widget));
+        actions.append(remote.as(gtk.Widget));
+        actions.append(open_button.as(gtk.Widget));
+        actions.append(quote_button.as(gtk.Widget));
+        actions.append(upload_quote.as(gtk.Widget));
+        actions.append(open_with.as(gtk.Widget));
+        actions.append(save.as(gtk.Widget));
+        actions.append(upload.as(gtk.Widget));
         footer.append(cancel.as(gtk.Widget));
-        footer.append(retry.as(gtk.Widget));
+        actions.append(retry.as(gtk.Widget));
+        root.append(folder_bar.as(gtk.Widget));
         root.append(footer.as(gtk.Widget));
         more.as(gtk.Widget).setVisible(0);
         self.* = .{
+            .task_view = task_view,
+            .task_list = task_list,
+            .task_selection = task_selection,
+            .task_link = task_link,
+            .task_buttons = task_buttons,
+            .navigation = navigation,
+            .file_actions = actions,
             .allocator = allocator,
             .arena = std.heap.ArenaAllocator.init(allocator),
             .root = root,
+            .up = up,
+            .crumbs = crumbs,
+            .trail_scroll = trail_scroll,
+            .remote_view = remote_view,
+            .search_button = search_button,
+            .history_search = history_search,
             .window = window,
             .host = host,
             .order = order,
@@ -272,14 +373,18 @@ pub const Pane = struct {
             .folder_label = folder_label,
             .reset_folder = reset_folder,
             .list = list,
-            .selection = selection,
+            .multi = multi,
             .status = status,
             .more = more,
             .toolbar = toolbar,
             .table = table,
+            .secondary = secondary,
+            .viewport = scroll.getHadjustment(),
             .reveal_button = reveal,
             .remote_button = remote,
             .open_button = open_button,
+            .quote_button = quote_button,
+            .upload_quote = upload_quote,
             .open_with = open_with,
             .upload_button = upload,
             .retry_button = retry,
@@ -289,9 +394,15 @@ pub const Pane = struct {
             .context = context,
             .initial_host = initial_host,
         };
+        _ = gtk.Widget.signals.show.connect(search_popover.as(gtk.Widget), *Pane, focusSearch, self, .{});
+        _ = gtk.Entry.signals.activate.connect(search, *Pane, submitSearch, self, .{});
+        _ = gtk.Entry.signals.activate.connect(history_search, *Pane, submitSearch, self, .{});
+        _ = gtk.Editable.signals.changed.connect(history_search.as(gtk.Editable), *Pane, filterHistory, self, .{});
         _ = gtk.ColumnView.signals.activate.connect(table, *Pane, activated, self, .{});
         _ = gtk.ComboBox.signals.changed.connect(order.as(gtk.ComboBox), *Pane, orderChanged, self, .{});
         _ = gtk.ComboBox.signals.changed.connect(host.as(gtk.ComboBox), *Pane, hostChanged, self, .{});
+        _ = self.viewport.as(gobject.Object).ref();
+        self.width_handler = gtk.Adjustment.signals.changed.connect(self.viewport, *Pane, widthChanged, self, .{});
         const keys = gtk.EventControllerKey.new();
         keys.as(gtk.EventController).setPropagationPhase(.capture);
         _ = gtk.EventControllerKey.signals.key_pressed.connect(keys, *Pane, browserKey, self, .{});
@@ -304,9 +415,14 @@ pub const Pane = struct {
         _ = gtk.Button.signals.clicked.connect(copy_remote, *Pane, copyPath, self, .{});
         _ = gtk.Button.signals.clicked.connect(copy_local, *Pane, copyPath, self, .{});
         _ = gtk.Entry.signals.activate.connect(path, *Pane, entered, self, .{});
-        _ = gtk.ToggleButton.signals.toggled.connect(history, *Pane, historyChanged, self, .{});
+        for ([_]*gtk.ToggleButton{ history, remote_view, task_view }) |button| {
+            _ = gtk.ToggleButton.signals.toggled.connect(button, *Pane, viewChanged, self, .{});
+        }
+        _ = gobject.Object.signals.notify.connect(task_selection.as(gobject.Object), *Pane, selectionChanged, self, .{ .detail = "selected" });
         _ = gtk.Button.signals.clicked.connect(open_with, *Pane, openWith, self, .{});
-        _ = gtk.Button.signals.clicked.connect(open_button, *Pane, openSelected, self, .{});
+        _ = gtk.Button.signals.clicked.connect(open_button, *Pane, downloadSelected, self, .{});
+        _ = gtk.Button.signals.clicked.connect(quote_button, *Pane, quoteSelected, self, .{});
+        _ = gtk.Button.signals.clicked.connect(upload_quote, *Pane, quoteSelected, self, .{});
         _ = gtk.Button.signals.clicked.connect(reveal, *Pane, revealSelected, self, .{});
         _ = gtk.Button.signals.clicked.connect(remote, *Pane, remoteSelected, self, .{});
         _ = gtk.Button.signals.clicked.connect(more, *Pane, loadMore, self, .{});
@@ -319,19 +435,57 @@ pub const Pane = struct {
         _ = gtk.Button.signals.clicked.connect(reset_folder, *Pane, resetFolder, self, .{});
         _ = gtk.Button.signals.clicked.connect(save, *Pane, chooseDownload, self, .{});
         _ = gtk.Button.signals.clicked.connect(cancel, *Pane, cancelTransfer, self, .{});
-        _ = gobject.Object.signals.notify.connect(selection.as(gobject.Object), *Pane, selectionChanged, self, .{ .detail = "selected" });
+        _ = gtk.SelectionModel.signals.selection_changed.connect(multi.as(gtk.SelectionModel), *Pane, historySelection, self, .{});
         self.updateActions();
         return self;
     }
 
+    fn widthChanged(_: *gtk.Adjustment, self: *Pane) callconv(.c) void {
+        // GTK emits adjustment changes during allocation. Changing orientation
+        // there leaves the previous multi-row height on the single-row toolbar.
+        if (self.layout_source == 0) self.layout_source = glib.idleAdd(layoutNavigation, self);
+    }
+
+    fn layoutNavigation(raw: ?*anyopaque) callconv(.c) c_int {
+        const self: *Pane = @ptrCast(@alignCast(raw orelse return 0));
+        self.layout_source = 0;
+        const width = self.viewport.getPageSize();
+        var required: c_int = 152; // leave room for a useful breadcrumb
+        var part = self.navigation.as(gtk.Widget).getFirstChild();
+        while (part) |child| : (part = child.getNextSibling()) {
+            if (child.getVisible() == 0) continue;
+            var natural: c_int = 0;
+            child.measure(.horizontal, -1, null, &natural, null, null);
+            required += natural + 4;
+        }
+        self.navigation.as(gtk.Orientable).setOrientation(if (width >= @as(f64,@floatFromInt(required))) .horizontal else .vertical);
+        const layout: u8 = if (width < 430) 3 else if (width < 800) 2 else 1;
+        if (layout == self.historyLayout) return 0;
+        self.historyLayout = layout;
+        self.updateColumns();
+        if (self.historyActive() and self.list_is_history) filterHistory(self.history_search.as(gtk.Editable), self);
+        return 0;
+    }
+
     fn selectionChanged(_: *gobject.Object, _: *gobject.ParamSpec, self: *Pane) callconv(.c) void {
         self.updateActions();
+        if (self.task_view.getActive() != 0) self.changedBar(null);
     }
 
     fn updateActions(self: *Pane) void {
+        const tasks = self.task_view.getActive() != 0;
+        self.task_link.as(gtk.Widget).setVisible(@intFromBool(!tasks and self.task_list.as(gio.ListModel).getNItems() > 0));
+        const selected_task = self.currentTask();
+        for (self.task_buttons, task_keys) |button, key| {
+            button.as(gtk.Widget).setVisible(@intFromBool(tasks and flag(selected_task, key)));
+            button.as(gtk.Widget).setSensitive(@intFromBool(self.task_action == null));
+        }
+        widthChanged(self.viewport, self);
+        self.file_actions.as(gtk.Widget).setVisible(@intFromBool(!tasks));
         const busy = self.transfer_id != null;
+        const local_host = std.mem.eql(u8,self.hostID(),"local");
         const history = self.history.getActive() != 0;
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         const row = if (index < self.rows.items.len) self.rows.items[index] else null;
         const local = if (row) |item| item.local.len != 0 else false;
         const file = if (row) |item| std.mem.eql(u8, item.kind, "file") or std.mem.eql(u8, item.kind, "symlink") else false;
@@ -342,8 +496,14 @@ pub const Pane = struct {
         self.toolbar.as(gtk.Widget).setVisible(@intFromBool(!history));
         self.toolbar.as(gtk.Widget).setSensitive(@intFromBool(!busy));
         self.history.as(gtk.Widget).setSensitive(@intFromBool(!busy));
+        self.remote_view.as(gtk.Widget).setSensitive(@intFromBool(!busy));
+        self.up.as(gtk.Widget).setSensitive(@intFromBool(!std.mem.eql(u8, self.directory orelse "/", "/")));
+        self.search_button.as(gtk.Widget).setVisible(@intFromBool(!tasks));
+        self.search_button.as(gtk.Widget).setSensitive(@intFromBool(!busy));
+        self.search.as(gtk.Widget).setVisible(@intFromBool(!history));
+        self.history_search.as(gtk.Widget).setVisible(@intFromBool(history));
         self.refresh_history.as(gtk.Widget).setVisible(@intFromBool(history and !busy));
-        self.filters.as(gtk.Widget).setVisible(@intFromBool(!history));
+        self.filters.as(gtk.Widget).setVisible(@intFromBool(!history and !tasks));
         self.filters.as(gtk.Widget).setSensitive(@intFromBool(!busy and self.snapshot != null));
         self.copy_dir.as(gtk.Widget).setSensitive(@intFromBool(self.directory != null));
         self.copy_remote.as(gtk.Widget).setVisible(@intFromBool(row != null));
@@ -352,16 +512,24 @@ pub const Pane = struct {
         self.cancel_button.as(gtk.Widget).setVisible(@intFromBool(busy));
         self.cancel_button.as(gtk.Widget).setSensitive(@intFromBool(self.cancel_request == null));
         self.more.as(gtk.Widget).setVisible(@intFromBool(!busy and (self.has_more or self.history_cursor != null)));
-        self.open_button.as(gtk.Widget).setVisible(@intFromBool(!busy and row != null));
-        self.open_button.setLabel(if (history and !local) "Refresh Status" else "Open");
+        const quotable = !busy and (if (history) self.attached.items.len != 0 else file and self.snapshot != null);
+        self.open_button.as(gtk.Widget).setVisible(@intFromBool(quotable and !history and !local_host));
+        self.quote_button.as(gtk.Widget).setVisible(@intFromBool(quotable));
+        self.upload_quote.as(gtk.Widget).setVisible(@intFromBool(quotable and self.offer_upload));
         self.open_with.as(gtk.Widget).setVisible(@intFromBool(!busy and local));
-        self.upload_button.setLabel(if (history) "Upload a Copy…" else "Upload…");
-        self.upload_button.as(gtk.Widget).setSensitive(@intFromBool(self.request_id == null and (local or self.directory != null)));
-        self.save_button.as(gtk.Widget).setVisible(@intFromBool(!busy and !history and file));
+        self.upload_button.as(gtk.Widget).setTooltipText(if (history) "Upload to Original Folder…" else "Upload…");
+        self.upload_button.as(gtk.Widget).setSensitive(@intFromBool(self.request_id == null and (local or (!local_host and self.directory != null))));
+        self.save_button.as(gtk.Widget).setVisible(@intFromBool(!busy and !history and file and !local_host));
         self.upload_button.as(gtk.Widget).setVisible(@intFromBool(!busy and (local or !history)));
         self.reveal_button.as(gtk.Widget).setVisible(@intFromBool(!busy and local));
         self.remote_button.as(gtk.Widget).setVisible(@intFromBool(!busy and history and row != null));
         self.retry_button.as(gtk.Widget).setVisible(@intFromBool(!busy and retry));
+        if (tasks) {
+            self.toolbar.as(gtk.Widget).setVisible(0);
+            self.cancel_button.as(gtk.Widget).setVisible(0);
+            self.more.as(gtk.Widget).setVisible(0);
+            self.table.as(gtk.Widget).setSensitive(1);
+        }
     }
 
     pub fn start(self: *Pane) void {
@@ -369,10 +537,28 @@ pub const Pane = struct {
     }
 
     pub fn destroy(self: *Pane) void {
+        if (self.file_origin) |target| target.deinit();
+        if (self.layout_source != 0) _ = glib.Source.remove(self.layout_source);
+        gobject.signalHandlerDisconnect(self.viewport.as(gobject.Object), self.width_handler);
+        self.viewport.as(gobject.Object).unref();
         launcher.cancelBrowser(self);
+        if (self.cancel_dialog) |dialog| {
+            self.cancel_dialog = null;
+            dialog.as(gtk.Window).destroy();
+        }
+        if (self.cancel_id) |id| self.allocator.free(id);
+        if (self.task_request) |id| self.allocator.free(id);
+        if (self.task_action) |id| self.allocator.free(id);
+        if (self.tasks) |parsed| parsed.deinit();
+        self.task_selection.as(gobject.Object).unref();
+        self.multi.as(gobject.Object).unref();
+        if (self.menu) |dialog| dialog.as(gtk.Window).destroy();
+        for (self.attached.items) |item| item.free(self.allocator);
+        self.attached.deinit(self.allocator);
         if (self.trail) |raw| self.allocator.free(raw);
         if (self.listing_host) |id| self.allocator.free(id);
         self.closeDirectory();
+        if (self.remote_selection) |name| self.allocator.free(name);
         if (self.reveal_name) |name| self.allocator.free(name);
         if (self.transfer_id) |id| self.allocator.free(id);
         if (self.cancel_request) |id| self.allocator.free(id);
@@ -416,10 +602,16 @@ pub const Pane = struct {
         self.status.setText(z);
     }
     fn clearRows(self: *Pane) void {
+        if (self.menu) |dialog| dialog.as(gtk.Window).destroy();
+        self.menu = null;
+        self.download_next = null;
+        self.syncing = true;
+        defer self.syncing = false;
         const empty = [_:null]?[*:0]const u8{};
         self.list.splice(0, self.list.as(gio.ListModel).getNItems(), @ptrCast(&empty));
         self.directory = null;
         self.rows = .empty;
+        self.history_rows = .empty;
         _ = self.arena.reset(.retain_capacity);
     }
     fn refresh(self: *Pane) void {
@@ -433,7 +625,7 @@ pub const Pane = struct {
             self.has_more = false;
             self.submit(.{ .kind = "history" });
         } else {
-            self.browse(if (self.reveal_name != null or self.trail == null) "visit" else "refresh");
+            self.browse(if (self.snapshot == null or self.reveal_name != null or self.trail == null) "visit" else "refresh");
         }
     }
     fn browse(self: *Pane, action: []const u8) void {
@@ -442,7 +634,7 @@ pub const Pane = struct {
         const order = self.order.as(gtk.ComboBox).getActiveId() orelse return;
         const visit = std.mem.eql(u8, action, "visit");
         const path = std.mem.span(self.path.as(gtk.Editable).getText());
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         const name = if (index < self.rows.items.len) std.fs.path.basenamePosix(self.rows.items[index].path) else null;
         const trail = std.json.parseFromSlice(Value, self.allocator, self.trail orelse
             "{\"current\":null,\"back\":[],\"forward\":[]}", .{}) catch return;
@@ -456,11 +648,13 @@ pub const Pane = struct {
             .hidden = self.hidden.getActive() != 0,
             .order = std.mem.span(order),
             .trail = trail.value,
-            .selection = name,
+            .selection = if (name == null and !visit) self.remote_selection else name,
             .reveal = self.reveal_name,
             .snapshot = self.snapshot,
             .offset = if (self.appending) self.rows.items.len else 0,
         });
+        if (self.remote_selection) |value| self.allocator.free(value);
+        self.remote_selection = null;
         if (self.reveal_name) |value| self.allocator.free(value);
         self.reveal_name = null;
     }
@@ -472,8 +666,75 @@ pub const Pane = struct {
         defer self.populating = false;
         if (self.listing_host) |host| _ = self.host.as(gtk.ComboBox).setActiveId(host);
         self.path.as(gtk.Editable).setText(value);
+        self.path.as(gtk.Widget).setVisible(0);
+        self.trail_scroll.as(gtk.Widget).setVisible(1);
+        while (self.crumbs.as(gtk.Widget).getFirstChild()) |child| self.crumbs.remove(child);
+        self.addCrumb("/", "/", dir.len <= 1);
+        var parts = std.mem.tokenizeScalar(u8, dir, '/');
+        while (parts.next()) |part| {
+            self.addCrumb(part, dir[0..parts.index], parts.peek() == null);
+        }
+    }
+    fn addCrumb(self: *Pane, title: []const u8, dir: []const u8, last: bool) void {
+        const name = self.allocator.dupeSentinel(u8, title, 0) catch return;
+        defer self.allocator.free(name);
+        const location = self.allocator.dupeSentinel(u8, dir, 0) catch return;
+        defer self.allocator.free(location);
+        const button = gtk.Button.newWithLabel(name);
+        button.as(gtk.Widget).addCssClass("flat");
+        button.as(gtk.Widget).setTooltipText(location);
+        button.as(gtk.Widget).setHexpand(@intFromBool(last));
+        if (button.getChild()) |child| if (gobject.ext.cast(gtk.Label, child.as(gobject.Object))) |label| {
+            label.setEllipsize(.middle);
+            label.setMaxWidthChars(if (last) 20 else 8);
+        };
+        _ = gtk.Button.signals.clicked.connect(button, *Pane, crumbClicked, self, .{});
+        self.crumbs.append(button.as(gtk.Widget));
+    }
+    fn crumbClicked(button: *gtk.Button, self: *Pane) callconv(.c) void {
+        if (button.as(gtk.Widget).getNextSibling() == null) return self.editPath();
+        // Resolve against the confirmed location, never a draft or the displayed label.
+        var dir = self.directory orelse return;
+        var node = button.as(gtk.Widget);
+        while (node.getNextSibling()) |next| {
+            dir = std.fs.path.dirnamePosix(dir) orelse "/";
+            node = next;
+        }
+        self.navigate(dir);
+    }
+    fn editPath(self: *Pane) void {
+        self.trail_scroll.as(gtk.Widget).setVisible(0);
+        self.path.as(gtk.Widget).setVisible(1);
+        _ = self.path.as(gtk.Widget).grabFocus();
+        self.path.as(gtk.Editable).selectRegion(0, -1);
     }
     pub fn accept(self: *Pane, id: []const u8, envelope: Value) bool {
+        if (self.task_request) |pending| {
+            if (std.mem.eql(u8, pending, id)) {
+                self.allocator.free(pending);
+                self.task_request = null;
+                const result = field(envelope, "result");
+                if (std.mem.eql(u8, str(result, "type"), "error")) {
+                    if (self.task_view.getActive() != 0) self.setText(str(field(result, "error"), "message"));
+                } else self.showTransfers(field(result, "result")) catch self.status.setText("Could not load transfers.");
+                if (self.tasks_dirty) {
+                    self.tasks_dirty = false;
+                    self.transfersChanged();
+                }
+                return true;
+            }
+        }
+        if (self.task_action) |pending| {
+            if (std.mem.eql(u8, pending, id)) {
+                self.allocator.free(pending);
+                self.task_action = null;
+                const message = str(field(field(envelope, "result"), "error"), "message");
+                self.transfersChanged();
+                if (message.len != 0) self.setText(message);
+                self.updateActions();
+                return true;
+            }
+        }
         if (self.cancel_request) |cancel| {
             if (std.mem.eql(u8, cancel, id)) {
                 self.allocator.free(cancel);
@@ -497,11 +758,17 @@ pub const Pane = struct {
         self.request_id = null;
         const result = field(envelope, "result");
         if (std.mem.eql(u8, str(result, "type"), "error")) {
+            self.download_next = null;
             self.restoreLocation();
             self.setText(str(field(result, "error"), "message"));
             return true;
         }
         const payload = field(result, "result");
+        if (std.mem.eql(u8, str(payload, "kind"), "hosts")) {
+            self.transfers_enabled = flag(result, "transfers_enabled");
+            self.task_view.as(gtk.Widget).setSensitive(@intFromBool(self.transfers_enabled));
+            self.transfersChanged();
+        }
         self.render(payload) catch self.status.setText("Could not display the response.");
         return true;
     }
@@ -547,20 +814,22 @@ pub const Pane = struct {
                 self.allocator.free(host);
                 self.initial_host = null;
                 if (found) {
+                    self.changedBar(null);
                     self.refresh();
-                    return;
-                }
+                } else self.status.setText("Source Host unavailable");
+                return;
             }
             const recent = field(payload, "recent");
             if (recent == .object) {
                 const host = try self.allocator.dupeSentinel(u8, str(recent, "target_id"), 0);
                 defer self.allocator.free(host);
                 if (self.host.as(gtk.ComboBox).setActiveId(host) != 0) {
+                    self.changedBar(null);
                     self.navigate(str(recent, "path"));
                     return;
                 }
             }
-            self.status.setText("Choose an SSH host");
+            self.status.setText("Choose a Host");
         } else if (std.mem.eql(u8, kind, "listing")) {
             const folder = field(payload, "location");
             if (!self.appending) self.clearRows();
@@ -607,13 +876,15 @@ pub const Pane = struct {
                     .notification = "",
                 }, str(row, "name"), detail, field(row, "size"));
             }
+            self.download_next = null;
             self.restoreLocation();
+            self.changedBar(null);
             self.setText(str(payload, "notice"));
             const selected = str(payload, "selected_path");
             if (selected.len != 0 and !self.appending) {
                 for (self.rows.items, 0..) |row, i| {
                     if (!std.mem.eql(u8, row.path, selected)) continue;
-                    self.selection.setSelected(@intCast(i));
+                    _ = self.multi.as(gtk.SelectionModel).selectItem(@intCast(i), 1);
                     self.table.scrollTo(@intCast(i), null, .flags_select, null);
                     break;
                 }
@@ -643,10 +914,15 @@ pub const Pane = struct {
             const next = field(payload, "next");
             self.history_cursor = if (next == .object) try std.json.Stringify.valueAlloc(self.allocator, next, .{}) else null;
             self.more.as(gtk.Widget).setVisible(@intFromBool(self.history_cursor != null));
+            self.restoreAttachments();
             self.status.setText(if (self.rows.items.len == 0) "No transfers" else "");
+        } else if (std.mem.eql(u8, kind, "download_started")) {
+            self.status.setText("");
+            self.transfersChanged();
         } else if (std.mem.eql(u8, kind, "downloaded")) {
             if (!self.save_only) self.launch(str(field(payload, "download"), "local_path"), false);
             self.status.setText("Downloaded");
+            if (self.download_next) |i| self.downloadNext(i);
         } else if (std.mem.eql(u8, kind, "upload_review")) {
             try self.showUploadReview(field(payload, "review"));
             self.status.setText("");
@@ -655,19 +931,23 @@ pub const Pane = struct {
             const detail = uploadDetail(upload);
             self.setText(detail);
             // Update the displayed attempt without rebuilding the history table.
-            for (self.rows.items, 0..) |*row, index| {
+            for (self.history_rows.items) |*row| {
                 if (!std.mem.eql(u8, row.kind, "upload") or !std.mem.eql(u8, row.id, str(upload, "id"))) continue;
                 const notification = str(upload, "notification");
                 const rejected = str(upload, "rejected_intent");
                 if (!std.mem.eql(u8, notification, row.notification)) row.notification = try self.arena.allocator().dupe(u8, notification);
                 if (!std.mem.eql(u8, rejected, row.rejected_intent)) row.rejected_intent = try self.arena.allocator().dupe(u8, rejected);
-                const label = try std.fmt.allocPrintSentinel(self.allocator, "{s}\t{s} · {s} · {s} · {s}\t", .{ std.fs.path.basename(row.path), detail, row.when, row.host, row.path }, 0);
-                defer self.allocator.free(label);
-                const additions = [_:null]?[*:0]const u8{label.ptr};
-                const position: c_uint = @intCast(index);
-                const selected = self.selection.getSelected() == position;
-                self.list.splice(position, 1, @ptrCast(&additions));
-                if (selected) self.selection.setSelected(position);
+                try self.formatHistory(row, uploadDetailFromRow(row.*));
+                for (self.rows.items, 0..) |*visible, index| {
+                    if (!std.mem.eql(u8, visible.id, row.id) or !std.mem.eql(u8, visible.kind, row.kind)) continue;
+                    visible.* = row.*;
+                    const additions = [_:null]?[*:0]const u8{self.displayLabel(row.*).ptr};
+                    const position: c_uint = @intCast(index);
+                    const selected = self.selectedIndex() == position;
+                    self.list.splice(position, 1, @ptrCast(&additions));
+                    if (selected) _ = self.multi.as(gtk.SelectionModel).selectItem(position, 1);
+                    break;
+                }
                 return;
             }
             if (self.history.getActive() != 0) self.refresh();
@@ -687,6 +967,9 @@ pub const Pane = struct {
         const stamp = field(cursor, "created_unix_ms");
         const a = self.arena.allocator();
         const when = if (stamp == .integer) try self.formatTime(@divFloor(stamp.integer, 1000)) else "";
+        const host = str(item, "host_name");
+        const title = str(item, "session_name");
+        const origin_key = str(item, "codex_origin");
         const row = Row{
             .host = str(source, "target_id"),
             .path = str(source, "path"),
@@ -695,6 +978,13 @@ pub const Pane = struct {
             .id = if (upload) str(item, "id") else str(cursor, "download_id"),
             .notification = str(item, "notification"),
             .rejected_intent = str(item, "rejected_intent"),
+            .origin = if (origin_key.len == 0 and !upload) "0000000000000000000000000000000000000000000000000000000000000000" else origin_key,
+            .host_name = if (host.len > 0) host else str(source, "target_id"),
+            .title = if (title.len > 0) title else if (origin_key.len > 0) "Untitled session" else "No session",
+            .session = try std.fmt.allocPrint(a, "{s} · {s}", .{
+                if (host.len > 0) host else str(source, "target_id"),
+                if (title.len > 0) title else if (origin_key.len > 0) "Untitled session" else "No session",
+            }),
             .when = when,
         };
         const detail = try std.fmt.allocPrint(a, "{s} · {s} · {s} · {s}", .{ if (upload) uploadDetail(item) else "Downloaded", when, row.host, row.path });
@@ -703,7 +993,11 @@ pub const Pane = struct {
 
     fn addRow(self: *Pane, row: Row, name: []const u8, detail: []const u8, size: Value) !void {
         const a = self.arena.allocator();
-        try self.rows.append(a, .{
+        var owned = Row{
+            .host_name = try a.dupe(u8,row.host_name),
+            .title = try a.dupe(u8,row.title),
+            .origin = try a.dupe(u8, row.origin),
+            .session = try a.dupe(u8, row.session),
             .when = row.when,
             .host = try a.dupe(u8, row.host),
             .path = try a.dupe(u8, row.path),
@@ -712,18 +1006,101 @@ pub const Pane = struct {
             .id = try a.dupe(u8, row.id),
             .notification = try a.dupe(u8, row.notification),
             .rejected_intent = try a.dupe(u8, row.rejected_intent),
-        });
+        };
         const human_size = if (size == .integer) try std.fmt.allocPrint(a, "{d} B", .{size.integer}) else "";
-        const string = try std.fmt.allocPrintSentinel(self.allocator, "{s}\t{s}\t{s}", .{ name, detail, human_size }, 0);
-        defer self.allocator.free(string);
-        self.list.append(string);
+        owned.label = try std.fmt.allocPrintSentinel(a, "{s}\t{s}\t{s}", .{ name, detail, human_size }, 0);
+        if (self.history.getActive() != 0) {
+            try self.formatHistory(&owned, if (std.mem.eql(u8, row.kind, "upload")) uploadDetailFromRow(row) else "↓");
+            try self.history_rows.append(a, owned);
+            if (!self.matchesHistory(owned)) return;
+        }
+        try self.rows.append(a, owned);
+        self.list.append(self.displayLabel(owned));
     }
-    fn setupCell(_: *gtk.SignalListItemFactory, object: *gobject.Object, _: ?*anyopaque) callconv(.c) void {
+    fn uploadDetailFromRow(row: Row) []const u8 {
+        return if (row.notification.len == 0) "↑" else row.notification;
+    }
+    fn formatHistory(self:*Pane,row:*Row,status:[]const u8) !void {
+        const a = self.arena.allocator();
+        const name = std.fs.path.basename(row.path);
+        row.label = try std.fmt.allocPrintSentinel(a,"{s} {s}\t{s}\t{s}\t{s}\t{s}",.{status,name,row.host_name,row.title,row.path,row.when},0);
+        row.medium = try std.fmt.allocPrintSentinel(a,"{s} {s}\n{s}\t{s}\t{s}",.{status,name,row.path,row.session,row.when},0);
+        row.compact = try std.fmt.allocPrintSentinel(a,"{s} {s}\n{s}\n{s} · {s}",.{status,name,row.session,row.when,row.path},0);
+    }
+    fn displayLabel(self: *Pane, row: Row) [:0]const u8 {
+        if (row.compact.len == 0) return row.label;
+        return switch (self.historyLayout) { 3 => row.compact, 2 => row.medium, else => row.label };
+    }
+    fn matchesHistory(self: *Pane, row: Row) bool {
+        const query = std.mem.span(self.history_search.as(gtk.Editable).getText());
+        return query.len == 0 or std.ascii.findIgnoreCase(std.fs.path.basenamePosix(row.path), query) != null or std.ascii.findIgnoreCase(row.session, query) != null;
+    }
+    fn filterHistory(_: *gtk.Editable, self: *Pane) callconv(.c) void {
+        if (self.history.getActive() == 0) return;
+        self.syncing = true;
+        defer {
+            self.syncing = false;
+            self.restoreAttachments();
+        }
+        const selected = self.selectedIndex();
+        const previous = if (selected < self.rows.items.len) self.rows.items[selected] else null;
+        self.rows.ensureTotalCapacity(self.arena.allocator(), self.history_rows.items.len) catch return;
+        const empty = [_:null]?[*:0]const u8{};
+        self.list.splice(0, self.list.as(gio.ListModel).getNItems(), @ptrCast(&empty));
+        self.rows.clearRetainingCapacity();
+        for (self.history_rows.items) |row| {
+            if (!self.matchesHistory(row)) continue;
+            self.rows.appendAssumeCapacity(row);
+            self.list.append(self.displayLabel(row));
+            if (previous) |old| {
+                if (std.mem.eql(u8, row.kind, old.kind) and std.mem.eql(u8, row.id, old.id))
+                    _ = self.multi.as(gtk.SelectionModel).selectItem(@intCast(self.rows.items.len - 1), 1);
+            }
+        }
+        self.status.setText(if (self.rows.items.len == 0) "No matching transfers" else "");
+        self.updateActions();
+    }
+    fn setupCell(_: *gtk.SignalListItemFactory, object: *gobject.Object, self: *Pane) callconv(.c) void {
         const item = gobject.ext.cast(gtk.ListItem, object) orelse return;
         const cell = gtk.Label.new("");
         cell.setXalign(0);
         cell.setEllipsize(.end);
         item.setChild(cell.as(gtk.Widget));
+        const click = gtk.GestureClick.new();
+        click.as(gtk.GestureSingle).setButton(3);
+        click.as(gobject.Object).setData("file-item", item);
+        _ = gtk.GestureClick.signals.pressed.connect(click, *Pane, contextMenu, self, .{});
+        cell.as(gtk.Widget).addController(click.as(gtk.EventController));
+    }
+    fn contextMenu(click: *gtk.GestureClick, _: c_int, _: f64, _: f64, self: *Pane) callconv(.c) void {
+        if (!self.historyActive() or self.menu != null or self.transfer_id != null) return;
+        const item: *gtk.ListItem = @ptrCast(@alignCast(click.as(gobject.Object).getData("file-item") orelse return));
+        const i = item.getPosition();
+        if (i >= self.rows.items.len) return;
+        const row = self.rows.items[i];
+        if (row.local.len == 0) return;
+        self.menu_index = i;
+        const title = self.allocator.dupeSentinel(u8, row.path, 0) catch return;
+        defer self.allocator.free(title);
+        const dialog = adw.MessageDialog.new(self.window, "History", title);
+        self.menu = dialog;
+        dialog.addResponse("cancel", "Cancel");
+        dialog.addResponse("upload", "Upload to Original Folder…");
+        if (std.mem.trim(u8, row.origin, "0").len != 0) dialog.addResponse("switch", "Switch to This Session");
+        dialog.setCloseResponse("cancel");
+        _ = adw.MessageDialog.signals.response.connect(dialog, *Pane, contextAction, self, .{});
+        dialog.as(gtk.Window).present();
+    }
+    fn contextAction(dialog: *adw.MessageDialog, action: [*:0]const u8, self: *Pane) callconv(.c) void {
+        if (self.menu != dialog) return;
+        self.menu = null;
+        if (!self.historyActive() or self.menu_index >= self.rows.items.len) return;
+        const row = self.rows.items[self.menu_index];
+        if (std.mem.eql(u8, std.mem.span(action), "upload")) self.submit(.{ .kind = "prepare_upload", .download_id = row.id });
+        if (std.mem.eql(u8, std.mem.span(action), "switch")) {
+            const draft = @import("main.zig").fileDraft(self) orelse return;
+            draft.pick(row.origin, row.session, row.host);
+        }
     }
     fn bindCell(_: *gtk.SignalListItemFactory, object: *gobject.Object, data: ?*anyopaque) callconv(.c) void {
         const index = @intFromPtr(data orelse return) - 1;
@@ -748,17 +1125,130 @@ pub const Pane = struct {
         const value = field(object, key);
         return value == .bool and value.bool;
     }
+    pub fn historyActive(self: *Pane) bool {
+        return self.history.getActive() != 0 and self.task_view.getActive() == 0;
+    }
+    pub fn origin(self: *Pane) ?[]const u8 {
+        if (self.attached.items.len == 0) return null;
+        const key = self.attached.items[0].origin;
+        for (self.attached.items) |file| if (!std.mem.eql(u8, key, file.origin)) return null;
+        return key;
+    }
+    fn changedBar(self: *Pane, clear: ?[]const u8) void {
+        @import("main.zig").historyBarChanged(self, clear);
+    }
+    fn selectedIndex(self: *Pane) c_uint {
+        if (!self.list_is_history or self.attached.items.len < 2) {
+            for (self.rows.items, 0..) |_, i| {
+                if (self.multi.as(gtk.SelectionModel).isSelected(@intCast(i)) != 0) return @intCast(i);
+            }
+        }
+        return std.math.maxInt(c_uint);
+    }
+    fn hasFile(self: *Pane, id: []const u8) bool {
+        for (self.attached.items) |file| if (std.mem.eql(u8, file.id, id)) return true;
+        return false;
+    }
+    fn restoreAttachments(self: *Pane) void {
+        if (self.syncing or !self.list_is_history) return;
+        self.syncing = true;
+        defer self.syncing = false;
+        const model = self.multi.as(gtk.SelectionModel);
+        _ = model.unselectAll();
+        for (self.rows.items, 0..) |row, i| {
+            if (row.origin.len != 0 and self.hasFile(row.id)) _ = model.selectItem(@intCast(i), 0);
+        }
+        self.updateActions();
+    }
+    fn historySelection(model: *gtk.SelectionModel, _: c_uint, _: c_uint, self: *Pane) callconv(.c) void {
+        if (self.syncing) return;
+        if (!self.list_is_history or !self.historyActive()) return self.updateActions();
+        var selected: usize = 0;
+        var eligible: usize = 0;
+        var first: ?c_uint = null;
+        for (self.rows.items, 0..) |row, i| {
+            if (model.isSelected(@intCast(i)) == 0) continue;
+            if (first == null) first = @intCast(i);
+            selected += 1;
+            if (row.local.len == 0) continue;
+            eligible += 1;
+            if (!self.hasFile(row.id)) {
+                const file = Attachment.copy(self.allocator, row) catch continue;
+                self.attached.append(self.allocator, file) catch file.free(self.allocator);
+            }
+        }
+        if (eligible == 0 and selected > 0) {
+            if (self.attached.items.len != 0) {
+                self.restoreAttachments();
+                self.status.setText("Choose downloaded copies to quote.");
+            } else if (selected > 1) {
+                self.syncing = true;
+                _ = model.selectItem(first.?, 1);
+                self.syncing = false;
+            }
+            self.updateActions();
+            return;
+        }
+        for (self.rows.items, 0..) |row, i| {
+            if (model.isSelected(@intCast(i)) != 0) continue;
+            for (self.attached.items, 0..) |file, j| {
+                if (std.mem.eql(u8, file.id, row.id)) {
+                    self.attached.orderedRemove(j).free(self.allocator);
+                    break;
+                }
+            }
+        }
+        if (selected != eligible) self.restoreAttachments();
+        self.updateActions();
+        self.changedBar(null);
+    }
+
+    pub fn scrollReview(box: *gtk.Box) *gtk.Widget {
+        const scroll = gtk.ScrolledWindow.new();
+        scroll.setMinContentHeight(180);
+        scroll.setMinContentWidth(380);
+        scroll.setChild(box.as(gtk.Widget));
+        return scroll.as(gtk.Widget);
+    }
+    fn searchField(self: *Pane) *gtk.Entry {
+        return if (self.history.getActive() != 0) self.history_search else self.search;
+    }
+    fn submitSearch(_: *gtk.Entry, self: *Pane) callconv(.c) void {
+        self.search_button.popdown();
+        if (self.rows.items.len != 0) {
+            if (self.historyActive()) {
+                _ = self.multi.as(gtk.SelectionModel).selectItem(0, 1);
+            } else _ = self.multi.as(gtk.SelectionModel).selectItem(0, 1);
+        }
+        _ = self.table.as(gtk.Widget).grabFocus();
+    }
+    fn focusSearch(_: *gtk.Widget, self: *Pane) callconv(.c) void {
+        _ = self.searchField().as(gtk.Widget).grabFocus();
+    }
     fn browserKey(_: *gtk.EventControllerKey, key: c_uint, _: c_uint, mods: gdk.ModifierType, self: *Pane) callconv(.c) c_int {
-        if (self.history.getActive() != 0 or self.transfer_id != null) return 0;
-        const search = self.search.as(gtk.Widget);
-        if (key == gdk.KEY_f and mods.control_mask and !mods.shift_mask and !mods.alt_mask and !mods.super_mask) {
-            _ = search.grabFocus();
-            return 1;
+        if (self.task_view.getActive() != 0 or self.transfer_id != null) return 0;
+        if (mods.control_mask and !mods.shift_mask and !mods.alt_mask and !mods.super_mask) {
+            if (key == gdk.KEY_f) {
+                self.search_button.popup();
+                return 1;
+            }
+            if (key == gdk.KEY_l and self.history.getActive() == 0) {
+                self.search_button.popdown();
+                self.editPath();
+                return 1;
+            }
         }
         if (key != gdk.KEY_Escape) return 0;
         const focus = self.window.getFocus() orelse return 0;
-        if (focus != search and focus.isAncestor(search) == 0) return 0;
-        self.search.as(gtk.Editable).setText("");
+        const search = self.searchField().as(gtk.Widget);
+        const path = self.path.as(gtk.Widget);
+        if (focus == search or focus.isAncestor(search) != 0) {
+            self.searchField().as(gtk.Editable).setText("");
+            self.search_button.popdown();
+        } else if (focus == path or focus.isAncestor(path) != 0) {
+            self.download_next = null;
+            self.restoreLocation();
+        } else return 0;
         _ = self.table.as(gtk.Widget).grabFocus();
         return 1;
     }
@@ -772,7 +1262,7 @@ pub const Pane = struct {
         self.browse("filter");
     }
     fn copyPath(button: *gtk.Button, self: *Pane) callconv(.c) void {
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         const path = if (button == self.copy_dir) self.directory orelse return else blk: {
             if (index >= self.rows.items.len) return;
             const row = self.rows.items[index];
@@ -783,8 +1273,30 @@ pub const Pane = struct {
         button.as(gtk.Widget).getClipboard().setText(text);
         self.status.setText("Path copied");
     }
+    pub fn hostID(self: *Pane) []const u8 {
+        return std.mem.span(self.host.as(gtk.ComboBox).getActiveId() orelse return self.initial_host orelse "");
+    }
+    pub fn barMode(self: *Pane) []const u8 {
+        return if (self.task_view.getActive()!=0) "transfers" else if (self.historyActive()) "history" else "browse";
+    }
     fn hostChanged(_: *gtk.ComboBox, self: *Pane) callconv(.c) void {
-        if (!self.populating) self.navigate("/");
+        if (self.populating) return;
+        self.clearRows();
+        self.closeDirectory();
+        self.has_more = false;
+        if (self.listing_host) |old| self.allocator.free(old);
+        self.listing_host = null;
+        if (self.remote_selection) |old| self.allocator.free(old);
+        self.remote_selection = null;
+        self.populating = true;
+        self.search.as(gtk.Editable).setText("");
+        self.populating = false;
+        self.back.as(gtk.Widget).setSensitive(0);
+        self.forward.as(gtk.Widget).setSensitive(0);
+        while (self.crumbs.as(gtk.Widget).getFirstChild()) |child| self.crumbs.remove(child);
+        self.addCrumb("/", "/", true);
+        self.changedBar(null);
+        self.navigate("/");
     }
     fn entered(_: *gtk.Entry, self: *Pane) callconv(.c) void {
         self.browse("visit");
@@ -792,29 +1304,207 @@ pub const Pane = struct {
     fn orderChanged(_: *gtk.ComboBox, self: *Pane) callconv(.c) void {
         if (!self.populating and self.history.getActive() == 0) self.browse("filter");
     }
-    fn historyChanged(_: *gtk.ToggleButton, self: *Pane) callconv(.c) void {
-        if (self.history.getActive() == 0) self.clearRows();
-        self.refresh();
+    fn currentTask(self: *Pane) Value {
+        const parsed = self.tasks orelse return .null;
+        const rows = field(parsed.value, "rows");
+        const index = self.task_selection.getSelected();
+        return if (rows == .array and index < rows.array.items.len) rows.array.items[index] else .null;
+    }
+
+    pub fn transfersChanged(self: *Pane) void {
+        if (!self.transfers_enabled) return;
+        if (self.task_request != null) {
+            self.tasks_dirty = true;
+            return;
+        }
+        self.task_request = self.emit(.{ .kind = "transfers" });
+    }
+
+    pub fn taskLabel(self: *Pane) ?[*:0]const u8 {
+        if (self.task_action != null) return null;
+        const row = self.currentTask();
+        for (task_keys, self.task_buttons) |key, button| {
+            if (flag(row,key)) return button.getLabel();
+        }
+        return null;
+    }
+    pub fn taskStatus(self: *Pane) []const u8 {
+        return str(self.currentTask(), "phase");
+    }
+    pub fn runTask(self: *Pane) void {
+        if (self.task_view.getActive()==0) return;
+        for (task_keys, self.task_buttons) |key, button| {
+            if (flag(self.currentTask(),key)) return taskClicked(button,self);
+        }
+    }
+    fn taskClicked(button: *gtk.Button, self: *Pane) callconv(.c) void {
+        const row = self.currentTask();
+        const id = str(row, "id");
+        if (id.len == 0 or self.task_action != null) return;
+        for (self.task_buttons, task_commands) |candidate, cmd| {
+            if (button != candidate) continue;
+            if (std.mem.eql(u8, cmd, "cancel_transfer")) return self.confirmCancel(id);
+            self.task_action = self.emit(.{ .kind = cmd, .id = id });
+            self.updateActions();
+            return;
+        }
+    }
+
+    fn showTasks(_: *gtk.Button, self: *Pane) callconv(.c) void {
+        self.task_selection.setSelected(0);
+        self.task_view.setActive(1);
+    }
+
+    fn showTransfers(self: *Pane, payload: Value) !void {
+        defer if (self.task_view.getActive()!=0) self.changedBar(null);
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, payload, .{});
+        defer self.allocator.free(bytes);
+        const parsed = try std.json.parseFromSlice(Value, self.allocator, bytes, .{ .allocate = .alloc_always });
+        const previous = self.tasks;
+        defer if (previous) |old| old.deinit();
+        const selected = str(self.currentTask(), "id");
+        self.tasks = parsed;
+        const items = field(parsed.value, "rows");
+        if (items != .array) return;
+        const rows = items.array.items;
+        const was = self.task_list.as(gio.ListModel).getNItems();
+        var chosen: u32 = 0;
+        for (rows, 0..) |row, i| {
+            const path = str(row, "path");
+            const name = std.fs.path.basenamePosix(path);
+            const n = field(row, "bytes");
+            const total = field(row, "total");
+            const amount = try std.fmt.allocPrint(self.allocator, "{d} B", .{if (n == .integer) n.integer else 0});
+            defer self.allocator.free(amount);
+            const size = if (total == .integer) try std.fmt.allocPrint(self.allocator, "{s} / {d} B", .{ amount, total.integer }) else try self.allocator.dupe(u8, amount);
+            defer self.allocator.free(size);
+            const title = try std.fmt.allocPrintSentinel(self.allocator, "{s} {s} · {s}", .{ if (flag(row, "upload")) "↑" else "↓", name, str(row, "phase") }, 0);
+            defer self.allocator.free(title);
+            if (i == 0) {
+                const caption = try std.fmt.allocPrintSentinel(self.allocator, "{d} · {s} · {s}", .{ rows.len, title, size }, 0);
+                defer self.allocator.free(caption);
+                self.task_link.setLabel(caption);
+            }
+            const entry = try std.fmt.allocPrintSentinel(self.allocator, "{s}\t{s} {s}\t{s}", .{ title, str(row, "target_id"), str(row, "message"), size }, 0);
+            defer self.allocator.free(entry);
+            const pos: u32 = @intCast(i);
+            if (pos >= was) self.task_list.append(entry) else if (!std.mem.eql(u8, std.mem.span(self.task_list.getString(pos).?), entry)) {
+                const replacement = [_:null]?[*:0]const u8{entry.ptr};
+                self.task_list.splice(pos, 1, @ptrCast(&replacement));
+            }
+            if (std.mem.eql(u8, selected, str(row, "id"))) chosen = pos;
+        }
+        if (was > rows.len) {
+            const empty = [_:null]?[*:0]const u8{};
+            self.task_list.splice(@intCast(rows.len), was - @as(u32, @intCast(rows.len)), @ptrCast(&empty));
+            if (self.history.getActive() != 0 and self.request_id == null) self.refresh();
+        }
+        if (rows.len > 0) self.task_selection.setSelected(chosen);
+        if (self.task_view.getActive() != 0) self.status.setText(if (rows.len == 0) "No active transfers" else "");
+        self.updateActions();
+    }
+
+    fn updateColumns(self: *Pane) void {
+        const history = self.historyActive();
+        const wide = history and self.historyLayout == 1;
+        const details = self.historyLayout != 3 or self.task_view.getActive() != 0;
+        for (self.secondary, 0..) |column, i| column.setVisible(@intFromBool(if (i < 2) details else wide));
+        self.secondary[0].setTitle(if (wide) "Host" else if (history) "Host · Session" else "Details");
+        self.secondary[1].setTitle(if (wide) "Session" else if (history) "When" else "Size");
+        self.secondary[1].setExpand(@intFromBool(wide));
+    }
+    fn viewChanged(button: *gtk.ToggleButton, self: *Pane) callconv(.c) void {
+        if (button.getActive() == 0) return;
+        const tasks = button == self.task_view;
+        self.updateColumns();
+        defer self.changedBar(null);
+        if (tasks) {
+            self.transfersChanged();
+            self.status.setText("");
+        } else {
+            const history = button == self.history;
+            if (self.list_is_history != history) {
+                if (history) {
+                    if (self.remote_selection) |name| self.allocator.free(name);
+                    const index = self.selectedIndex();
+                    self.remote_selection = if (index < self.rows.items.len) self.allocator.dupe(u8, std.fs.path.basenamePosix(self.rows.items[index].path)) catch null else null;
+                }
+                self.list_is_history = history;
+                self.clearRows();
+                self.refresh();
+            }
+            if (self.request_id == null) {
+                if (history) {
+                    self.status.setText(if (self.rows.items.len == 0) "No transfers" else "");
+                } else {
+                    self.status.setText(if (self.host.as(gtk.ComboBox).getActiveId() == null) "Choose a Host" else "");
+                }
+            }
+        }
+        self.updateActions();
     }
     fn refreshClicked(_: *gtk.Button, self: *Pane) callconv(.c) void {
         self.refresh();
     }
     fn upClicked(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        self.navigate(std.fs.path.dirnamePosix(std.mem.span(self.path.as(gtk.Editable).getText())) orelse "/");
+        self.navigate(std.fs.path.dirnamePosix(self.directory orelse return) orelse "/");
     }
     fn openWith(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         if (index < self.rows.items.len) self.launchCopy(self.rows.items[index].local, false, true);
     }
-    fn openSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        self.open(self.selection.getSelected());
+    pub fn setPolicy(self: *Pane, policy: Value) void {
+        const reason = str(policy, "file_quote_reason");
+        const tip = self.allocator.dupeSentinel(u8, reason, 0) catch return;
+        defer self.allocator.free(tip);
+        self.quote_button.as(gtk.Widget).setTooltipText(if (reason.len == 0) "Insert paths into the draft" else tip);
+        self.quote_button.as(gtk.Widget).setSensitive(@intFromBool(reason.len == 0 and flag(policy, "attach")));
+        self.offer_upload = flag(policy, "file_upload");
+        self.updateActions();
+    }
+    fn quoteSelected(button: *gtk.Button, self: *Pane) callconv(.c) void {
+        const draft = @import("main.zig").fileDraft(self) orelse return;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var paths: std.ArrayList([]const u8) = .empty;
+        var ids: std.ArrayList([]const u8) = .empty;
+        if (self.historyActive()) {
+            for (self.attached.items) |file| {
+                paths.append(a, file.path) catch return;
+                ids.append(a, file.id) catch return;
+            }
+        } else {
+            if (self.snapshot == null) return;
+            for (self.rows.items, 0..) |row, i| {
+                if (self.multi.as(gtk.SelectionModel).isSelected(@intCast(i)) == 0) continue;
+                if (!std.mem.eql(u8, self.hostID(), row.host) or !(std.mem.eql(u8, row.kind, "file") or std.mem.eql(u8, row.kind, "symlink"))) return self.status.setText("Choose files only.");
+                paths.append(a, row.path) catch return;
+            }
+        }
+        draft.fileAction(paths.items, ids.items, self.hostID(), button == self.upload_quote);
+    }
+    fn downloadSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
+        self.downloadNext(0);
+    }
+    fn downloadNext(self: *Pane, from: usize) void {
+        self.download_next = null;
+        if (self.historyActive() or self.snapshot == null) return;
+        for (self.rows.items, 0..) |row, i| {
+            if (i < from or self.multi.as(gtk.SelectionModel).isSelected(@intCast(i)) == 0) continue;
+            if (!std.mem.eql(u8, self.hostID(), row.host) or !(std.mem.eql(u8, row.kind, "file") or std.mem.eql(u8, row.kind, "symlink"))) continue;
+            self.download_next = i + 1;
+            self.download(row, null);
+            self.save_only = true;
+            return;
+        }
     }
     fn revealSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         if (index < self.rows.items.len) self.launch(self.rows.items[index].local, true);
     }
     fn remoteSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         if (index >= self.rows.items.len or self.history.getActive() == 0) return;
         const row = self.rows.items[index];
         const host = self.allocator.dupeSentinel(u8, row.host, 0) catch return;
@@ -830,10 +1520,10 @@ pub const Pane = struct {
         self.path.as(gtk.Editable).setText(dir);
         self.populating = false;
         self.reveal_name = self.allocator.dupe(u8, std.fs.path.basenamePosix(row.path)) catch return;
-        self.history.setActive(0);
+        self.remote_view.setActive(1);
     }
     fn activated(_: *gtk.ColumnView, index: c_uint, self: *Pane) callconv(.c) void {
-        self.open(index);
+        if (self.task_view.getActive() == 0 and (!self.historyActive() or self.attached.items.len < 2)) self.open(index);
     }
     fn navigate(self: *Pane, path: []const u8) void {
         const value = self.allocator.dupeSentinel(u8, path, 0) catch return;
@@ -849,6 +1539,7 @@ pub const Pane = struct {
         } else if (row.local.len != 0) self.launch(row.local, false) else if (std.mem.eql(u8, row.kind, "directory")) {
             self.navigate(row.path);
         } else if (!std.mem.eql(u8, row.kind, "other")) {
+            if (std.mem.eql(u8,row.host,"local")) return self.launch(row.path,false);
             self.download(row, null);
         }
     }
@@ -881,7 +1572,7 @@ pub const Pane = struct {
     }
 
     fn chooseDownload(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         if (index >= self.rows.items.len or self.chooser != null or self.request_id != null) return;
         const name = self.allocator.dupeSentinel(u8, std.fs.path.basenamePosix(self.rows.items[index].path), 0) catch return;
         defer self.allocator.free(name);
@@ -899,7 +1590,7 @@ pub const Pane = struct {
             dialog.destroy();
             dialog.unref();
         }
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         if (response != @backingInt(gtk.ResponseType.accept) or index >= self.rows.items.len) return;
         const chooser = gobject.ext.cast(gtk.FileChooser, dialog) orelse return;
         const file = chooser.getFile() orelse return;
@@ -912,6 +1603,13 @@ pub const Pane = struct {
     fn download(self: *Pane, row: Row, path: ?[]const u8) void {
         const id = glib.uuidStringRandom();
         defer glib.free(id);
+        if (path != null and self.transfers_enabled) return self.startTransfer(std.mem.span(id), true, .{
+            .kind = "download",
+            .transfer_id = std.mem.span(id),
+            .save_to = path,
+            .background = true,
+            .location = .{ .target_id = row.host, .path = row.path },
+        });
         self.startTransfer(std.mem.span(id), path != null, .{
             .kind = "download",
             .transfer_id = std.mem.span(id),
@@ -935,8 +1633,34 @@ pub const Pane = struct {
     }
 
     fn cancelTransfer(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        const token = self.transfer_id orelse return;
-        if (self.cancel_request != null) return;
+        self.confirmCancel(self.transfer_id orelse return);
+    }
+
+    fn confirmCancel(self: *Pane, id: []const u8) void {
+        if (self.cancel_dialog != null or self.cancel_request != null) return;
+        self.cancel_id = self.allocator.dupe(u8, id) catch return;
+        const dialog = adw.MessageDialog.new(self.window, "Cancel this transfer?", "You will lose the saved progress.");
+        self.cancel_dialog = dialog;
+        dialog.addResponse("keep", "Keep transfer");
+        dialog.addResponse("cancel", "Cancel transfer");
+        dialog.setCloseResponse("keep");
+        dialog.setDefaultResponse("keep");
+        _ = adw.MessageDialog.signals.response.connect(dialog, *Pane, cancelResponse, self, .{});
+        dialog.as(gtk.Window).present();
+    }
+
+    fn cancelResponse(dialog: *adw.MessageDialog, result: [*:0]const u8, self: *Pane) callconv(.c) void {
+        if (self.cancel_dialog != dialog) return;
+        self.cancel_dialog = null;
+        const token = self.cancel_id orelse return;
+        defer self.allocator.free(token);
+        self.cancel_id = null;
+        if (!std.mem.eql(u8, std.mem.span(result), "cancel")) return;
+        if (self.transfer_id == null or !std.mem.eql(u8, self.transfer_id.?, token)) {
+            if (self.task_action == null) self.task_action = self.emit(.{ .kind = "cancel_transfer", .id = token });
+            self.updateActions();
+            return;
+        }
         self.cancel_request = self.emit(.{ .kind = "cancel_transfer", .id = token });
         if (self.cancel_request == null) self.status.setText("Host unavailable");
         self.updateActions();
@@ -961,13 +1685,13 @@ pub const Pane = struct {
     fn uploadSelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
         if (self.chooser != null or self.review != null) return;
         if (self.history.getActive() != 0) {
-            const index = self.selection.getSelected();
+            const index = self.selectedIndex();
             if (index < self.rows.items.len and self.rows.items[index].local.len > 0) {
                 self.submit(.{ .kind = "prepare_upload", .download_id = self.rows.items[index].id });
             }
             return;
         }
-        if (self.host.as(gtk.ComboBox).getActiveId() == null) return;
+        if (self.directory == null or self.hostID().len == 0 or std.mem.eql(u8,self.hostID(),"local")) return;
         const chooser = gtk.FileChooserNative.new("Choose File to Upload", self.window, .open, "Choose", "Cancel");
         self.chooser = chooser.as(gtk.NativeDialog);
         _ = gtk.NativeDialog.signals.response.connect(self.chooser.?, *Pane, uploadFileChosen, self, .{});
@@ -1004,45 +1728,12 @@ pub const Pane = struct {
         defer self.allocator.free(destination);
         const name = try self.allocator.dupeSentinel(u8, str(payload, "filename"), 0);
         defer self.allocator.free(name);
-        const prefix = str(payload, "notification_prefix");
-        const suggestion = try self.allocator.dupeSentinel(u8, if (prefix.len != 0) prefix else str(payload, "notification_text"), 0);
-        errdefer self.allocator.free(suggestion);
-        const caption = try self.allocator.dupeSentinel(u8, str(payload, "codex_session_id"), 0);
-        defer self.allocator.free(caption);
         const box = gtk.Box.new(.vertical, 8);
         const filename = gtk.Entry.new();
         filename.setPlaceholderText("Remote file name");
         filename.as(gtk.Editable).setText(name);
         box.append(filename.as(gtk.Widget));
-        const notify = gtk.CheckButton.newWithLabel("Notify original Codex session");
-        box.append(notify.as(gtk.Widget));
-        notify.as(gtk.Widget).setVisible(@intFromBool(caption.len != 0));
-        const details = gtk.Box.new(.vertical, 6);
-        box.append(details.as(gtk.Widget));
-        const label = gtk.Label.new(caption);
-        label.setXalign(0);
-        label.setSelectable(1);
-        label.as(gtk.Widget).addCssClass("caption");
-        details.append(label.as(gtk.Widget));
-        const header = gtk.Box.new(.horizontal, 6);
-        const title = gtk.Label.new("Message");
-        title.setXalign(0);
-        title.as(gtk.Widget).setHexpand(1);
-        header.append(title.as(gtk.Widget));
-        const reset = gtk.Button.newWithLabel("Restore Default");
-        header.append(reset.as(gtk.Widget));
-        details.append(header.as(gtk.Widget));
-        const editor = gtk.TextView.new();
-        editor.setWrapMode(.word_char);
-        editor.setLeftMargin(8);
-        editor.setRightMargin(8);
-        editor.setTopMargin(6);
-        editor.setBottomMargin(6);
-        const scroll = gtk.ScrolledWindow.new();
-        scroll.setMinContentHeight(162);
-        scroll.setHasFrame(1);
-        scroll.setChild(editor.as(gtk.Widget));
-        details.append(scroll.as(gtk.Widget));
+        if (self.historyActive()) filename.as(gtk.Editable).setEditable(0);
         const dialog = adw.MessageDialog.new(self.window, "Upload a Copy", destination);
         dialog.setExtraChild(box.as(gtk.Widget));
         dialog.addResponse("cancel", "Cancel");
@@ -1053,40 +1744,15 @@ pub const Pane = struct {
             .dialog = dialog,
             .id = id,
             .filename = filename,
-            .notify = notify,
-            .editor = editor,
-            .details = details,
-            .reset = reset,
-            .suggestion = suggestion,
-            .append_filename = prefix.len != 0,
         };
-        self.review.?.restoreDefault();
         _ = gtk.Editable.signals.changed.connect(filename.as(gtk.Editable), *Pane, filenameChanged, self, .{});
-        _ = gtk.CheckButton.signals.toggled.connect(notify, *Pane, notifyToggled, self, .{});
-        _ = gtk.TextBuffer.signals.changed.connect(editor.getBuffer(), *Pane, messageChanged, self, .{});
-        _ = gtk.Button.signals.clicked.connect(reset, *Pane, resetMessage, self, .{});
         _ = adw.MessageDialog.signals.response.connect(dialog, *Pane, uploadReviewResponse, self, .{});
         dialog.as(gtk.Window).present();
     }
 
     fn filenameChanged(_: *gtk.Editable, self: *Pane) callconv(.c) void {
         const review = if (self.review) |*r| r else return;
-        if (review.edited) review.sync() else review.restoreDefault();
-    }
-
-    fn notifyToggled(_: *gtk.CheckButton, self: *Pane) callconv(.c) void {
-        if (self.review) |*review| review.sync();
-    }
-
-    fn messageChanged(_: *gtk.TextBuffer, self: *Pane) callconv(.c) void {
-        const review = if (self.review) |*r| r else return;
-        if (review.updating) return;
-        review.edited = true;
-        review.sync();
-    }
-
-    fn resetMessage(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        if (self.review) |*review| review.restoreDefault();
+        review.dialog.setResponseEnabled("upload", @intFromBool(std.mem.span(review.filename.as(gtk.Editable).getText()).len != 0));
     }
 
     fn uploadReviewResponse(dialog: *adw.MessageDialog, result: [*:0]const u8, self: *Pane) callconv(.c) void {
@@ -1098,23 +1764,16 @@ pub const Pane = struct {
             self.submit(.{ .kind = "cancel_upload", .id = review.id });
             return;
         }
-        const buffer = review.editor.getBuffer();
-        var first: gtk.TextIter = undefined;
-        var end: gtk.TextIter = undefined;
-        buffer.getBounds(&first, &end);
-        const text = buffer.getText(&first, &end, 0);
-        defer glib.free(text);
         self.startTransfer(review.id, false, .{
             .kind = "confirm_upload",
-            .wait = true,
+            .wait = !self.transfers_enabled,
             .id = review.id,
             .filename = std.mem.span(review.filename.as(gtk.Editable).getText()),
-            .notification = if (review.notify.getActive() != 0) @as(?[]const u8, std.mem.span(text)) else null,
         });
     }
 
     fn retrySelected(_: *gtk.Button, self: *Pane) callconv(.c) void {
-        const index = self.selection.getSelected();
+        const index = self.selectedIndex();
         if (index >= self.rows.items.len) return;
         const row = self.rows.items[index];
         if (!std.mem.eql(u8, row.kind, "upload")) return;
@@ -1125,16 +1784,17 @@ pub const Pane = struct {
         }
     }
 
-    fn uploadDetail(upload: Value) []const u8 {
+    pub fn uploadDetail(upload: Value) []const u8 {
         const phase = str(upload, "phase");
-        if (std.mem.eql(u8, phase, "uploading")) return "Uploading… Refresh history to check its status.";
+        if (std.mem.eql(u8, phase, "uploading")) return "Uploading… See Transfers.";
         if (std.mem.eql(u8, phase, "published")) {
             const notification = str(upload, "notification");
-            if (std.mem.eql(u8, notification, "accepted")) return "Uploaded · Codex notified";
+            if (std.mem.eql(u8, notification, "accepted")) return "Uploaded · session notified";
             if (std.mem.eql(u8, notification, "rejected")) return "Uploaded · notification rejected";
             if (std.mem.eql(u8, notification, "unknown")) return "Uploaded · notification outcome unknown";
             if (std.mem.eql(u8, notification, "pending")) return "Uploaded · notification pending";
-            return "Uploaded";
+            const notice = str(upload, "message");
+            return if (notice.len > 0) notice else "Uploaded";
         }
         const message = str(upload, "message");
         return if (message.len != 0) message else "Upload outcome unknown";

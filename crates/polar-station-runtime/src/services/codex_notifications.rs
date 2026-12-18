@@ -120,16 +120,40 @@ impl CodexControlService {
         Ok(())
     }
 
+    // Bind holds the mutation guard. Only the first explicit view needs a precise
+    // turn anchor. Never replace a completion that arrived during observation.
+    pub(super) async fn anchor_first_view(&self, binding: &CodexBindingRow, client: &CodexEndpoint) -> ControlResult<()> {
+        let Some(mut checkpoint) = self.ledger.checkpoint(&binding.id).map_err(|_| "ledger_unavailable")? else { return Ok(()); };
+        if checkpoint.last_reconciled_turn.is_some() || checkpoint.reconcile_status != "current" { return Ok(()); }
+        let response = client.request("thread/turns/list", json!({
+            "threadId":binding.thread_id,"limit":50,"cursor":null,
+            "sortDirection":"desc","itemsView":"notLoaded"
+        })).await.map_err(RpcFailure::code)?;
+        let turns = response["data"].as_array().filter(|a| a.len() <= 50).ok_or("invalid_codex_response")?;
+        if let Some(turn) = turns.iter().find(|t| terminal(t)) {
+            checkpoint.last_reconciled_turn = Some(turn["id"].as_str().ok_or("invalid_codex_response")?.to_owned());
+            self.ledger.record_completion(checkpoint, vec![]).map_err(|_| "ledger_unavailable")?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn recover_pending_history(&self) {
         let pending = std::mem::take(&mut *self.pending_history.lock().unwrap());
-        for (id, client) in pending {
+        for (id, (endpoint, generation)) in pending {
+            let Some(client) = self.endpoints.lock().await.get(&endpoint)
+                .filter(|entry| entry.generation == generation && entry.client.connected())
+                .map(|entry| entry.client.clone())
+            else {
+                // A replacement connection schedules its own checkpoint on join.
+                continue;
+            };
             if let Err(code) = self.reconcile_history(&id, &client).await {
                 if matches!(code, "binding_not_found" | "monitor_disabled" | "history_obsolete") {
                     continue;
                 }
                 tracing::debug!(code, "Codex Monitor history refresh failed");
                 if client.connected() {
-                    self.pending_history.lock().unwrap().entry(id).or_insert(client);
+                    self.pending_history.lock().unwrap().entry(id).or_insert((endpoint, generation));
                 }
             }
         }
@@ -257,6 +281,7 @@ impl CodexControlService {
             return Err("binding_conflict");
         }
         let mut history_error = None;
+        let mut changed = false;
         if initial {
             // Establish a baseline; binding is never a request to send old results.
             self.ledger
@@ -287,6 +312,7 @@ impl CodexControlService {
                 .record_completion(checkpoint, vec![])
                 .map_err(|_| "ledger_unavailable")?;
         } else if !completed.is_empty() {
+            changed = true;
             let mut recovered = self.states.read().await.get(id).cloned().ok_or("binding_not_found")?;
             // Oldest first: a crash can resume from the last fully committed turn.
             for turn in completed.iter().rev() {
@@ -298,6 +324,7 @@ impl CodexControlService {
         }
         let mut affected = None;
         if let Some(state) = self.states.write().await.get_mut(id) {
+            let before = state.clone();
             if state.turn_id == observed_turn.0 && state.activity == observed_turn.1
                 && !matches!(state.activity, CodexActivityV1::Active | CodexActivityV1::WaitingApproval | CodexActivityV1::WaitingInput) {
                 if let Some(turn) = latest.as_ref() { apply_turn(state, turn); }
@@ -306,11 +333,16 @@ impl CodexControlService {
                 state.error_code = Some(code.into());
             }
             permissions(state);
-            affected = state.binding.session.clone();
+            if *state != before {
+                changed = true;
+                affected = state.binding.session.clone();
+            }
         }
         drop(operation);
         if let Some(key) = affected { self.synchronize_attention_for(Some(&[key].into_iter().collect())).await; }
-        self.publisher.publish(ApplicationStateApiV1::CodexV1);
+        if changed {
+            self.publisher.publish(ApplicationStateApiV1::CodexV1);
+        }
         Ok(())
     }
 
@@ -346,13 +378,7 @@ impl CodexControlService {
         }
         let now = now_ms();
         let session_name = if let Some(key) = &state.binding.session {
-            self.sessions
-                .snapshot()
-                .await
-                .sessions
-                .into_iter()
-                .find(|s| &s.key == key)
-                .map(|s| s.display_name)
+            self.sessions.display_name(key).await
         } else {
             None
         };
@@ -369,8 +395,9 @@ impl CodexControlService {
                 "notification-{:x}",
                 Sha256::digest(
                     serde_json::to_vec(&(
-                        &binding.id,
-                        revision,
+                        &binding.owner_host_id,
+                        &binding.endpoint_id,
+                        &binding.thread_id,
                         turn_id,
                         channel,
                         &destination_key,
@@ -400,23 +427,7 @@ impl CodexControlService {
             .load_message_connectors()
             .map_err(|_| "settings_unavailable")?;
         let routes = connector_settings.routes_for(&binding.endpoint_id, &binding.thread_id);
-        let routed = |provider| {
-            connector_settings
-                .routes
-                .iter()
-                .filter(|r| {
-                    r.endpoint_id == binding.endpoint_id
-                        && r.thread_id
-                            .as_deref()
-                            .is_none_or(|id| id == binding.thread_id)
-                })
-                .any(|r| {
-                    connector_settings
-                        .connectors
-                        .iter()
-                        .any(|c| c.id == r.connector_id && c.provider == provider)
-                })
-        };
+        let routed = |provider| connector_settings.governs(&binding.endpoint_id,&binding.thread_id,provider);
         let mut notifications = Vec::new();
         for route in &routes {
             let Some(connector) = connector_settings
@@ -577,22 +588,26 @@ impl CodexControlService {
             else if row.channel == "telegram" { DeliveryChannel::Telegram }
             else { DeliveryChannel::Imessage }
         }).collect::<std::collections::BTreeSet<_>>();
-        if let Some(sink) = self.snapshot_sink.get().filter(|_| !reconciled) {
+        let snapshot = self.snapshot_sink.get().filter(|_| !reconciled).map(|sink| {
             let origin = &completion.origin;
-            sink(super::inbox_service::NoticeSnapshotOrigin {
+            (sink,super::inbox_service::NoticeSnapshotOrigin {
                 id: format!("codex:{}:{}", origin.owner_host_id, completion.id.as_str()),
                 target: origin.execution_target_id.clone(),
                 session: origin.tmux_session_id.clone(),
                 instance: None,
                 codex: Some(origin.clone()),
                 created_at_ms: completion.created_at_ms,
-            }).await;
-        }
-        self.ledger
+            })
+        });
+        let admitted=self.ledger
             .record_completion_with_inbox(checkpoint, notifications, Some(completion))
             .map_err(|_| "ledger_unavailable")?;
+        if !admitted {return Ok(());}
         for channel in channels {
             self.publisher.work(channel);
+        }
+        if let Some((sink,origin)) = snapshot {
+            super::inbox_service::offer_snapshot(sink,origin);
         }
         Ok(())
     }

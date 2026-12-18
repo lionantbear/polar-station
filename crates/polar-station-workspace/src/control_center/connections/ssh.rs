@@ -77,6 +77,8 @@ pub struct AddView {
     pub key_back_label: String,
     pub picker_status: Option<String>,
     pub picker_can_recheck: bool,
+    pub can_restore_handle: bool,
+    pub can_save_handle: bool,
     pub can_confirm_key: bool,
     pub key_candidate: Option<String>,
     pub hardware_form: Option<super::keys::HardwareKeyForm>,
@@ -250,13 +252,15 @@ impl ConnectionsEngine {
             key_page,
             can_edit_key: !preparation.is_pending() && self.pending.is_none(),
             key_back_label: (if creation.is_some_and(|creation| creation.back.is_some()) { "Choose key" } else { "Back to host" }).into(),
-            picker_status,
+            picker_status: picker.and_then(|p| p.feedback.clone()).or(picker_status),
+            can_restore_handle: picker.is_some_and(|p| p.can_transfer()),
+            can_save_handle: picker.is_some_and(|p| p.can_transfer() && p.candidate.is_some()),
             picker_can_recheck: picker.is_some_and(|picker| match &picker.listing {
                 KeyListing::Failed(_) => true,
                 KeyListing::Agent(keys) => keys.is_empty(),
                 _ => false,
             }),
-            can_confirm_key: picker.is_some_and(|picker| picker.source.is_none() || picker.candidate.is_some()),
+            can_confirm_key: picker.is_some_and(|picker| picker.transfer.is_none() && (picker.source.is_none() || picker.candidate.is_some())),
             key_candidate: picker.and_then(|picker| picker.candidate.as_ref()).map(|key| key.fingerprint.clone()),
             waiting_hosts: self
                 .facts

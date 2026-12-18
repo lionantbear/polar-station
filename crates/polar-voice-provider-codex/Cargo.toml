@@ -21,5 +21,5 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 webrtc = "0.17.2"
 zeroize = "1.8"
-webm = "=2.2.0"
+polar-voice-codec = { workspace = true, features = ["webm"] }
 

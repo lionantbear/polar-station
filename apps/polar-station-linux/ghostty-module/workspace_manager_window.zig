@@ -40,6 +40,8 @@ pub const Manager = struct {
     live: ?*gtk.FlowBox = null,
     live_folded: ?*gtk.FlowBox = null,
     live_tab_count: usize = 0,
+    // Controller owns both the list and this manager. Cards reparent on expansion.
+    live_tiles: ?*const std.ArrayList(layout_view.PaneButtonRef) = null,
     live_section: ?*gtk.Box = null,
     preview_cards: ?*gtk.FlowBox = null,
     layout_scroll: ?*gtk.ScrolledWindow = null,
@@ -195,6 +197,12 @@ pub const Manager = struct {
             layout_view.applyExpandedCardColumns(cards, width);
         } else {
             layout_view.setExpandedCardColumns(cards, width, self.live_tab_count);
+            if (self.live_tiles) |tiles| {
+                const columns: c_int = @intCast(cards.getMaxChildrenPerLine());
+                const gap = @import("control_center/layout_policy.zig").expanded_layout_gap;
+                const card_width = @divTrunc(width + gap, columns) - gap;
+                for (tiles.items) |tile| tile.fitExpanded(card_width);
+            }
             if (self.live_folded) |folded| layout_view.setExpandedCardColumns(folded, width, self.live_tab_count);
         }
         return 0;

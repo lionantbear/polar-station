@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, RwLock, Weak};
 
 pub mod discovery;
+pub mod input;
+pub use input::{InputJob, InputRequest, InputResolution, ResolveInput, SelectedSession};
 pub mod routing;
 pub mod session_list;
 
@@ -78,6 +80,7 @@ pub struct ListRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum LocalRequest {
+    ResolveInput { input: ResolveInput },
     ResolveTerminalBinding {
         binding: polar_tmux_types::PaneContentBindingV1,
     },
@@ -111,6 +114,26 @@ pub struct SessionReference {
     pub pane_incarnation: String,
 }
 impl SessionReference {
+    pub fn server_fingerprint(generation: &str) -> String {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(generation.as_bytes()))
+    }
+
+    /// Text input is fenced by the exact marker and focus relationship
+    /// observed at selection. A live terminal stream has its own stable identity.
+    pub fn input_fingerprint(
+        id: &str, pid: Option<u32>, generation: &str, active: bool, marker: Option<&str>,
+    ) -> String {
+        let proof = format!("{}:{}:{}:{}", generation.len(), generation, u8::from(active), marker.unwrap_or_default());
+        Self::pane_fingerprint(id, pid, &proof)
+    }
+
+    pub fn pane_fingerprint(id: &str, pid: Option<u32>, generation: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let proof = format!("{id}:{}:{generation}", pid.unwrap_or(0));
+        format!("{:x}", Sha256::digest(proof.as_bytes()))
+    }
+
     pub fn validate(&self) -> Result<()> {
         for s in [&self.source_host_id, &self.host_epoch, &self.target_id] {
             identifier(s)?;
@@ -276,6 +299,7 @@ pub struct Receipt {
 }
 #[async_trait::async_trait]
 pub trait SessionBackend: Send + Sync {
+    async fn resolve_input(&self, input: ResolveInput) -> Result<InputResolution>;
     async fn read_conversation(&self, _principal: &str, _request: ConversationReadRequest) -> Result<ConversationPage> {
         anyhow::bail!("Conversation history is unavailable on this backend")
     }
@@ -320,14 +344,11 @@ impl SessionRuntime {
         self.backend()?.list(request).await
     }
     pub async fn prepare_view(&self, reference: SessionReference) -> Result<PreparedSessionView> {
-        reference.validate()?;
-        let catalog = self.list(ListRequest { target_id: Some(reference.target_id.clone()) }).await?;
-        let (session, pane) = catalog.sessions.iter().find_map(|session| session.panes.iter()
-            .find(|pane| pane.available && pane.reference == reference)
-            .map(|pane|(session,pane))).context("The selected terminal changed; choose a fresh session before sending.")?;
-        ensure!(catalog.targets.iter().any(|target| target.available && target.target_id == reference.target_id), "The target Host is unavailable.");
-        Ok(PreparedSessionView { reference, label:session.name.clone(), agent_type:session.kind.clone(),
-            working_directory:pane.working_directory.clone(), summary:session.summary.clone() })
+        let selected = self.selected_session(&reference).await?
+            .context("The selected terminal changed; choose a fresh session before sending.")?;
+        let session = selected.session;
+        Ok(PreparedSessionView { reference, label:session.name, agent_type:session.kind,
+            working_directory:session.panes[0].working_directory.clone(), summary:session.summary })
     }
     pub async fn show(&self, principal: &str, request: ShowRequest) -> Result<ShownSession> {
         identifier(principal)?;
@@ -372,10 +393,36 @@ fn identifier(value: &str) -> Result<()> {
 /// Existing local session-control extension.
 pub const EXTENSION: &str = "polar.station.sessions";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionJob {
-    pub request_id: String,
+/// Catalog and bottom bar share the same public thread naming policy.
+pub fn meaningful_thread_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    let generated = name.strip_prefix("Session-").is_some_and(|v| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()));
+    (!name.is_empty() && !generated && !matches!(name, "Codex conversation" | "Codex Session" | "New conversation")).then_some(name)
+}
 
-    pub request: LocalRequest,
+pub fn thread_title(name: Option<&str>, preview: Option<&str>) -> Option<String> {
+    if let Some(name) = name.and_then(meaningful_thread_name) {
+        return Some(name.into());
+    }
+    preview.filter(|p| !p.trim().is_empty())
+        .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect())
+}
+
+/// Same stable identities for the original Agent, History and attachment review.
+pub fn codex_recipient(owner:&str, endpoint:&str, thread:&str) -> Option<String> {
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    for part in [owner,endpoint,thread] {
+        if part.trim().is_empty() {return None;}
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    Some(format!("{:x}",hash.finalize()))
+}
+
+pub fn claude_recipient(row:&SessionView) -> Option<String> {
+    use sha2::{Digest,Sha256};
+    let original=row.original_agent_id.as_deref().filter(|s| !s.is_empty())?;
+    let bytes=serde_json::to_vec(&("claude",&row.target_id,original,&row.managed_reference,&row.session_id)).ok()?;
+    Some(format!("{:x}",Sha256::digest(bytes)))
 }

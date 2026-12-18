@@ -19,7 +19,6 @@ pub const Action = union(enum) {
     session_summary: settings.SessionSummary,
     test_summary: settings.SessionSummary,
     inspect_codex_notify,
-    configure_codex_notify,
     open_workspace_font,
     open_connections,
     open_resources,
@@ -94,7 +93,6 @@ pub const Panel = struct {
     provider_result: ?*gtk.Label = null,
     codex_notify_status: ?*gtk.Label = null,
     inspect_codex_notify: ?*gtk.Button = null,
-    configure_codex_notify: ?*gtk.Button = null,
     notifications_enabled: ?*gtk.ToggleButton = null,
     save_notifications: ?*gtk.Button = null,
     backend_available: bool = false,
@@ -237,7 +235,6 @@ pub const Panel = struct {
             .unsupported => "Codex notify: Unsupported target",
         };
         setLabel(self.allocator, self.codex_notify_status.?, status_text) catch {};
-        self.configure_codex_notify.?.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and status == .missing));
     }
 
     fn selectedTmuxFields(self: *Panel, out: *std.ArrayListUnmanaged([]const u8)) !void {
@@ -508,8 +505,8 @@ pub const Panel = struct {
         result_label.as(gtk.Widget).setVisible(0);summaries.append(result_label.as(gtk.Widget));self.provider_result=result_label;
         const codex_notify_status = label("Codex notify: Not checked", "caption");
         const inspect_codex_notify = gtk.Button.newWithLabel("Check Codex Notify");
-        const configure_codex_notify = gtk.Button.newWithLabel("Add Polar Station Notify");
-        appendRow(notify, codex_notify_status.as(gtk.Widget), inspect_codex_notify.as(gtk.Widget), configure_codex_notify.as(gtk.Widget));
+        appendRow(notify, codex_notify_status.as(gtk.Widget), inspect_codex_notify.as(gtk.Widget), null);
+        notify.append(label("Legacy configuration only. Notifications use the app server.", "caption").as(gtk.Widget));
         _ = body.addTitled(monitoring.as(gtk.Widget), "monitoring", "Session monitoring");
         _ = body.addTitled(summaries.as(gtk.Widget), "summaries", "Automatic summaries");
         _ = body.addTitled(notify.as(gtk.Widget), "codex_notify", "Codex Notify");
@@ -584,7 +581,6 @@ pub const Panel = struct {
         connect(save_summary, Panel, saveSummaryClicked, self);
         connect(test_summary, Panel, testSummaryClicked, self);
         connect(inspect_codex_notify, Panel, inspectCodexNotifyClicked, self);
-        connect(configure_codex_notify, Panel, configureCodexNotifyClicked, self);
         connect(save_notifications, Panel, saveNotificationsClicked, self);
         connect(open_connections, Panel, connectionsClicked, self);
         connect(open_resources, Panel, resourcesClicked, self);
@@ -611,7 +607,6 @@ pub const Panel = struct {
         self.test_summary = test_summary;
         self.codex_notify_status = codex_notify_status;
         self.inspect_codex_notify = inspect_codex_notify;
-        self.configure_codex_notify = configure_codex_notify;
         self.notifications_enabled = notifications_enabled;
         self.save_notifications = save_notifications;
         for ([_]*gtk.SpinButton{interface_text_scale,width,chat_message_cache,chat_presentation_cache}) |field| trackEdit(self,.appearance,field.as(gtk.Editable),gtk.Editable.signals.changed);
@@ -638,7 +633,7 @@ pub const Panel = struct {
         if (self.tmux_save) |button| button.as(gtk.Widget).setSensitive(tmux_enabled);
         for (self.tmux_toggles.items) |button| button.as(gtk.Widget).setSensitive(tmux_enabled);
         const enabled = @intFromBool(self.backend_available);
-        inline for (.{ self.save_width, self.save_monitoring, self.save_summary, self.test_summary, self.inspect_codex_notify, self.configure_codex_notify, self.save_notifications }) |candidate| {
+        inline for (.{ self.save_width, self.save_monitoring, self.save_summary, self.test_summary, self.inspect_codex_notify, self.save_notifications }) |candidate| {
             if (candidate) |button| button.as(gtk.Widget).setSensitive(enabled);
         }
         if (!self.backend_available) self.showError("Background unavailable — Settings remain open. Reconnect to save.");
@@ -704,9 +699,6 @@ fn testSummaryClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
 }
 fn inspectCodexNotifyClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     self.action_fn(self.action_context, .inspect_codex_notify);
-}
-fn configureCodexNotifyClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
-    self.action_fn(self.action_context, .configure_codex_notify);
 }
 fn saveNotificationsClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     self.action_fn(self.action_context, .{ .attention = .{ .system_notifications_enabled = self.notifications_enabled.?.getActive() != 0 } });

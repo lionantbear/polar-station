@@ -266,7 +266,7 @@ pub struct StorageError {
     operation: Option<StorageOperationId>,
     target: Option<StorageTargetId>,
     retry: RetryDisposition,
-    diagnostic: StorageDiagnostic,
+    diagnostic: Box<StorageDiagnostic>,
 }
 
 impl StorageError {
@@ -283,12 +283,12 @@ impl StorageError {
             operation,
             target,
             retry,
-            diagnostic: StorageDiagnostic::default(),
+            diagnostic: Box::default(),
         }
     }
 
     pub fn with_diagnostic(mut self, diagnostic: StorageDiagnostic) -> Self {
-        self.diagnostic = diagnostic;
+        *self.diagnostic = diagnostic;
         self
     }
 

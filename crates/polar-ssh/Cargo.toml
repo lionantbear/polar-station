@@ -7,7 +7,7 @@ publish = false
 
 [features]
 default = []
-runtime = ["dep:russh", "dep:russh-sftp", "dep:security-framework", "dep:core-foundation", "dep:security-framework-sys", "dep:objc2", "dep:objc2-local-authentication", "dep:objc2-foundation", "dep:objc2-security", "dep:block2", "dep:p384", "dep:polar-ssh-agent-wire", "dep:ssh-agent-lib", "dep:ssh-key", "dep:tempfile", "dep:polar-connect-race", "dep:polar-local-access-runtime", "dep:futures-util", "dep:glob", "dep:libc", "dep:libloading", "dep:serde_json", "dep:sha2", "dep:tokio", "dep:tracing", "dep:portable-pty"]
+runtime = ["dep:russh", "dep:russh-sftp", "dep:security-framework", "dep:core-foundation", "dep:security-framework-sys", "dep:objc2", "dep:objc2-local-authentication", "dep:objc2-foundation", "dep:objc2-security", "dep:block2", "dep:p384", "dep:polar-ssh-agent-wire", "dep:ssh-agent-lib", "dep:ssh-key", "dep:tempfile", "dep:polar-connect-race", "dep:polar-local-access-runtime", "dep:futures-util", "dep:glob", "dep:libc", "dep:age", "dep:zeroize", "dep:polar-fido-client", "dep:p256", "dep:p384-sk", "dep:serde_json", "dep:sha2", "dep:tokio", "dep:tracing", "dep:portable-pty"]
 
 [dependencies]
 russh = { workspace = true, optional = true }
@@ -30,7 +30,11 @@ tracing = { workspace = true, optional = true }
 portable-pty = { version = "0.9", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-libloading = { version = "=0.8.9", optional = true }
+polar-fido-client = { workspace = true, optional = true }
+age = { version = "=0.11.3", optional = true }
+zeroize = { version = "1", features = ["serde"], optional = true }
+p384-sk = { package = "p384", version = "=0.14.0", default-features = false, features = ["ecdsa"], optional = true }
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdsa"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = { version = "=0.10.1", optional = true }

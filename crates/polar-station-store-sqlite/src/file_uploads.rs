@@ -61,13 +61,27 @@ impl SqliteFileUploads {
     }
 
     pub fn claim(&self, id: &str, confirmation: String) -> Result<bool, StoreError> {
+        self.claim_transfer(id,confirmation,None)
+    }
+
+    pub fn claim_transfer(&self,id:&str,confirmation:String,checkpoint:Option<String>)->Result<bool,StoreError>{
+        self.claim_review(id,false,confirmation,checkpoint)
+    }
+
+    pub fn claim_review(&self,id:&str,retry_rejected:bool,confirmation:String,checkpoint:Option<String>)->Result<bool,StoreError>{
         let id = id.to_owned();
         Ok(self.0.runtime()?.write_blocking(move |db| {
-            Ok(db.execute(
-                "UPDATE station_file_upload SET confirmed=?2,phase='uploading'
-                WHERE upload_id=?1 AND phase='prepared'",
-                (id, confirmation),
-            )? == 1)
+            let tx=db.transaction()?;
+            let claimed=tx.execute(
+                "UPDATE station_file_upload SET confirmed=?2,phase='uploading',message=NULL
+                WHERE upload_id=?1 AND (phase='prepared' OR (?3 AND phase='rejected'))",
+                (&id, confirmation, retry_rejected),
+            )? == 1;
+            if let (true,Some(payload)) = (claimed,checkpoint) {
+                tx.execute("INSERT INTO station_file_transfer(id,payload,phase) VALUES(?1,?2,'copying')",(id,payload))?;
+            }
+            tx.commit()?;
+            Ok(claimed)
         })?)
     }
 
@@ -80,11 +94,14 @@ impl SqliteFileUploads {
     ) -> Result<(), StoreError> {
         let id = id.to_owned();
         self.0.runtime()?.write_blocking(move |db| {
-            db.execute(
+            let tx=db.transaction()?;
+            tx.execute(
                 "UPDATE station_file_upload SET phase=?2,notification=?3,message=?4
                 WHERE upload_id=?1 AND phase='uploading'",
                 params![id, phase, notify.then_some("pending"), message],
             )?;
+            tx.execute("DELETE FROM station_file_transfer WHERE id=?1",[id])?;
+            tx.commit()?;
             Ok(())
         })?;
         Ok(())
@@ -92,8 +109,10 @@ impl SqliteFileUploads {
 
     pub fn interrupted(&self) -> Result<(), StoreError> {
         self.0.runtime()?.write_blocking(move |db| {
+            db.execute("UPDATE station_file_transfer SET phase=CASE WHEN phase='publishing' THEN 'check_result' ELSE 'waiting' END
+              WHERE phase IN ('copying','verifying','publishing')", [])?;
             db.execute("UPDATE station_file_upload SET phase='unknown',message='The Host restarted before confirming publication.'
-                WHERE phase='uploading'", [])?;
+                WHERE phase='uploading' AND NOT EXISTS(SELECT 1 FROM station_file_transfer WHERE id=upload_id)", [])?;
             Ok(())
         })?;
         Ok(())
@@ -117,6 +136,17 @@ impl SqliteFileUploads {
         })?)
     }
 
+    /// Claim before writing to a terminal without an idempotent receipt API.
+    pub fn claim_terminal_notification(&self, id: &str, confirmation: &str) -> Result<bool, StoreError> {
+        let id = id.to_owned();
+        let confirmation = confirmation.to_owned();
+        Ok(self.0.runtime()?.write_blocking(move |db| {
+            Ok(db.execute("UPDATE station_file_upload SET notification='unknown'
+                WHERE upload_id=?1 AND phase='published' AND notification='pending' AND confirmed=?2",
+                (id, confirmation))? == 1)
+        })?)
+    }
+
     pub fn notification(&self, id: &str, confirmation: &str, status: &'static str) -> Result<(), StoreError> {
         let id = id.to_owned();
         let confirmation = confirmation.to_owned();
@@ -130,11 +160,15 @@ impl SqliteFileUploads {
     }
 
     pub fn cancel(&self, id: &str) -> Result<bool, StoreError> {
+        self.cancel_review(id, false)
+    }
+
+    pub fn cancel_review(&self, id: &str, include_rejected: bool) -> Result<bool, StoreError> {
         let id = id.to_owned();
         Ok(self.0.runtime()?.write_blocking(move |db| {
             Ok(db.execute(
-                "DELETE FROM station_file_upload WHERE upload_id=?1 AND phase='prepared'",
-                [id],
+                "DELETE FROM station_file_upload WHERE upload_id=?1 AND (phase='prepared' OR (?2 AND phase='rejected'))",
+                (id,include_rejected),
             )? == 1)
         })?)
     }

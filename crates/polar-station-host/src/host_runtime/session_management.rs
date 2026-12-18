@@ -3,16 +3,12 @@ use super::*;
 #[cfg(feature = "codex-control")]
 use polar_station_protocol::CodexBindingV1;
 use polar_station_session::{
-    Catalog, DeliveryStatus, ListRequest, PaneView, Receipt, ReceiptRequest, SendRequest,
-    SessionBackend, SessionReference, SessionRuntime, SessionView, TargetView,
+    Catalog, DeliveryStatus, ListRequest, Receipt, ReceiptRequest, SendRequest,
+    InputResolution, ResolveInput, SelectedSession, SessionBackend, SessionReference, SessionRuntime, SessionView, TargetView,
 };
-use sha2::{Digest, Sha256};
 
-fn fingerprint(value: &str) -> String {
-    format!("{:x}", Sha256::digest(value.as_bytes()))
-}
 pub(super) fn pane_fingerprint(pane: &polar_station_protocol::TmuxPane, generation: &str) -> String {
-    fingerprint(&format!("{}:{}:{}", pane.id, pane.pid.unwrap_or(0), generation))
+    SessionReference::pane_fingerprint(&pane.id, pane.pid, generation)
 }
 pub(super) fn agent_context_for_session(
     agents: &[polar_station_protocol::AgentSessionCatalogRowV1],
@@ -72,6 +68,9 @@ pub(super) async fn local_request(
             polar_station_session::LocalRequest::Show { principal, input } => serde_json::to_value(
                 runtime.show(&format!("session-peer:{uid}:{principal}"), input).await?
             )?,
+            polar_station_session::LocalRequest::ResolveInput { input } => {
+                serde_json::to_value(runtime.resolve_input(input).await?)?
+            }
             polar_station_session::LocalRequest::List { input } => {
                 serde_json::to_value(runtime.list(input).await?)?
             }
@@ -142,35 +141,88 @@ fn result_receipt(request: ReceiptRequest, result: &HostResult) -> Receipt {
     };
     receipt(request, state, error)
 }
+#[cfg(feature = "codex-control")]
+pub(super) async fn with_agent_context(state: &AppState, mut row: SessionView) -> SessionView {
+    if let Some(service) = &state.codex {
+        row.agent = service.agent_context(&row).await;
+    }
+    row
+}
+
 #[async_trait::async_trait]
 impl SessionBackend for Backend {
+    async fn resolve_input(&self, input: ResolveInput) -> Result<InputResolution> {
+        let state = &self.state;
+        let Some(target) = state.targets.get(&input.target_id) else {
+            return Ok(InputResolution::Gone);
+        };
+        #[cfg(feature = "codex-control")]
+        if input.pane_id.is_none() {
+            if let Some(source) = state.session_lifecycle.original_input_thread(
+                &input.target_id, &input.session_id,
+            ).await {
+                let agent = match &state.codex {
+                    Some(service) => service.input_thread_context(&source).await.map(Box::new),
+                    None => None,
+                };
+                return Ok(InputResolution::Codex {
+                    target_id: input.target_id, session_id: input.session_id, source: Box::new(source), agent,
+                });
+            }
+        }
+        let revision = target.configuration_revision();
+        let desc = target.descriptor();
+        if desc.id.is_local() && tokio::time::timeout(
+            Duration::from_millis(500), state.session_lifecycle.wait_for_local_catalog(),
+        ).await.is_err() {
+            return Ok(InputResolution::Pending);
+        }
+        let session = match state.session_lifecycle.published_input(
+            &input, revision, &state.ssh_connections, &state.host.host_id, &state.sessions,
+        ).await {
+            Ok(row) => row,
+            Err(reason) => return Ok(reason),
+        };
+        #[cfg(feature = "codex-control")]
+        let session = with_agent_context(state, session).await;
+        if state.targets.get(&input.target_id).is_none_or(|current| current.configuration_revision() != revision) {
+            return Ok(InputResolution::Gone);
+        }
+        Ok(InputResolution::Ready(Box::new(SelectedSession {
+            source_host_id: state.host.host_id.clone(), source_host_name: state.host.host_name.clone(),
+            host_epoch: state.sessions.epoch().into(), target_label: desc.display_name, session,
+        })))
+    }
+
     async fn read_conversation(
         &self,
         _principal: &str,
         request: polar_station_session::ConversationReadRequest,
     ) -> Result<polar_station_session::ConversationPage> {
-        let catalog = self.list(ListRequest { target_id: Some(request.reference.target_id.clone()) }).await?;
-        let session = catalog.sessions.iter().find(|session| {
-            session.input_pane().is_some_and(|pane| pane.reference == request.reference)
-        }).context("The original Station Pane changed")?;
-        self.read_bound_conversation(session, request.before).await
+        let reference = &request.reference;
+        let InputResolution::Ready(selected) = self.resolve_input(ResolveInput {
+            target_id: reference.target_id.clone(), session_id: reference.session_id.clone(), pane_id: None,
+        }).await? else { anyhow::bail!("The original Station Pane changed") };
+        anyhow::ensure!(selected.session.input_pane().is_some_and(|p| p.reference == *reference),
+            "The original Station Pane changed");
+        self.read_bound_conversation(&selected.session, request.before).await
             .map_err(|error| anyhow::anyhow!("{}: {}", error.code, error.message))
     }
     async fn show(&self, principal: &str, request: polar_station_session::ShowRequest) -> Result<polar_station_session::ShownSession> {
         let target = self.state.targets.get(&request.reference.target_id).context("unknown execution target")?;
         anyhow::ensure!(request.reference.source_host_id == self.state.host.host_id
-            && request.reference.host_epoch == self.state.sessions.snapshot().await.epoch, "stale Host reference");
+            && request.reference.host_epoch == self.state.sessions.epoch(), "stale Host reference");
         let envelope = ClientEnvelope { protocol_version: PROTOCOL_VERSION,
             request_id: request.intent_id, execution_target: ExecutionTarget::new(&request.reference.target_id)?,
             expected_revision: None, command: ClientCommand::Frontend { action: FrontendCommand::ShowSession {
                 session: request.reference.session_id.clone(), reason: request.reason,
             } } };
         let reference=request.reference;
-        let result = dispatch_cached_mutation(&self.state, principal, target, ClientPolicy::DesktopFull, envelope, Some(reference.clone())).await;
+        let result = dispatch_cached_mutation(&self.state, principal, target.clone(), ClientPolicy::DesktopFull, envelope, Some(reference.clone())).await;
         match result.result {
             HostResult::SessionShown { view } => {
-                let observed=self.list(ListRequest{target_id:Some(reference.target_id.clone())}).await?;
-                anyhow::ensure!(observed.sessions.iter().any(|session|session.panes.iter().any(|pane|pane.available && pane.reference==reference)), "Session changed while opening; view is unconfirmed");
+                self.panes().inspect_live(&target, &reference).await
+                    .map_err(|_| anyhow::anyhow!("Session changed while opening; view is unconfirmed"))?;
                 Ok(view)
             },
             HostResult::Error { error } => anyhow::bail!("{}: {}", error.code, error.message),
@@ -180,8 +232,6 @@ impl SessionBackend for Backend {
 
     async fn list(&self, request: ListRequest) -> Result<Catalog> {
         let state = &self.state;
-        let feed = state.sessions.snapshot().await;
-        let managed = state.session_lifecycle.snapshot().await;
         #[cfg(feature = "codex-control")]
         let agents = if let Some(codex) = &state.codex {
             codex.session_catalog(&mut []).await
@@ -191,7 +241,7 @@ impl SessionBackend for Backend {
         let mut catalog = Catalog {
             source_host_id: state.host.host_id.clone(),
             source_host_name: state.host.host_name.clone(),
-            host_epoch: feed.epoch.clone(),
+            host_epoch: state.sessions.epoch().to_owned(),
             targets: vec![],
             sessions: vec![],
         };
@@ -205,89 +255,30 @@ impl SessionBackend for Backend {
                 .targets
                 .get(desc.id.as_str())
                 .context("registered target disappeared")?;
-            let gate = target.operation_gate();
-            let _lock = gate.read().await;
-            let mut view = TargetView {
+            let revision = target.configuration_revision();
+            let pending = desc.id.is_local() && tokio::time::timeout(
+                Duration::from_millis(500), state.session_lifecycle.wait_for_local_catalog(),
+            ).await.is_err();
+            let rows = state.session_lifecycle.published_catalog(
+                &desc.id, revision, &state.ssh_connections, &catalog.source_host_id, &state.sessions,
+            ).await.filter(|_| state.targets.get(desc.id.as_str())
+                .is_some_and(|current| current.configuration_revision() == revision));
+            let view = TargetView {
                 target_id: desc.id.to_string(),
                 label: desc.display_name,
-                available: true,
-                error: None,
+                available: rows.is_some(),
+                error: rows.is_none().then(|| if pending {
+                    "target_observation_pending".into()
+                } else {
+                    "target_observation_unavailable".into()
+                }),
             };
-            let observed = async {
-                refresh_target_revision(state, &target)
-                    .await
-                    .map_err(|e| anyhow::anyhow!(e.code))?;
-                let client = target.managed_client(&state.ssh_connections).await?;
-                let observation = client.observe_sessions().await?;
-                let Some(server) = observation.generation else {
-                    return Ok::<_, anyhow::Error>(());
-                };
-                let generations = client.pane_input_generations().await?;
-                for (session, marker) in observation.sessions {
-                    let panes = client.list_panes(&session.id).await?;
-                    let mut mapped = vec![];
-                    for pane in panes {
-                        let Some(created) = session.created_unix_seconds else {
-                            continue;
-                        };
-                        mapped.push(PaneView {
-                            active: pane.active,
-                            reference: SessionReference {
-                                source_host_id: catalog.source_host_id.clone(),
-                                host_epoch: catalog.host_epoch.clone(),
-                                target_id: desc.id.to_string(),
-                                target_revision: target.configuration_revision(),
-                                server_generation: fingerprint(&server),
-                                session_id: session.id.clone(),
-                                session_created: created,
-                                pane_id: pane.id.clone(),
-                                pane_incarnation: pane_fingerprint(&pane, generations.get(&pane.id).map(String::as_str).unwrap_or("")),
-                            },
-                            working_directory: pane.current_path,
-                            available: !pane.dead && pane.pid.is_some_and(|p| p > 0),
-                        });
-                    }
-                    let (kind, original) =
-                        polar_station_workspace::SessionKind::from_terminal_name(&session.name)
-                            .map(|(k, id)| (k, Some(id.to_string())))
-                            .unwrap_or_default();
-                    let summary = feed
-                        .sessions
-                        .iter()
-                        .find(|s| {
-                            s.key.execution_target == desc.id && s.key.tmux_session_id == session.id
-                        })
-                        .and_then(|s| s.attention.as_ref())
-                        .map(|a| a.summary_sections.clone())
-                        .unwrap_or_default();
-                    let managed_reference = managed.sessions.iter().find(|record|
-                        record.execution_target_id.as_str() == desc.id.as_str()
-                            && marker.as_deref() == Some(record.id.to_string().as_str())
-                    ).map(polar_station_workspace::ManagedSessionRecord::reference);
-                    let agent = agent_context_for_session(&agents, desc.id.as_str(), &session.id,
-                        managed_reference.as_deref(), original.as_deref());
-                    catalog.sessions.push(SessionView {
-                        agent,
-                        target_id: desc.id.to_string(),
-                        managed_reference,
-                        session_id: session.id,
-                        name: session.name,
-                        kind: serde_json::to_value(kind)?
-                            .as_str()
-                            .unwrap_or("terminal")
-                            .into(),
-                        original_agent_id: original,
-                        summary,
-                        panes: mapped,
-                    });
+            if let Some(mut rows) = rows {
+                for row in &mut rows {
+                    row.agent = agent_context_for_session(&agents, &row.target_id, &row.session_id,
+                        row.managed_reference.as_deref(), row.original_agent_id.as_deref());
                 }
-                Ok(())
-            }
-            .await;
-            if observed.is_err() {
-                view.available = false;
-                view.error = Some("target_observation_unavailable".into());
-                catalog.sessions.retain(|s| s.target_id != view.target_id);
+                catalog.sessions.extend(rows);
             }
             catalog.targets.push(view);
         }
@@ -305,7 +296,7 @@ impl SessionBackend for Backend {
             reference: request.reference.clone(),
         };
         if request.reference.source_host_id != self.state.host.host_id
-            || request.reference.host_epoch != self.state.sessions.snapshot().await.epoch
+            || request.reference.host_epoch != self.state.sessions.epoch()
         {
             return Ok(receipt(
                 query,
@@ -383,62 +374,6 @@ impl SessionBackend for Backend {
     }
 }
 
-async fn inspect_live_pane(
-    state: &AppState,
-    target: &RegisteredTarget,
-    reference: &SessionReference,
-) -> Result<(TmuxClient, polar_tmux_core::TmuxSessionBinding, polar_station_protocol::TmuxPane, String), ProtocolError> {
-    inspect_pane(state, target, reference, false).await
-}
-
-async fn inspect_pane(
-    state: &AppState,
-    target: &RegisteredTarget,
-    reference: &SessionReference,
-    terminal: bool,
-) -> Result<(TmuxClient, polar_tmux_core::TmuxSessionBinding, polar_station_protocol::TmuxPane, String), ProtocolError> {
-    let client = reference_client(state, target, reference).await?;
-    let (binding, pane, generation) = client.observe_session_pane(&reference.session_id, Some(&reference.pane_id))
-        .await.map_err(|_| pane_unavailable())?;
-    validate_pane_reference(reference, &binding, &pane, &generation, terminal)?;
-    Ok((client, binding, pane, generation))
-}
-
-async fn reference_client(
-    state: &AppState, target: &RegisteredTarget, reference: &SessionReference,
-) -> Result<TmuxClient, ProtocolError> {
-    if target.configuration_revision() != reference.target_revision
-        || state.targets.get(&reference.target_id).is_none_or(|current|
-            current.configuration_revision() != reference.target_revision)
-    {
-        return Err(ProtocolError {
-            code: "input_target_changed_before_write".into(),
-            message: "original target configuration changed".into(),
-            retryable: false,
-        });
-    }
-    target.managed_client(&state.ssh_connections).await.map_err(ssh_protocol_error)
-}
-
-fn pane_unavailable() -> ProtocolError {
-    ProtocolError::new("input_reference_changed_no_retry", "Original Pane unavailable", false)
-}
-
-fn validate_pane_reference(
-    reference: &SessionReference, binding: &polar_tmux_core::TmuxSessionBinding,
-    pane: &polar_station_protocol::TmuxPane, generation: &str, terminal: bool,
-) -> Result<(), ProtocolError> {
-    if fingerprint(&binding.server_generation) != reference.server_generation
-        || binding.created_unix_seconds != reference.session_created {
-        return Err(ProtocolError::new("input_target_changed_before_write", "Original Session changed", false));
-    }
-    if pane.dead || (terminal && !pane.active)
-        || pane_fingerprint(pane, if terminal { "" } else { generation }) != reference.pane_incarnation {
-        return Err(ProtocolError::new("input_reference_changed_no_retry", "Original Pane changed", false));
-    }
-    Ok(())
-}
-
 impl Backend {
     #[cfg(feature = "codex-control")]
     pub(super) async fn original_codex_binding(&self, entry: &SessionView) -> Result<CodexBindingV1, ProtocolError> {
@@ -472,15 +407,18 @@ impl Backend {
             let binding = self.original_codex_binding(entry).await?;
             let service = self.state.codex.as_ref().expect("binding requires a Codex service");
             let page = service.read_conversation(&binding, before).await
-                .map_err(|code| ProtocolError::new(code, "Could not read the original Codex conversation", true))?;
-            let reference = entry.input_pane().map(|pane| &pane.reference);
-            let current = self.list(ListRequest { target_id: Some(entry.target_id.clone()) }).await
-                .map_err(|_| ProtocolError::new("target_offline", "The execution target is offline", true))?;
-            let current_entry = current.sessions.iter().find(|session| {
-                session.session_id == entry.session_id && reference.is_some()
-                    && session.input_pane().map(|pane| &pane.reference) == reference
-            }).ok_or_else(|| ProtocolError::new("target_changed", "The original Station Pane changed", false))?;
-            if self.original_codex_binding(current_entry).await? != binding {
+                .map_err(crate::host::codex_control::CodexControlService::conversation_read_error)?;
+            let changed = || ProtocolError::new("target_changed", "The original Station Pane changed", false);
+            let reference = &entry.input_pane().ok_or_else(changed)?.reference;
+            let target = self.state.targets.get(&entry.target_id).ok_or_else(changed)?;
+            let (live, pane) = self.panes().inspect_live(&target, reference)
+                .await.map_err(|_| changed())?;
+            if !pane.active || entry.managed_reference.as_deref().is_some_and(|id|
+                id.strip_prefix("station-session-") != live.managed_marker.as_deref())
+            {
+                return Err(changed());
+            }
+            if self.original_codex_binding(entry).await? != binding {
                 return Err(ProtocolError::new("target_changed", "The original Codex conversation changed", false));
             }
             Ok(page)
@@ -513,113 +451,16 @@ impl Backend {
         }
     }
 
-    pub(super) async fn mobile_screen(&self, reference: &SessionReference, terminal: bool) -> Result<(String, polar_station_protocol::mobile_wire::MobileScrollMode), ProtocolError> {
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        let gate = target.operation_gate();
-        let _guard = gate.read().await;
-        let (client, binding, pane, _) = inspect_pane(&self.state, &target, reference, terminal).await?;
-        let (screen, mode) = tokio::try_join!(client.capture_bound_pane(&binding, &pane), client.pane_scroll_mode(&pane)).map_err(protocol_error)?;
-        Ok((screen.ok_or_else(|| ProtocolError::new("target_changed", "Original Pane changed", false))?, mobile_scroll_mode(mode)))
-    }
-
-    pub(super) async fn mobile_history(&self, reference: &SessionReference, before: u32) -> Result<(u32, String), ProtocolError> {
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        let gate = target.operation_gate();
-        let _guard = gate.read().await;
-        let (client, binding, pane, _) = inspect_pane(&self.state, &target, reference, true).await?;
-        client.capture_bound_history(&binding, &pane, before).await.map_err(protocol_error)?
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original Pane changed", false))
-    }
-
-    pub(super) async fn capture_mobile_snapshot(&self, reference: &SessionReference) -> Result<(u16, u16, String), ProtocolError> {
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        let gate = target.operation_gate();
-        let _guard = gate.read().await;
-        let (client, binding, pane, _) = inspect_pane(&self.state, &target, reference, true).await?;
-        client.capture_bound_screen(&binding, &pane).await.map_err(protocol_error)?
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original Pane changed", false))
-    }
-
-    pub(super) async fn validate_mobile_terminal(&self, reference: &SessionReference) -> Result<(), ProtocolError> {
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        inspect_pane(&self.state, &target, reference, true).await?;
-        Ok(())
-    }
-
-    pub(super) async fn mobile_terminal_scroll_mode(&self, reference: &SessionReference) -> Result<polar_station_protocol::mobile_wire::MobileScrollMode, ProtocolError> {
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        let (client, _, pane, _) = inspect_pane(&self.state, &target, reference, true).await?;
-        client.pane_scroll_mode(&pane).await.map(mobile_scroll_mode).map_err(protocol_error)
-    }
-
-    pub(super) async fn mobile_terminal_input(&self, reference: &SessionReference, event: polar_station_protocol::mobile_wire::MobileTerminalEventV1) -> Result<polar_station_protocol::mobile_wire::MobileTerminalInputResultV1, ProtocolError> {
-        use polar_station_protocol::mobile_wire::{MobileTerminalEventV1, MobileTerminalInputResultV1};
-        if let MobileTerminalEventV1::Scroll { steps, column, row, mode } = event {
-            return self.mobile_terminal_scroll(reference, steps, Some((column, row)), mode).await;
-        }
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        let (client, binding, pane, generation) = inspect_pane(&self.state, &target, reference, true).await?;
-        let written = match event {
-            MobileTerminalEventV1::Text(text) if !text.is_empty() && text.len() <= 4096 && !text.contains('\0') =>
-                client.send_bound_text(&binding, &pane, &generation, &text, false).await,
-            MobileTerminalEventV1::Key(key) => {
-                let key = key.tmux_name().ok_or_else(|| ProtocolError::new("invalid_input", "Unsupported terminal key", false))?;
-                client.send_bound_key(&binding, &pane, &generation, &key).await
-            }
-            _ => return Err(ProtocolError::new("invalid_input", "Invalid terminal input", false)),
-        }.map_err(protocol_error)?;
-        if !written { return Err(ProtocolError::new("target_changed", "The original Pane changed", false)); }
-        Ok(MobileTerminalInputResultV1::Accepted)
-    }
-
-    pub(super) async fn mobile_terminal_scroll(
-        &self,
-        reference: &SessionReference,
-        steps: i8,
-        pointer: Option<(u16, u16)>,
-        expected_mode: Option<polar_station_protocol::mobile_wire::MobileScrollMode>,
-    ) -> Result<polar_station_protocol::mobile_wire::MobileTerminalInputResultV1, ProtocolError> {
-        use polar_station_protocol::mobile_wire::MobileTerminalInputResultV1;
-        use polar_tmux_core::TmuxPaneScrollMode;
-        let target = self.state.targets.get(&reference.target_id)
-            .ok_or_else(|| ProtocolError::new("target_changed", "Original target unavailable", false))?;
-        let client = reference_client(&self.state, &target, reference).await?;
-        let (binding, pane, generation, viewport) = client.observe_session_pane_scroll(&reference.session_id, &reference.pane_id)
-            .await.map_err(|_| pane_unavailable())?;
-        validate_pane_reference(reference, &binding, &pane, &generation, true)?;
-        let mode = mobile_scroll_mode(viewport.mode);
-        if expected_mode.is_some_and(|expected| expected != mode) {
-            return Ok(MobileTerminalInputResultV1::ModeChanged(mode));
-        }
-        let written = match viewport.mode {
-            TmuxPaneScrollMode::History => return Ok(MobileTerminalInputResultV1::History),
-            TmuxPaneScrollMode::SgrMouse => {
-                let (column, row) = pointer.unwrap_or_else(|| viewport.center_cell());
-                client.send_bound_wheel(&binding, &pane, &generation, steps, column, row).await
-            }
-            TmuxPaneScrollMode::PageKeys => {
-                let key = if steps > 0 { "PPage" } else { "NPage" };
-                client.send_bound_key(&binding, &pane, &generation, key).await
-            }
-        }.map_err(protocol_error)?;
-        if !written { return Err(ProtocolError::new("target_changed", "The original Pane changed", false)); }
-        Ok(MobileTerminalInputResultV1::Application)
+    pub(super) fn panes(&self) -> PaneAccess<'_> {
+        self.state.panes()
     }
 }
 
-fn mobile_scroll_mode(mode: polar_tmux_core::TmuxPaneScrollMode) -> polar_station_protocol::mobile_wire::MobileScrollMode {
-    use polar_station_protocol::mobile_wire::MobileScrollMode;
-    use polar_tmux_core::TmuxPaneScrollMode;
-    match mode {
-        TmuxPaneScrollMode::History => MobileScrollMode::History,
-        TmuxPaneScrollMode::SgrMouse => MobileScrollMode::SgrMouse,
-        TmuxPaneScrollMode::PageKeys => MobileScrollMode::PageKeys,
+use crate::host::session_lifecycle::PaneAccess;
+
+impl AppState {
+    pub(super) fn panes(&self) -> PaneAccess<'_> {
+        self.session_lifecycle.pane_access(&self.targets, &self.ssh_connections)
     }
 }
 
@@ -629,12 +470,13 @@ pub(super) async fn guarded_input(
     command: ClientCommand,
     reference: &SessionReference,
 ) -> DispatchOutcome {
-    let gate=target.operation_gate();
-    let mut view_guard=if matches!(command,ClientCommand::Frontend{action:FrontendCommand::ShowSession{..}}) {Some(gate.read().await)} else {None};
     let result = async {
-        let (client, binding, pane, generation) = inspect_live_pane(state, target, reference).await?;
         if let ClientCommand::Frontend { action: FrontendCommand::ShowSession { session, reason } } = &command {
-            drop(view_guard.take());
+            {
+                let gate = target.operation_gate();
+                let _read = gate.read().await;
+                state.panes().inspect_live(target, reference).await?;
+            }
             let view = state.frontends.dispatch(state.host.platform,
                 ExecutionTarget::new(&reference.target_id).expect("validated target"), target.revision(),
                 FrontendCommand::ShowSession { session: session.clone(), reason: reason.clone() }, None, None).await;
@@ -651,23 +493,9 @@ pub(super) async fn guarded_input(
         else {
             unreachable!("only the typed Session SDK mounts guarded input")
         };
-        let written = client
-            .send_bound_text(
-                &binding,
-                &pane,
-                &generation,
-                &text,
-                press_enter,
-            )
-            .await
-            .map_err(protocol_error)?;
-        if !written {
-            return Err(ProtocolError {
-                code: "input_reference_changed_no_retry".into(),
-                message: "original input reference changed; outcome must be checked, no retry".into(),
-                retryable: false,
-            });
-        }
+        state.session_lifecycle.send_bound_text(
+            &state.targets, target, &state.ssh_connections, reference, &text, press_enter,
+        ).await?;
         Ok::<_, ProtocolError>(HostResult::Accepted)
     }
     .await;

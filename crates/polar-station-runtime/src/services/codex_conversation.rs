@@ -1,6 +1,7 @@
 //! Read-only paginated projection of the original Codex conversation.
 use super::codex_control::{CodexControlService, ControlResult};
 use super::codex_endpoint::RpcFailure;
+use polar_local_access_contract::ProtocolError;
 use polar_station_protocol::CodexBindingV1;
 use polar_station_session::{
     ConversationCursor, ConversationPage, ConversationPart, ConversationRole,
@@ -20,7 +21,20 @@ pub(super) struct ReadingPage {
     response: std::sync::Arc<Value>,
 }
 
+pub(super) const MIGRATION_NOTICE: &str =
+    "This conversation uses legacy Codex history. Migrate this session on the Codex host with codex migrate-rollouts.";
+
 impl CodexControlService {
+    pub const HISTORY_MIGRATION_REQUIRED: &'static str = "codex_history_migration_required";
+
+    pub fn conversation_read_error(code: &str) -> ProtocolError {
+        if code == Self::HISTORY_MIGRATION_REQUIRED {
+            ProtocolError::new(code, MIGRATION_NOTICE, false)
+        } else {
+            ProtocolError::new(code, "Could not read the original Codex conversation", true)
+        }
+    }
+
     pub fn conversation_revision(binding: &CodexBindingV1) -> ControlResult<String> {
         Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(binding).map_err(|_| "invalid_binding")?)))
     }
@@ -84,7 +98,20 @@ impl CodexControlService {
                 .map(|p| p.response);
             let response = match saved {
                 Some(response) => response,
-                None => std::sync::Arc::new(list_scoped_items(&client, thread, turn, cursor.provider_cursor.as_deref()).await?),
+                None => match list_scoped_items(&client, thread, turn, cursor.provider_cursor.as_deref()).await {
+                    Ok(response) => std::sync::Arc::new(response),
+                    Err(RpcFailure::MethodNotFound) => {
+                        // Unsupported paging alone does not establish legacy storage.
+                        // Confirm the original on this endpoint without reading its history.
+                        let metadata = client.thread_metadata(thread).await.map_err(RpcFailure::code)?;
+                        let original = &metadata["thread"];
+                        if original["id"].as_str() == Some(thread) && original["historyMode"] == "legacy" {
+                            return Err(Self::HISTORY_MIGRATION_REQUIRED);
+                        }
+                        return Err(RpcFailure::MethodNotFound.code());
+                    }
+                    Err(error) => return Err(error.code()),
+                },
             };
             if let Some(turn) = turn {
                 if !response["data"].as_array().is_some_and(|entries| {
@@ -119,7 +146,7 @@ impl CodexControlService {
 }
 
 pub(super) async fn list_items(client: &super::codex_endpoint::CodexEndpoint, thread: &str, cursor: Option<&str>) -> ControlResult<Value> {
-    list_scoped_items(client, thread, None, cursor).await
+    list_scoped_items(client, thread, None, cursor).await.map_err(RpcFailure::code)
 }
 
 async fn list_scoped_items(
@@ -127,14 +154,14 @@ async fn list_scoped_items(
     thread: &str,
     turn: Option<&str>,
     cursor: Option<&str>,
-) -> ControlResult<Value> {
+) -> Result<Value, RpcFailure> {
     let mut params = json!({
         "threadId":thread, "cursor":cursor, "limit":ITEM_LIMIT, "sortDirection":"desc",
     });
     if let Some(turn) = turn {
         params["turnId"] = json!(turn);
     }
-    client.request("thread/items/list", params).await.map_err(RpcFailure::code)
+    client.request("thread/items/list", params).await
 }
 
 pub(super) fn message(entry: &Value) -> Option<(String, ConversationRole, String)> {

@@ -1,5 +1,7 @@
 # Build on Linux
 
+For FIDO2 security keys install the libfido2 runtime (Debian and Ubuntu package `libfido2-1` version 1.9.0 or later).
+
 The current frontend targets Linux x86_64 with Wayland. Install Rust (version in
 `rust-toolchain.toml`), Zig 0.17.0, Python 3.11+, Git, a C/C++ compiler, binutils,
 pkg-config, rsync, CMake 3.18+ and SCons 4.11.1. Godot needs its normal Linux/Vulkan development

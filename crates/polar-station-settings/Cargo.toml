@@ -12,7 +12,4 @@ polar-connector-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror = "2"
-rusqlite.workspace = true
-polar-station-store-sqlite.workspace = true
-polar-sqlite-runtime.workspace = true
 

@@ -13,9 +13,16 @@ pub struct TmuxTerminalRequest {
     client: TmuxClient,
     session: Option<String>,
     read_only: bool,
+    program_status: bool,
 }
 
 impl TmuxTerminalRequest {
+    /// Advertise an OSC 7501 receiver on this guarded terminal only.
+    pub fn program_status(mut self, enabled: bool) -> Self {
+        self.program_status = enabled;
+        self
+    }
+
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.read_only = read_only;
         self
@@ -29,6 +36,7 @@ impl TmuxClient {
             client: self.clone(),
             session: Some(session.into()),
             read_only: false,
+            program_status: false,
         })
     }
     pub fn prepare_terminal_channel(&self) -> TmuxResult<TmuxTerminalRequest> {
@@ -41,6 +49,7 @@ impl TmuxClient {
             client: self.clone(),
             session: None,
             read_only: false,
+            program_status: false,
         })
     }
 }
@@ -199,6 +208,9 @@ impl TmuxTerminalCommand {
                 0
             };
             let attach = tmux_args.split_off(prefix);
+            if request.program_status {
+                tmux_args.extend(["-T".into(), "programstatus".into()]);
+            }
             // argv command separators become grammar in if-shell's command
             // string, not quoted literal arguments to attach-session.
             let attach_command = tmux_command_sequence(&attach);
@@ -212,8 +224,11 @@ impl TmuxTerminalCommand {
                 attach_command,
             ]);
         }
+        // Servers may ignore SSH environment requests. The outer tmux client
+        // owns the output encoding, including when if-shell guards the attach.
+        let utf8 = if matches!(client.target, TmuxTarget::Ssh { .. }) { "-u " } else { "" };
         let command = format!(
-            "{REMOTE_TMUX_PATH_ASSIGNMENT}; exec {executable} {}",
+            "{REMOTE_TMUX_PATH_ASSIGNMENT}; exec {executable} {utf8}{}",
             polar_ssh::shell_arguments(&tmux_args)
         );
         Ok(Self {

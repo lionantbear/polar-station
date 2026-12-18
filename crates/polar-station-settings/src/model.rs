@@ -48,6 +48,10 @@ impl Default for SettingsV1 {
 #[serde(deny_unknown_fields)]
 pub struct CodexRunOptionsV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_profile_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -67,12 +71,23 @@ pub struct CodexRunOptionsV1 {
 
 impl CodexRunOptionsV1 {
     pub fn is_empty(&self) -> bool {
-        self.model_provider.is_none() && self.model.is_none()
+        self.profile_name.is_none() && self.expected_profile_revision.is_none() && self.model_provider.is_none() && self.model.is_none()
             && self.reasoning_effort.is_none() && self.approval_policy.is_none()
             && self.sandbox.is_none() && self.context_window.is_none() && self.tui_workspace.is_none() && !self.fork
     }
 
     pub fn validate(&self) -> Result<(), ValidationError> {
+        if let Some(name) = &self.profile_name {
+            validate_single_line("Codex Profile", name, 1, 128)?;
+            if self.model_provider.is_none() || name.contains(['/', '\\']) || name.starts_with('.') {
+                return Err(ValidationError::InvalidText("Codex Profile"));
+            }
+        }
+        if let Some(revision) = &self.expected_profile_revision {
+            if self.profile_name.is_none() || revision.len() != 64 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ValidationError::InvalidText("Codex Profile revision"));
+            }
+        }
         if self.fork && self.model_provider.is_none() {
             return Err(ValidationError::InvalidText("Fork model provider"));
         }
@@ -342,7 +357,7 @@ pub enum SettingsSectionUpdateV1 {
 }
 
 impl SettingsSectionUpdateV1 {
-    pub(crate) fn apply(self, settings: &mut SettingsV1) -> Result<(), ValidationError> {
+    pub fn apply(self, settings: &mut SettingsV1) -> Result<(), ValidationError> {
         match self {
             Self::Appearance(value) => {
                 value.validate()?;

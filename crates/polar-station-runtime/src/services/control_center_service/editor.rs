@@ -35,7 +35,7 @@ impl ControlCenterService {
     pub(super) fn requires_private_key_client(&self, command: &ControlCenterCommandV1) -> bool {
         fn private(key: &polar_ssh::DeviceKey) -> bool { key.source.requires_station_ssh() }
         fn private_kind(request: &polar_ssh::HardwareKeyRequest) -> bool {
-            request.kind.source() == polar_ssh::HardwareKeySource::StationPrivate
+            request.kind.source().agent_source().requires_station_ssh()
         }
         let saved = |id: &str| self.targets.ssh_targets().into_iter()
             .any(|target| target.target_id == id && target.identity.as_ref().is_some_and(private));
@@ -51,12 +51,16 @@ impl ControlCenterService {
                 }
                 SessionEditorRequestV1::PrepareHardwareKey { key } | SessionEditorRequestV1::ReadCreatedHardwareKey { key } => private_kind(key),
                 SessionEditorRequestV1::PrepareDeviceKey { tpm_key } => tpm_key.as_ref().is_some_and(private_kind),
+                SessionEditorRequestV1::SaveFidoHandle { .. } | SessionEditorRequestV1::RestoreFidoHandle => true,
                 SessionEditorRequestV1::ReleaseSshKey { identity } => private(identity),
                 SessionEditorRequestV1::DiscoverSshHostKey { route_profile, .. } => private_jump(route_profile),
                 SessionEditorRequestV1::ProbeSshDestination { identity, route_profile, .. }
                 | SessionEditorRequestV1::PrepareSshLogin { identity, route_profile, .. } => {
                     identity.as_ref().is_some_and(private) || route_profile.as_ref().is_some_and(private_jump)
                 }
+                SessionEditorRequestV1::ListRecoverable { execution_target_id, .. }
+                | SessionEditorRequestV1::UpgradeHistory { execution_target_id, .. }
+                | SessionEditorRequestV1::ResumeSelected { execution_target_id, .. } => saved(execution_target_id),
                 SessionEditorRequestV1::InstallReplacementSshKey { execution_target_id, identity, .. } => private(identity) || saved(execution_target_id),
                 SessionEditorRequestV1::RevokePreviousSshKey { execution_target_id, .. } => saved(execution_target_id),
                 _ => false,
@@ -81,10 +85,10 @@ impl ControlCenterService {
         before: &polar_station_protocol::ConnectionsProjectionV1,
     ) -> Result<Option<(String, Option<polar_ssh::PrivateKeyBinding>)>, ControlCenterErrorV1> {
         let previous_private = |id: &str| before.machines.iter().any(|machine| machine.id == id &&
-            machine.identity.as_ref().is_some_and(|key| key.source.requires_station_ssh()));
+            machine.identity.as_ref().is_some_and(|key| key.source == polar_ssh::AgentSource::StationPrivate));
         match change {
             ConnectionChangeV1::SaveMachine { machine } => {
-                let Some(identity) = machine.identity.as_ref().filter(|key| key.source.requires_station_ssh()) else {
+                let Some(identity) = machine.identity.as_ref().filter(|key| key.source == polar_ssh::AgentSource::StationPrivate) else {
                     return Ok(previous_private(&machine.id).then(|| (machine.id.clone(), None)));
                 };
                 if machine.id.is_empty() {
@@ -120,8 +124,14 @@ impl ControlCenterService {
 
     async fn hardware_key_setup(key: Option<&polar_ssh::HardwareKeyRequest>) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if let Some(key) = key.filter(|key| key.kind == polar_ssh::HardwareKeyType::StationPrivateP384) {
-            let key = polar_ssh::create_station_private_key(key.clone()).await
+        if let Some(key) = key.filter(|key| key.kind.source().agent_source().requires_station_ssh()) {
+            let key = if key.kind.source() == polar_ssh::HardwareKeySource::PasswordFido2 {
+                polar_ssh::create_password_fido_key(key.clone()).await
+            } else if key.kind.source() == polar_ssh::HardwareKeySource::PrivateFido2 {
+                polar_ssh::create_private_fido_key(key.clone(), false).await
+            } else {
+                polar_ssh::create_station_private_key(key.clone()).await
+            }
                 .map_err(|error| control_error("ssh_key_setup", error.to_string()))?;
             return Ok(SessionEditorResultV1::SshKeys { keys: vec![key] });
         }
@@ -153,8 +163,17 @@ impl ControlCenterService {
         let store = self.lifecycle.operation_store();
         let receipt = identity.map(|key| SshSetup::new(&machine.destination, machine.route_profile.as_ref(), key));
         let previous_host_identity = self.targets.saved_ssh_host_identity(&machine.id);
-        let checked = tokio::time::timeout(std::time::Duration::from_secs(if identity.is_some() { 45 } else { 15 }), async {
-            let ssh = if let Some(key) = identity.filter(|key| key.source.requires_station_ssh()) {
+        let deadline = SessionEditorRequestV1::ssh_probe_timeout(identity.map(|k| k.source),
+            profile.as_ref().is_some_and(|p| p.uses_jump_hosts()));
+        let checked = tokio::time::timeout(deadline, async {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let ssh = if let Some(key) = identity.filter(|key| key.source == polar_ssh::AgentSource::PasswordFido2) {
+                let pin = profile.as_ref().and_then(|profile| profile.managed_host_key())
+                    .ok_or_else(|| control_error("ssh_private_binding_missing", "Confirm the server fingerprint first."))?;
+                let probe = ssh.password_fido_probe(key.clone(), &machine.destination, pin).await
+                    .map_err(|error| control_error("ssh_key_unlock", error.to_string()))?;
+                crate::ssh_connection_manager::SshConnectionManager::from_shared(probe)
+            } else if let Some(key) = identity.filter(|key| key.source.requires_station_ssh()) {
                 if key.wait_for_unlock {
                     ssh.unlock_private_key(key).await
                         .map_err(|error| control_error("ssh_key_unlock", error.to_string()))?;
@@ -192,11 +211,19 @@ impl ControlCenterService {
         })
     }
 
-    pub(super) async fn session_editor(
+    
+
+    pub(super) async fn session_editor_as(
         &self,
+        principal:&str,
         request: SessionEditorRequestV1,
     ) -> Result<SessionEditorResultV1, ControlCenterErrorV1> {
         match request {
+            action @ (SessionEditorRequestV1::ListRecoverable { .. } | SessionEditorRequestV1::ResumeSelected { .. }
+                | SessionEditorRequestV1::ReadRecoveryReceipt { .. }) => {
+                self.lifecycle.shared_recovery_request(principal,&self.targets,&self.ssh_connections,action).await
+                    .map_err(|err|control_error("shared_recovery_failed",err.to_string()))
+            }
             SessionEditorRequestV1::InspectTools { execution_target_id } => {
                 Ok(SessionEditorResultV1::Tools { tools:self.editor_tool_facts(&execution_target_id, true).await })
             }
@@ -209,6 +236,9 @@ impl ControlCenterService {
             }),
             SessionEditorRequestV1::ReadCreatedHardwareKey { key } => {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if matches!(key.kind.source(), polar_ssh::HardwareKeySource::PrivateFido2 | polar_ssh::HardwareKeySource::PasswordFido2) {
+                    return Err(control_error("ssh_key_setup", "Select the created FIDO2 identity in Choose key."));
+                }
                 if key.kind == polar_ssh::HardwareKeyType::StationPrivateP384 {
                     let keys = polar_ssh::list_keys("", polar_ssh::AgentSource::StationPrivate).await
                         .map_err(|error| control_error("ssh_key_setup", error.to_string()))?;
@@ -232,6 +262,29 @@ impl ControlCenterService {
                     Err(control_error("ssh_provider_external", "This Host does not create built-in hardware keys."))
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            action @ (SessionEditorRequestV1::SaveFidoHandle { .. } | SessionEditorRequestV1::RestoreFidoHandle) => {
+                let identity = match action {
+                    SessionEditorRequestV1::SaveFidoHandle { identity } => Some(identity),
+                    _ => None,
+                };
+                polar_ssh::transfer_password_fido_key(identity).await.map_err(|error| {
+                    use std::io::ErrorKind;
+                    control_error("ssh_handle_transfer", match error.kind() {
+                        ErrorKind::AlreadyExists => "That file or identity already exists. Nothing was overwritten.",
+                        ErrorKind::Interrupted => "Cancelled.",
+                        ErrorKind::TimedOut => "File selection or password entry timed out.",
+                        ErrorKind::PermissionDenied => "Check the key password, file permissions and selected identity.",
+                        _ => "Could not transfer the encrypted FIDO2 handle. Check the file and try again.",
+                    })
+                })?;
+                let keys = polar_ssh::list_keys("",polar_ssh::AgentSource::PasswordFido2).await
+                    .map_err(|_|control_error("ssh_agent_unavailable","Transfer completed. Recheck to refresh the key list."))?;
+                Ok(SessionEditorResultV1::SshKeys {keys})
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            SessionEditorRequestV1::SaveFidoHandle { .. } | SessionEditorRequestV1::RestoreFidoHandle =>
+                Err(control_error("ssh_provider_external","FIDO2 handle transfer is unavailable on this Host.")),
             SessionEditorRequestV1::ListSshKeys { destination, source } => {
                 let keys = polar_ssh::list_keys(&destination,source).await.map_err(|_|control_error("ssh_agent_unavailable","Cannot read the selected SSH agent on this device."))?;
                 Ok(SessionEditorResultV1::SshKeys { keys })
@@ -240,7 +293,22 @@ impl ControlCenterService {
                 if !self.targets.ssh_targets().iter().any(|host| host.identity.as_ref() == Some(&identity)) {
                     return Err(control_error("ssh_key_changed", "No configured host uses this key. Refresh Hosts."));
                 }
-                if identity.source.requires_station_ssh() {
+                if identity.source == polar_ssh::AgentSource::PasswordFido2 {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        let approved = self.targets.ssh_targets().into_iter()
+                            .filter(|host| host.identity.as_ref() == Some(&identity))
+                            .filter_map(|host| Some((host.target_id, polar_ssh::PrivateKeyBinding {
+                                identity: identity.clone(),
+                                user: polar_ssh::destination_parts(&host.destination).0.into(),
+                                server_fingerprint: host.route_profile.as_ref()?.managed_host_key()?.to_owned(),
+                            }))).collect();
+                        self.ssh_connections.release_password_fido(identity.clone(), approved).await
+                            .map_err(|e| control_error("ssh_key_unlock", e.to_string()))?;
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    return Err(control_error("ssh_key_unlock", "FIDO2 is unavailable on this platform."));
+                } else if identity.source.requires_station_ssh() {
                     self.ssh_connections.unlock_private_key(&identity).await
                         .map_err(|error| control_error("ssh_key_unlock", error.to_string()))?;
                 } else {
@@ -269,6 +337,10 @@ impl ControlCenterService {
             }
             SessionEditorRequestV1::PrepareDeviceKey { tpm_key } => Self::hardware_key_setup(tpm_key.as_ref()).await,
             SessionEditorRequestV1::PrepareHardwareKey { key } => Self::hardware_key_setup(Some(&key)).await,
+            SessionEditorRequestV1::SessionsVisible => {
+                self.lifecycle.sessions_visible(&self.targets, &self.ssh_connections).await;
+                Ok(SessionEditorResultV1::SessionsVisibilityNoted)
+            }
             SessionEditorRequestV1::ListSshAliases => Ok(SessionEditorResultV1::SshAliases { aliases: polar_ssh::configured_aliases().await }),
             SessionEditorRequestV1::InspectSshConfiguration { destination } => {
                 let summary = polar_ssh::configuration_summary(&destination).await
@@ -331,7 +403,7 @@ impl ControlCenterService {
                 {
                     let ssh = self.ssh_connections.with_jump_hosts(self.targets.jump_hosts_for_setup().iter().cloned())
                         .map_err(|error| control_error(error.code().as_str(), error.sanitized_message()))?;
-                    let observation = tokio::time::timeout(std::time::Duration::from_secs(15),
+                    let observation = tokio::time::timeout(SessionEditorRequestV1::ssh_probe_timeout(None, route_profile.0.uses_jump_hosts()),
                         ssh.discover_server_key(&destination, &route_profile.0)).await
                         .map_err(|_| control_error("ssh_timeout", "Could not read the SSH server fingerprint in time."))?
                         .map_err(|error| control_error(error.code().as_str(), error.sanitized_message()))?;
@@ -502,6 +574,18 @@ impl ControlCenterService {
                     Err(control_error("codex_unsupported", "This Host does not support Codex."))
                 }
             }
+            SessionEditorRequestV1::ReadRunProfiles { execution_target_id, endpoint_id, model_provider, cwd, thread_id } => {
+                #[cfg(feature = "codex-control")]
+                {
+                    self.codex.get().ok_or_else(|| control_error("codex_unavailable", "Codex is unavailable."))?
+                        .read_run_profiles(&execution_target_id, &endpoint_id, model_provider, cwd, thread_id).await
+                }
+                #[cfg(not(feature = "codex-control"))]
+                {
+                    let _ = (execution_target_id, endpoint_id, model_provider, cwd, thread_id);
+                    Err(control_error("codex_unsupported", "This Host does not support Codex."))
+                }
+            }
             SessionEditorRequestV1::ReadRunCatalog { execution_target_id, endpoint_id, model_provider } => {
                 #[cfg(feature = "codex-control")]
                 {
@@ -514,10 +598,32 @@ impl ControlCenterService {
                     Err(control_error("codex_unsupported", "This Host does not support Codex."))
                 }
             }
+            SessionEditorRequestV1::UpgradeHistory { execution_target_id, endpoint_id, thread_id, expected_revision } => {
+                #[cfg(feature = "codex-control")]
+                {
+                    let service = self.codex.get().ok_or_else(|| control_error("codex_unavailable", "Codex is unavailable."))?;
+                    let result = service.history_detail_entry(&execution_target_id, &endpoint_id, thread_id.clone(), Some(expected_revision.clone())).await?;
+                    let SessionEditorResultV1::HistoryDetail { ref detail } = result else { return Ok(result) };
+                    if detail.upgrade != Some(polar_station_protocol::HistoryUpgradeV1::Ready) { return Ok(result); }
+                    let changed = || control_error("target_changed", "Reopen Resume and check the original Codex account.");
+                    if detail.thread.thread_id != thread_id || detail.upgrade_revision.as_deref() != Some(&expected_revision) {
+                        return Err(changed());
+                    }
+                    let intent = super::super::codex_history_upgrade::history_command(&execution_target_id, &detail.thread).ok_or_else(changed)?;
+                    let fact = Box::pin(self.apply_intent(principal, &crate::host_identity::random_uuid_v4(), intent)).await?
+                        .ok_or_else(|| control_error("command_missing", "Could not open the upgrade Command Pane."))?;
+                    Ok(SessionEditorResultV1::HistoryCommandOpened { session: SessionIdentityV1 {
+                        execution_target_id: fact.identity.execution_target_id.to_string(),
+                        tmux_session_id: fact.identity.tmux_session_id.to_string(),
+                    } })
+                }
+                #[cfg(not(feature = "codex-control"))]
+                { let _ = (execution_target_id, endpoint_id, thread_id, expected_revision); Err(control_error("codex_unsupported", "Codex is unavailable.")) }
+            }
             SessionEditorRequestV1::HistoryDetail { execution_target_id, endpoint_id, thread_id } => {
                 #[cfg(feature = "codex-control")]
                 { self.codex.get().ok_or_else(|| control_error("codex_unavailable", "Codex is unavailable."))?
-                    .history_detail_entry(&execution_target_id, &endpoint_id, thread_id).await }
+                    .history_detail_entry(&execution_target_id, &endpoint_id, thread_id, None).await }
                 #[cfg(not(feature = "codex-control"))]
                 { let _ = (execution_target_id, endpoint_id, thread_id); Err(control_error("codex_unsupported", "Codex is unavailable.")) }
             }

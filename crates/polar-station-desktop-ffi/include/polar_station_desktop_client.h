@@ -129,6 +129,9 @@ uint64_t polar_station_desktop_client_generation(DesktopClientHandle *handle);
 void polar_station_desktop_client_cancel_request(DesktopClientHandle *handle, uint64_t generation, const char *request_id);
 char *polar_station_terminal_status_unavailable_json(void);
 char *polar_station_desktop_client_pop_event_json(DesktopClientHandle *handle);
+bool polar_station_desktop_lease(void);
+/* 0 query, 1 background, 2 follow app, 3 start, 4 stop, 5 restart. Run 3-5 off the UI thread. */
+char *polar_station_host_lifetime(bool local, uint8_t action);
 char *polar_station_backend_view(const uint8_t *bytes, size_t len);
 char *polar_station_desktop_client_backend_socket(DesktopClientHandle *handle);
 
@@ -247,6 +250,7 @@ char *polar_station_diagnostics_dispatch(DiagnosticsHandle *handle, const uint8_
 void polar_station_diagnostics_free(DiagnosticsHandle *handle);
 char *polar_station_diagnostics_project(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_lifecycle(const uint8_t *bytes, size_t len);
+char *polar_station_pane_switcher(const uint8_t *bytes, size_t len);
 char *polar_station_plan_pane_placement(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_manager_view(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_transfer(const uint8_t *bytes, size_t len);

@@ -29,6 +29,7 @@ impl Scope {
         }Ok(())
     }
 }
+mod picker;
 /// Correlates a native picker request without making its candidate selection
 /// the active conversation. Empty context is the legacy standalone browser.
 #[derive(Debug,Clone,Default,PartialEq,Eq,Serialize,Deserialize)]
@@ -45,6 +46,7 @@ pub enum Input {
     InquiryEnvironment{window_id:String,foreground:bool,composing:bool},
     TerminalViewResult{window_id:String,token:String,ready:bool,#[serde(default)] error:Option<String>},
     ListTargets,
+    OpenChatPicker{context:BrowseContext, #[serde(default)] replace_pane:Option<String>},
     CachePolicy{policy:polar_lgp_reader::CachePolicy},
     Browse{target_id:String,#[serde(default)] context:BrowseContext},
     Threads{target_id:String,node_id:String,channel_id:String,#[serde(default)] context:BrowseContext},
@@ -119,6 +121,7 @@ pub enum Effect {
     FocusComposer{window_id:String,pane_id:String},
     OpenReferenceThread{window_id:String,scope:Scope},
     Status{pane_id:String,state:String,message:String},
+    ChatPickerReady{context:BrowseContext,items:Value,target_id:String,channel_id:String},
     Targets{items:Value},Channels{target_id:String,node_id:String,context:BrowseContext,items:Value},Threads{target_id:String,node_id:String,channel_id:String,context:BrowseContext,items:Value},
     BrowseError{context:BrowseContext,message:String},
     Attachments{pane_id:String,scope:Scope,items:Value},
@@ -147,7 +150,7 @@ impl Default for ThreadState {
         transcript:Transcript::default(),staging:None,has_more:false,status:"offline".into(),connection_message:String::new(),resync_attempts:0}}
 }
 #[derive(Clone,PartialEq,Eq)]
-enum Purpose {IdeaCodex(idea_codex::Operation),ListTargets,Describe{target:String,context:BrowseContext},Channels{target:String,node:String,context:BrowseContext},Threads{target:String,node:String,channel:String,context:BrowseContext},
+enum Purpose {Picker{context:BrowseContext,replace_pane:Option<String>},IdeaCodex(idea_codex::Operation),ListTargets,Describe{target:String,context:BrowseContext},Channels{target:String,node:String,context:BrowseContext},Threads{target:String,node:String,channel:String,context:BrowseContext},
     Catalog{target:String,node:String,subscription:String},
     Bind(Scope),Subscribe{scope:Scope,subscription:String},Renew{scope:Scope,lease:String},
     Send{scope:Scope,window:String,revision:u64,text:String},Release,ReleaseScope(Scope),
@@ -160,7 +163,7 @@ impl Purpose {
             Self::Bind(scope)|Self::ReleaseScope(scope)|Self::Subscribe{scope,..}|Self::Renew{scope,..}|
             Self::Send{scope,..}|Self::Page{scope,..}|Self::Activity{scope,..} => Some(&scope.target_id),
             Self::Inquiry{key,..}=>Some(&key.scope.target_id),
-            Self::IdeaCodex(_)|Self::ListTargets|Self::Release => None,
+            Self::Picker{..}|Self::IdeaCodex(_)|Self::ListTargets|Self::Release => None,
         }
     }
 }
@@ -245,6 +248,16 @@ impl Engine {
                     if let Purpose::Send{scope,window,..}=pending.purpose {
                         self.chat_delivery_failed(scope,window,Outcome::Failed,&reason.to_string(),&mut effects);
                     }else{self.failed(pending.purpose,&reason.to_string(),&mut effects);}
+                }
+            },
+            Input::OpenChatPicker{context,replace_pane}=>{
+                validate_id(&context.window_id)?;
+                self.catalog_views.remove(&context.window_id);
+                if self.ready {
+                    self.request("embedded",json!({"op":"list_targets"}),Purpose::Picker{context,replace_pane},&mut effects)?;
+                } else {
+                    effects.push(Effect::BrowseError{context,message:"Station Host is disconnected. Reopen Chat after reconnecting.".into()});
+                    effects.push(Effect::ReconnectHost);
                 }
             },
             Input::ListTargets=>{self.request("embedded",json!({"op":"list_targets"}),Purpose::ListTargets,&mut effects)?;},
@@ -361,7 +374,14 @@ impl Engine {
                     }
                 }
             },
-            Input::RetryDisplay{pane_id}=>{if let Some(view)=self.views.get_mut(&pane_id){view.render_failed=false;view.dirty=true;}},
+            Input::RetryDisplay{pane_id}=>{
+                if let Some(view)=self.views.get_mut(&pane_id){
+                    if !view.render_failed && self.threads.get(&view.scope).is_some_and(|t|matches!(t.status.as_str(),"offline"|"unavailable")){
+                        return self.dispatch(Input::Retry{pane_id});
+                    }
+                    view.render_failed=false;view.dirty=true;
+                }
+            },
             Input::Viewport{pane_id,at_bottom,revision,visible,top_row,visible_rows}=>{
                 let mut load_older=false;let mut gap=None;
                 if let Some(view)=self.views.get_mut(&pane_id){
@@ -830,6 +850,22 @@ impl Engine {
     fn success(&mut self,p:Purpose,v:Value,out:&mut Vec<Effect>)->Result<(),String>{match p{
         Purpose::IdeaCodex(_)=>return Err("Codex response arrived on the wrong protocol".into()),
         Purpose::Inquiry{window,key,operation,view_token}=>{if self.inquiry_view_current(&key,view_token.as_deref()){self.inquiry_response_effects(&window,key,operation,v,out)}},
+        Purpose::Picker{context,replace_pane}=>{
+            let items=&v["targets"];
+            let rows=items.as_array().ok_or("invalid target list")?;
+            let (target_id,channel_id)=if let Some(pane)=replace_pane {
+                let Some(view)=self.views.get(&pane).filter(|v|v.window==context.window_id) else {
+                    out.push(Effect::BrowseError{context,message:"Original Chat Pane closed".into()});
+                    return Ok(());
+                };
+                let s=&view.scope;
+                let channel=self.thread_titles.get(&(s.target_id.clone(),s.node_id.clone(),s.thread.clone())).map(|v|v.0.clone()).unwrap_or_default();
+                (s.target_id.clone(),channel)
+            } else {
+                (picker::default_target(rows).unwrap_or_default().to_owned(),String::new())
+            };
+            out.push(Effect::ChatPickerReady{context,items:items.clone(),target_id,channel_id});
+        },
         Purpose::ListTargets=>{
             let rows=v["targets"].as_array().ok_or("invalid target list")?;
             if rows.len()>33{return Err("target list exceeds the configured bound".into());}
@@ -954,7 +990,7 @@ impl Engine {
             if self.ready{if let Err(error)=self.bind(&scope,out){out.push(Effect::Error{message:error});}}
         },
         Purpose::Page{scope,subscription}=>{self.pages.remove(&subscription);self.status(&scope,"page_failed",message,out);},
-        Purpose::Describe{context,..}|Purpose::Channels{context,..}|Purpose::Threads{context,..}=>out.push(Effect::BrowseError{context,message:message.into()}),
+        Purpose::Picker{context,..}|Purpose::Describe{context,..}|Purpose::Channels{context,..}|Purpose::Threads{context,..}=>out.push(Effect::BrowseError{context,message:message.into()}),
         Purpose::Catalog{target,node,subscription}=>{
             if self.catalogs.get(&(target.clone(),node.clone())).is_some_and(|f|f.subscription==subscription){self.catalogs.remove(&(target.clone(),node));}
             for view in self.catalog_views.values().filter(|v|v.target==target){out.push(Effect::BrowseError{context:view.context.clone(),message:format!("Live catalog unavailable: {message}")});}
@@ -1004,9 +1040,11 @@ impl Engine {
             let active=self.threads.get(&v.scope).is_some_and(|t|t.transcript.generations.values().any(|g|!matches!(g["state"].as_str(),Some("completed"|"failed"|"cancelled"))));
             let failed=self.threads.get(&v.scope).is_some_and(|t|t.transcript.generations.values().any(|g|g["state"]=="failed"));
             let hint=v.reading.hint(active,failed,v.render_failed);
-            let visible=hint.visible;let label=hint.label;
+            let reconnect=self.threads.get(&v.scope).is_some_and(|t|!t.connection_message.is_empty() && matches!(t.status.as_str(),"offline"|"unavailable"));
+            let visible=hint.visible||reconnect;
+            let label=if reconnect && !v.render_failed {"Disconnected · Retry".into()} else {hint.label};
             let state=format!("{visible}:{label}");
-            if state!=v.hint {v.hint=state;out.push(Effect::ReadingHint{pane_id:pane.clone(),visible,label,retry:v.render_failed});}
+            if state!=v.hint {v.hint=state;out.push(Effect::ReadingHint{pane_id:pane.clone(),visible,label,retry:v.render_failed||reconnect});}
         }
     }
     fn protected_ranges(&self)->BTreeMap<Scope,BTreeSet<(String,String)>> {
@@ -1019,7 +1057,9 @@ impl Engine {
         }
         ranges
     }
-    fn status(&mut self,scope:&Scope,state:&str,message:&str,out:&mut Vec<Effect>){if matches!(state,"offline"|"unavailable"){if let Some(t)=self.threads.get_mut(scope){t.connection_message=message.into();}}for (id,_) in self.views.iter().filter(|(_,v)|&v.scope==scope){out.push(Effect::Status{pane_id:id.clone(),state:state.into(),message:message.into()});}}
+    fn status(&mut self,scope:&Scope,state:&str,message:&str,out:&mut Vec<Effect>){
+        for v in self.views.values_mut().filter(|v|&v.scope==scope){v.dirty=true;}
+        if matches!(state,"offline"|"unavailable"){if let Some(t)=self.threads.get_mut(scope){t.connection_message=message.into();}}for (id,_) in self.views.iter().filter(|(_,v)|&v.scope==scope){out.push(Effect::Status{pane_id:id.clone(),state:state.into(),message:message.into()});}}
     fn render(&mut self,out:&mut Vec<Effect>)->Result<(),String>{
         for (id,v) in &mut self.views{if !v.dirty||!v.visible||v.blocked||v.render_failed||v.pending_render.is_some(){continue;}v.dirty=false;
             let Some(t)=self.threads.get(&v.scope)else{continue};
@@ -1027,6 +1067,10 @@ impl Engine {
             let window=crate::window::render_with_tools(&t.transcript,v.columns,if v.jump_pending{None}else{v.anchor.as_ref()},v.tail,&v.tools);
             let mut window=window;
             if let Some(key)=&v.highlight {crate::window::highlight(&mut window,key);}
+            if window.runs.is_empty() && (t.status!="offline" || !t.connection_message.is_empty()) {
+                let message=picker::empty_label(&v.scope.target_id, &t.status, &t.connection_message);
+                polar_edge_presentation::push_run(&mut window.runs,&message,&Default::default());
+            }
             let runs=&window.runs;
             let text=serde_json::to_string(&runs).map_err(|e|e.to_string())?;
             if text!=v.rendered{
@@ -1050,7 +1094,8 @@ impl Engine {
         let bound=self.threads.get(&v.scope).is_some_and(|t|t.lease.is_some());
         let thread=self.threads.get(&v.scope);
         let connection=thread.map(|t|t.status.as_str()).unwrap_or("offline");
-        let (channel_id,thread_title)=self.thread_titles.get(&(v.scope.target_id.clone(),v.scope.node_id.clone(),v.scope.thread.clone())).cloned().unwrap_or_else(||(String::new(),v.scope.thread.clone()));
+        let (channel_id,thread_title)=self.thread_titles.get(&(v.scope.target_id.clone(),v.scope.node_id.clone(),v.scope.thread.clone())).cloned().unwrap_or_default();
+        let thread_title = if thread_title.trim().is_empty() || thread_title == v.scope.thread { "Untitled conversation".to_owned() } else { thread_title };
         let channel_title=self.channel_titles.get(&(v.scope.target_id.clone(),v.scope.node_id.clone(),channel_id.clone())).cloned().unwrap_or_else(||channel_id.clone());
         let effect=Effect::Composer{window_id:window.clone(),pane_id:pane.clone(),scope:v.scope.clone(),text:self.inquiries.saved_text(window,&v.scope).unwrap_or(&d.text).to_owned(),draft_revision:d.revision,
             can_send:self.ready&&bound&&thread.is_some_and(|t|t.status=="live"&&t.subscription.is_some())&&self.inquiries.can_send(window,&v.scope,&d.text).unwrap_or(d.pending.is_none()&&!d.text.trim().is_empty()),pending:d.pending.is_some(),status:thread.filter(|t|t.status!="live").map(|t|if !t.connection_message.is_empty(){t.connection_message.clone()}else{match t.status.as_str(){"binding"=>"Connecting…","loading"=>"Loading conversation…",_=>"Disconnected"}.into()}).unwrap_or_else(||d.status.clone()),connection:connection.into(),

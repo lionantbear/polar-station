@@ -5,6 +5,8 @@ pub use navigation::{Browse, BrowseAction, Listing, Trail};
 mod order;
 pub use order::{DirectoryOrder, DirectoryOrderChoice};
 
+mod transfer;
+pub use transfer::{TransferPhase, TransferRow, TransferView};
 use serde::{Deserialize, Serialize};
 
 use crate::{PathFlavor, PathForm, SourcePath};
@@ -16,12 +18,21 @@ pub struct RemoteFileLocation {
 }
 
 impl RemoteFileLocation {
-    pub fn validate(&self) -> Result<(), &'static str> {
+    pub fn validate_browser(&self) -> Result<(), &'static str> {
         if self.path.len() > 4096
             || SourcePath::new(PathFlavor::Posix, &self.path)?.form() != PathForm::Absolute
         {
-            return Err("Enter an absolute remote path.");
+            return Err("Enter an absolute path.");
         }
+        if self.target_id.is_empty() || self.target_id.len() > 255 || self.target_id.chars().any(char::is_control) {
+            return Err("Choose a Host.");
+        }
+        Ok(())
+    }
+
+    /// Downloads and uploads still require an authenticated SSH destination.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        self.validate_browser()?;
         if self.target_id == "local" {
             return Err("Choose an SSH host.");
         }
@@ -95,12 +106,37 @@ pub struct DownloadCursor {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRecipient {
+    pub key: String,
+    pub kind: String,
+    pub target_id: String,
+    pub host_name: String,
+    pub session_name: String,
+    pub terminals: Vec<String>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadHistoryEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub cursor: DownloadCursor,
     pub source: RemoteFileLocation,
     pub local_path: String,
     pub size_bytes: i64,
     pub codex_session_id: Option<String>,
+    /// Equality hint only. The Host always re-reads the recorded identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_origin: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryUpload {
+    pub id: String,
+    pub filename: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +190,12 @@ impl UploadReview {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UploadStatus {
+    #[serde(skip)]
+    pub session_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub id: String,
     pub phase: String,
     pub notification: Option<String>,

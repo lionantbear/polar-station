@@ -59,12 +59,35 @@ impl SftpFiles {
         path: &str,
         destination: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<u64> {
-        self.activity.run(self.read_file(path, destination)).await
+        self.download_from(path, 0, destination).await
+    }
+
+    pub async fn download_from(
+        &self,
+        path: &str,
+        offset: u64,
+        destination: &mut (impl AsyncWrite + Unpin),
+    ) -> io::Result<u64> {
+        self.activity
+            .run(self.read_file(path, offset, destination))
+            .await
+    }
+
+    pub async fn regular_size(&self, path: &str) -> io::Result<u64> {
+        let attr = self
+            .session
+            .symlink_metadata(path)
+            .await
+            .map_err(sftp_io_error)?;
+        attr.size
+            .filter(|_| attr.is_regular())
+            .ok_or(io::ErrorKind::InvalidData.into())
     }
 
     async fn read_file(
         &self,
         path: &str,
+        offset: u64,
         destination: &mut (impl AsyncWrite + Unpin),
     ) -> io::Result<u64> {
         if !self
@@ -87,7 +110,13 @@ impl SftpFiles {
                 "The open remote file is not a regular file",
             ));
         }
-        let transferred = if let Some(expected) = metadata.size {
+        if offset > 0 {
+            if metadata.size.is_none_or(|n| offset > n) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file.seek(io::SeekFrom::Start(offset)).await?;
+        }
+        let transferred = if let Some(expected) = metadata.size.map(|n| n - offset) {
             let actual = tokio::io::copy(
                 &mut (&mut file).take(expected.saturating_add(1)),
                 destination,
@@ -104,7 +133,7 @@ impl SftpFiles {
             tokio::io::copy(&mut file, destination).await?
         };
         file.close().await?;
-        Ok(transferred)
+        Ok(transferred + offset)
     }
 
     /// Portable SFTP v3 upload. The remote path is created exclusively; a
@@ -181,6 +210,54 @@ impl SftpFiles {
                 ));
             }
         };
+        self.publish_staged(staging, destination, snapshot, length)
+            .await
+    }
+
+    /// None requests exclusive creation. A resumed stage must already exist
+    /// and match the verified offset. Never use append or truncate flags.
+    pub async fn write_stage(
+        &self,
+        path: &str,
+        offset: Option<u64>,
+        source: &mut (impl AsyncRead + Unpin),
+    ) -> io::Result<u64> {
+        let flags = if offset.is_some() {
+            OpenFlags::WRITE
+        } else {
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE
+        };
+        if let Some(n) = offset {
+            if self.regular_size(path).await? != n {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+        let mut file = self
+            .session
+            .open_with_flags(path, flags)
+            .await
+            .map_err(sftp_io_error)?;
+        if let Some(n) = offset {
+            let attr = file.metadata().await.map_err(sftp_io_error)?;
+            if !attr.is_regular() || attr.size != Some(n) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            file.seek(io::SeekFrom::Start(n)).await?;
+        }
+        Ok(offset.unwrap_or(0) + self.write_and_close(source, file).await?)
+    }
+
+    pub async fn discard_stage(&self, path: &str) -> io::Result<()> {
+        self.session.remove_file(path).await.map_err(sftp_io_error)
+    }
+
+    pub async fn publish_staged(
+        &self,
+        staging: &str,
+        destination: &str,
+        snapshot: &mut (impl AsyncRead + AsyncSeek + Unpin),
+        length: u64,
+    ) -> Result<u64, CreateRemoteFileError> {
         let result = match self.session.hardlink(staging, destination).await {
             Ok(true) => Ok(length),
             Ok(false) => match snapshot.rewind().await {

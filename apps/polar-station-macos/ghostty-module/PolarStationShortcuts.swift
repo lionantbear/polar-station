@@ -21,6 +21,7 @@
         case editIdeaInstruction
         case quoteSelection
         case openFileReference
+        case newChat
         case openFileBrowser
         case newWorkspace
         case renameWorkspace
@@ -76,6 +77,11 @@
                    PolarStationRuntime.shared.cycleFoldedWorkspaceTab(for: window, previous: modifiers.contains(.shift)) {
                     return nil
                 }
+                // Keep the original Command-Shift-L shortcut for existing users.
+                if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "l" {
+                    if !event.isARepeat { _ = self.dispatch(.newChat) }
+                    return nil
+                }
                 guard let match = Self.match(event) else { return event }
                 if event.isARepeat && !match.repeatable {
                     return nil
@@ -112,7 +118,7 @@
         private func installContentMenu() {
             for index in 0..<polar_station_shortcut_count() {
                 let entry = polar_station_shortcut_at(index)
-                guard entry.action == 12 || entry.action == 13 || entry.action == 14 || entry.action == 22 || entry.action == 23 else { continue }
+                guard entry.action == 12 || entry.action == 13 || entry.action == 14 || entry.action == 22 || entry.action == 23 || entry.action == 24 else { continue }
                 let item = NSMenuItem(title: String(cString: entry.label),
                     action: #selector(contentMenu(_:)), keyEquivalent: String(cString: entry.key).lowercased())
                 item.keyEquivalentModifierMask = [.command, .option]
@@ -127,6 +133,7 @@
             case 14: _ = dispatch(.openInquiry)
             case 22: _ = dispatch(.openLocalDiagnostics)
             case 23: _ = dispatch(.openFileBrowser)
+            case 24: _ = dispatch(.newChat)
             default: break
             }
         }
@@ -217,6 +224,7 @@
             case 20: action = .openFileReference
             case 22: action = .openLocalDiagnostics
             case 23: action = .openFileBrowser
+            case 24: action = .newChat
             default: return nil
             }
             return Match(action: action, repeatable: entry.repeatable)

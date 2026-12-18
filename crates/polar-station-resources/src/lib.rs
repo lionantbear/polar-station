@@ -79,5 +79,5 @@ mod file_browser;
 pub use file_browser::{
     Browse, BrowseAction, Listing, Trail,
     suggested_upload_name, validate_file_name, BrowserEntry, BrowserEntryKind, DirectoryOrder, DirectoryOrderChoice, DownloadCursor,
-    DownloadHistoryEntry, FileBrowserHost, RemoteFileLocation, UploadReview, UploadStatus,
+    AgentRecipient, DownloadHistoryEntry, HistoryUpload, FileBrowserHost, RemoteFileLocation, TransferPhase, TransferRow, TransferView, UploadReview, UploadStatus,
 };

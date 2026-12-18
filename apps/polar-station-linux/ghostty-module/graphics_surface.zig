@@ -3,8 +3,6 @@
 const global = @import("../../../global.zig");
 const std = @import("std");
 const gtk = @import("gtk");
-const gdk = @import("gdk");
-const gobject = @import("gobject");
 const glib = @import("glib");
 var library: ?std.DynLib = null;
 const Create = *const fn ([*:0]const u8, [*:0]const u8, [*:0]const u8, *?*glib.Error) callconv(.c) ?*gtk.Widget;
@@ -32,45 +30,12 @@ fn loadProject(allocator: std.mem.Allocator) ![:0]u8 {
     return std.fs.path.joinZ(allocator, &.{ root, "project" });
 }
 
-var attempted_prewarm = false;
-
-pub fn windowMapped(widget: *gtk.Widget) void {
-    if (attempted_prewarm or library != null) return;
-    _ = widget.addTickCallback(afterMap, null, null);
-}
-
-fn afterMap(widget: *gtk.Widget, _: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) c_int {
-    // The idle source runs after GTK has completed this frame.
-    _ = widget.as(gobject.Object).ref();
-    _ = glib.idleAddOnce(prepareAtIdle, widget);
-    return 0;
-}
-
-fn prepareAtIdle(data: ?*anyopaque) callconv(.c) void {
-    const widget: *gtk.Widget = @ptrCast(@alignCast(data orelse return));
-    defer widget.as(gobject.Object).unref();
-    if (attempted_prewarm or library != null or widget.getMapped() == 0) return;
-    attempted_prewarm = true;
-    const allocator = std.heap.page_allocator;
-    const project = loadProject(allocator) catch |err| {
-        std.log.info("Idea Explorer prewarm unavailable: {}", .{err});
-        return;
-    };
-    defer allocator.free(project);
-    const Prepare = *const fn (*gdk.Display, [*:0]const u8, *?*glib.Error) callconv(.c) c_int;
-    const prepare = library.?.lookup(Prepare, "polar_graphics_gtk_prepare") orelse return;
-    var failure: ?*glib.Error = null;
-    _ = prepare(widget.getDisplay(), project, &failure);
-    if (failure) |value| {
-        std.log.warn("Idea Explorer prewarm: {s}", .{value.f_message orelse "unavailable"});
-        value.free();
-    }
-}
-
+// Only prime an already running engine. The first visible GLArea render or
+// a prepared result page starts the shared engine through the GTK adapter.
 pub fn prepareSearchPipelines() void {
     const lib = if (library) |*loaded| loaded else return;
-    const prepare = lib.lookup(*const fn () callconv(.c) void, "polar_graphics_gtk_prepare_search_pipelines") orelse return;
-    prepare();
+    const prime = lib.lookup(*const fn () callconv(.c) void, "polar_graphics_gtk_prepare_search_pipelines") orelse return;
+    prime();
 }
 
 pub fn create(allocator: std.mem.Allocator, view_id: []const u8) !*gtk.Widget {
@@ -89,7 +54,6 @@ pub fn create(allocator: std.mem.Allocator, view_id: []const u8) !*gtk.Widget {
 
 
 pub fn shutdown() void {
-    attempted_prewarm = true;
     if (library) |*loaded| {
         const Shutdown = *const fn (*?*glib.Error) callconv(.c) c_int;
         const stop = loaded.lookup(Shutdown, "polar_graphics_gtk_shutdown") orelse return;

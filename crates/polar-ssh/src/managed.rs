@@ -1,6 +1,8 @@
 //! A PSH-owned connection to a pinned SSH server.
 
 pub(crate) mod auth;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod fido;
 
 use std::{io, net::SocketAddr, sync::{Arc, OnceLock}, time::Duration};
 
@@ -137,6 +139,10 @@ impl PinnedHandshake {
             }
             #[cfg(target_os = "macos")]
             AgentSource::StationPrivate => {
+                if let Some(fido) = crate::hardware_key::macos_private::fido::lookup(identity)
+                    .await.map_err(|_| SetupProbeFailure::AgentUnavailable)? {
+                    return self.authenticate_fido(user, fido).await;
+                }
                 let (key, signer) = crate::hardware_key::macos_private::signer(identity)
                     .await
                     .map_err(|_| SetupProbeFailure::AgentUnavailable)?;

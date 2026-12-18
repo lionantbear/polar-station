@@ -98,33 +98,9 @@ def package(source: Path, godot: Path, editor: Path, extension: Path, graphviz: 
         lib = stage / 'graphviz/lib'
         lib.mkdir(parents=True)
         (stage / 'graphviz/bin').mkdir()
-        copied: dict[Path, Path] = {}
+        from macho_bundle import macho_copier
         transformations = []
-        def copy_macho(original: Path, destination: Path):
-            original = original.resolve()
-            if original in copied:
-                return copied[original]
-            if destination.exists():
-                raise ValueError(f'Conflicting library basename: {destination.name}')
-            copied[original] = destination
-            shutil.copy2(original, destination)
-            destination.chmod(destination.stat().st_mode | 0o200)
-            deps = subprocess.check_output(['otool', '-L', str(original)], text=True).splitlines()[1:]
-            for line in deps:
-                dependency = line.strip().split(' (', 1)[0]
-                if dependency.startswith(('/usr/lib/', '/System/Library/')):
-                    continue
-                if Path(dependency).resolve() == original:
-                    run('install_name_tool', '-id', '@rpath/' + destination.name, str(destination))
-                    continue
-                if not dependency.startswith('/'):
-                    raise ValueError(f'Unresolved dependency {dependency} in {original}')
-                target = copy_macho(Path(dependency), lib / Path(dependency).name)
-                relative = os.path.relpath(target, destination.parent)
-                run('install_name_tool', '-change', dependency, '@loader_path/' + relative, str(destination))
-            run('codesign', '--force', '--sign', '-', str(destination))
-            transformations.append({'source_path': str(original), 'source_sha256': hashlib.sha256(original.read_bytes()).hexdigest(), 'bundle_relative_path': str(destination.relative_to(stage)), 'packaged_sha256': hashlib.sha256(destination.read_bytes()).hexdigest(), 'operations': ['copy', 'install_name_tool relocation', 'ad-hoc codesign'], 'license_reviewed': False})
-            return destination
+        copy_macho = macho_copier(stage, lib, transformations)
         copy_macho(graphviz / 'bin/dot', stage / 'graphviz/bin/dot.bin')
         for pattern in ('libgvplugin_core.*.dylib', 'libgvplugin_dot_layout.*.dylib', 'libgvplugin_neato_layout.*.dylib'):
             candidates = sorted((graphviz / 'lib/graphviz').glob(pattern))

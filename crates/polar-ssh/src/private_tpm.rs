@@ -14,14 +14,20 @@ use std::{io, time::Duration};
 use tokio::{net::UnixStream, time::timeout};
 
 pub use crate::hardware_key::linux_peer::trusted_private_host;
+pub use crate::managed::fido::record::Record as FidoRecord;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Check,
+    FidoTypes,
     List,
     Create {
         key: HardwareKeyRequest,
+    },
+    CreateFido {
+        key: HardwareKeyRequest,
+        verify: bool,
     },
     Replace {
         host: String,
@@ -34,7 +40,10 @@ pub enum Request {
 
 #[derive(Serialize, Deserialize)]
 pub enum Response {
+    ChooseDevice(Vec<String>),
+    DevicePinRequired,
     Ready,
+    FidoTypes(Vec<crate::HardwareKeyType>),
     Keys(Vec<AgentKey>),
     Created(AgentKey),
     Replaced(Option<PrivateKeyBinding>),
@@ -112,7 +121,15 @@ fn public_key(entry: &AgentKey) -> io::Result<PublicKey> {
 }
 
 async fn call(request: Request) -> io::Result<Response> {
-    timeout(Duration::from_secs(8), async {
+    call_timed(request, 8).await
+}
+
+// Selection, PIN challenge and one 30 s device operation. A plain TPM
+// signature still uses the existing eight-second deadline.
+const FIDO_DEADLINE_SECS: u64 = crate::AgentSource::PRIVATE_SIGN_SECS;
+
+async fn call_timed(request: Request, deadline: u64) -> io::Result<Response> {
+    timeout(Duration::from_secs(deadline), async {
         let socket = format!(
             "/run/polar-station-tpm-{}.sock",
             polar_local_access_runtime::effective_uid()
@@ -125,10 +142,36 @@ async fn call(request: Request) -> io::Result<Response> {
         write_json_frame(&mut stream, &request)
             .await
             .map_err(io::Error::other)?;
-        read_json_frame(&mut stream)
-            .await
-            .map_err(io::Error::other)?
-            .ok_or_else(invalid)
+        let interactive = deadline == FIDO_DEADLINE_SECS
+            && matches!(
+                request,
+                Request::CreateFido { .. } | Request::Authenticate { .. }
+            );
+        let mut chosen = false;
+        let mut verified = false;
+        loop {
+            let reply = read_json_frame(&mut stream)
+                .await
+                .map_err(io::Error::other)?
+                .ok_or_else(invalid)?;
+            match reply {
+                Response::ChooseDevice(labels) if interactive && !chosen && !verified => {
+                    use tokio::io::AsyncWriteExt;
+                    chosen = true;
+                    let row = crate::managed::fido::selection::prompt(&labels).await?;
+                    stream.write_u8(row).await?;
+                }
+                Response::DevicePinRequired if interactive && !verified => {
+                    verified = true;
+                    crate::managed::fido::pin::Pin::prompt()
+                        .await?
+                        .send(&mut stream)
+                        .await?;
+                }
+                Response::ChooseDevice(_) | Response::DevicePinRequired => return Err(invalid()),
+                response => return Ok(response),
+            }
+        }
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Station TPM service timed out"))?
@@ -144,6 +187,29 @@ pub(crate) async fn check() -> io::Result<()> {
 pub(crate) async fn list() -> io::Result<Vec<AgentKey>> {
     match call(Request::List).await? {
         Response::Keys(keys) => Ok(keys),
+        _ => Err(invalid()),
+    }
+}
+
+pub async fn probe_fido_types() -> io::Result<Vec<crate::HardwareKeyType>> {
+    crate::managed::fido::supported_private_types(false).await
+}
+
+pub(crate) async fn fido_types() -> io::Result<Vec<crate::HardwareKeyType>> {
+    match call(Request::FidoTypes).await? {
+        Response::FidoTypes(kinds) => Ok(kinds),
+        _ => Err(io::Error::other(
+            "Connect one FIDO2 security key and recheck, or select password protection.",
+        )),
+    }
+}
+
+pub async fn create_private_fido_key(
+    key: HardwareKeyRequest,
+    verify: bool,
+) -> io::Result<AgentKey> {
+    match call_timed(Request::CreateFido { key, verify }, FIDO_DEADLINE_SECS).await? {
+        Response::Created(key) => Ok(key),
         _ => Err(invalid()),
     }
 }
@@ -183,7 +249,10 @@ pub fn with_private_key_binding<E: From<io::Error> + std::fmt::Display>(
     Ok(())
 }
 
-pub(crate) struct Signer(Option<Exchange>);
+pub(crate) struct Signer {
+    exchange: Option<Exchange>,
+    deadline: u64,
+}
 
 pub(crate) async fn signer(
     identity: &DeviceKey,
@@ -208,7 +277,20 @@ pub(crate) async fn signer(
         host_key: proof.host_key().to_vec(),
         host_signature: proof.signature().to_vec(),
     };
-    Ok((public_key(&entry)?, Signer(Some(exchange))))
+    let public = public_key(&entry)?;
+    let deadline = match public.algorithm() {
+        russh::keys::Algorithm::SkEcdsaSha2NistP384 | russh::keys::Algorithm::SkEcdsaSha2NistP256 | russh::keys::Algorithm::SkEd25519 => {
+            FIDO_DEADLINE_SECS
+        }
+        _ => 8,
+    };
+    Ok((
+        public,
+        Signer {
+            exchange: Some(exchange),
+            deadline,
+        },
+    ))
 }
 
 impl russh::Signer for Signer {
@@ -220,8 +302,11 @@ impl russh::Signer for Signer {
         _: Option<HashAlg>,
         mut data: Vec<u8>,
     ) -> Result<Vec<u8>, Self::Error> {
-        let exchange = self.0.take().ok_or(russh::keys::Error::AgentFailure)?;
-        let reply = call(Request::Authenticate { exchange })
+        let exchange = self
+            .exchange
+            .take()
+            .ok_or(russh::keys::Error::AgentFailure)?;
+        let reply = call_timed(Request::Authenticate { exchange }, self.deadline)
             .await
             .map_err(russh::keys::Error::from)?;
         let Response::Signature(signature) = reply else {

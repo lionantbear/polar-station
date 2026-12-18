@@ -3,6 +3,10 @@ use crate::{HostDatabase, StoreError};
 use polar_station_inbox::{CodexCompletion, CodexCompletionCursor};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
+mod thread_binding;
+mod run_profile;
+pub use thread_binding::ThreadBinding;
+
 const COMPLETION_SELECT: &str =
     "SELECT payload_json FROM station_inbox_message WHERE record_kind='codex_completion'
                 AND (created_at_ms<?1 OR (created_at_ms=?1 AND (?2 IS NULL OR id<?2)))
@@ -276,19 +280,6 @@ impl SqliteCodexStore {
             .transpose()
     }
 
-    pub fn bindings(&self) -> Result<Vec<CodexBindingRow>, StoreError> {
-        self.database
-            .runtime()?
-            .read_blocking(|db| {
-                let mut q = db.prepare("SELECT * FROM station_binding_read ORDER BY id")?;
-                let rows = q.query_map([], decode_binding)?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-            })?
-            .into_iter()
-            .map(|r| self.presentation(r))
-            .collect()
-    }
-
     pub fn insert_submission(&self, row: CodexSubmissionRow) -> Result<bool, StoreError> {
         Ok(self
             .database
@@ -422,7 +413,7 @@ impl SqliteCodexStore {
         checkpoint: CodexCheckpointRow,
         notifications: Vec<CodexNotificationRow>,
     ) -> Result<(), StoreError> {
-        self.record_completion_with_inbox(checkpoint, notifications, None)
+        self.record_completion_with_inbox(checkpoint, notifications, None).map(|_| ())
     }
 
     pub fn record_completion_with_inbox(
@@ -430,7 +421,7 @@ impl SqliteCodexStore {
         checkpoint: CodexCheckpointRow,
         notifications: Vec<CodexNotificationRow>,
         completion: Option<CodexCompletion>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let inbox = completion
             .map(|record| {
                 record.validate()?;
@@ -441,17 +432,24 @@ impl SqliteCodexStore {
                 ))
             })
             .transpose()?;
-        self.database.runtime()?.write_blocking(move |db| {
+        let accepted=self.database.runtime()?.write_blocking(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some((id, created, payload)) = inbox {
-                tx.execute("INSERT INTO station_inbox_message(id,created_at_ms,payload_json,record_kind) VALUES (?1,?2,?3,'codex_completion') ON CONFLICT(id) DO NOTHING", params![id, created, payload])?;
+                let current:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM station_codex_binding WHERE id=?1 AND enabled=1 AND revision=?2)",
+                    params![checkpoint.binding_id, checkpoint.binding_revision],|r|r.get(0))?;
+                if !current {return Err(rusqlite::Error::QueryReturnedNoRows);}
+                let inserted=tx.execute("INSERT INTO station_inbox_message(id,created_at_ms,payload_json,record_kind) VALUES (?1,?2,?3,'codex_completion') ON CONFLICT(id) DO NOTHING", params![id, created, payload])?;
+                // Duplicate facts cannot replace a checkpoint or acquire a new
+                // destination after a routing change.
+                if inserted == 0 {return Ok(false);}
             }
             for row in notifications { insert_notification(&tx,&row)?; }
             tx.execute("INSERT INTO station_codex_checkpoint(binding_id,binding_revision,last_reconciled_turn,bound_at_ms,reconcile_status) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(binding_id) DO UPDATE SET binding_revision=excluded.binding_revision,last_reconciled_turn=excluded.last_reconciled_turn,bound_at_ms=excluded.bound_at_ms,reconcile_status=excluded.reconcile_status",
                 params![checkpoint.binding_id,checkpoint.binding_revision,checkpoint.last_reconciled_turn,checkpoint.bound_at_ms,checkpoint.reconcile_status])?;
-            tx.commit()
+            tx.commit()?;
+            Ok(true)
         })?;
-        Ok(())
+        Ok(accepted)
     }
 
     pub fn completion(&self, owner: &str, id: &str) -> Result<Option<CodexCompletion>, StoreError> {
@@ -482,10 +480,6 @@ impl SqliteCodexStore {
         endpoint: Option<&str>,
     ) -> Result<Vec<CodexCompletion>, StoreError> {
         self.completion_records(before, limit.clamp(1, 33) as i64, owner, endpoint)
-    }
-
-    pub fn retained_completions(&self, owner: &str) -> Result<Vec<CodexCompletion>, StoreError> {
-        self.completion_records(None, -1, owner, None)
     }
 
     fn completion_records(

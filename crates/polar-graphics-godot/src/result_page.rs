@@ -21,7 +21,7 @@ pub(super) struct PolarResultPage {
     mapping: Option<Arc<Mapping>>,
     digest: String,
     pending: Option<Arc<Mutex<Option<Ready>>>>,
-    base: Base<RefCounted>,
+    godot_base: Base<RefCounted>,
 }
 #[godot_api]
 impl PolarResultPage {

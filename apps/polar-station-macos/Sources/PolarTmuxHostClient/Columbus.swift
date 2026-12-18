@@ -21,7 +21,7 @@ public struct ColumbusHit: Decodable, Equatable, Sendable, Identifiable {
     public let keywords: [String]?
     public var id: Source { source }
     public var historyRow: AgentSessionCatalogRowV1 {
-        .init(terminals: nil, terminal_aliases: nil, metadata: nil, execution_target_id: host,
+        .init(live_terminals: nil, terminals: nil, terminal_aliases: nil, metadata: nil, execution_target_id: host,
               owner_host_id: source.owner, endpoint_id: source.endpoint,
               thread_id: source.thread, display_name: title, status: "history", loaded: false)
     }
@@ -82,6 +82,10 @@ public struct ColumbusTreeDraft: Codable, Equatable, Sendable {
     public var sequence: UInt64?
     public var targets: [ColumbusActiveTree]?
 }
+public struct ColumbusHistoryScope: Codable, Sendable, Hashable {
+    public let host, endpoint, harness: String
+}
+
 public struct ColumbusRequest: Encodable, Sendable, Equatable {
     let protocol_version = 1, api = "columbus_v1"
     public let request_id: String
@@ -111,12 +115,21 @@ public struct ColumbusRequest: Encodable, Sendable, Equatable {
         var draft: ColumbusTreeDraft?
         var base: ColumbusRevision?
         var revision: ColumbusRevision?
+        var ticket: UUID?
+        var selections: [ColumbusHistoryScope]?
+        var mode: String?
+        var step: UInt64?
         var before: Cursor?
     }
     let command: Search
     public init(query: String, offset: Int, kind: String = "search", sources: [ColumbusHit.Source]? = nil, target: String? = nil) {
         request_id = UUID().uuidString
         command = .init(kind: kind, query: query, offset: kind == "search" ? offset : nil, limit: kind == "search" ? 30 : nil, digest: nil, sources: sources, target: target)
+    }
+    public init(history: String, ticket: UUID? = nil, selections: [ColumbusHistoryScope]? = nil, mode: String? = nil, step: UInt64? = nil) {
+        request_id = UUID().uuidString
+        command = .init(kind: history, query: nil, offset: nil, limit: nil, digest: nil, sources: nil,
+                        ticket: ticket, selections: selections, mode: mode, step: step)
     }
     public init(continuing id: String, reviewed: Int) {
         request_id = UUID().uuidString
@@ -231,6 +244,10 @@ public struct ColumbusResponse: Decodable, Sendable, Equatable {
         public let before: ColumbusRequest.Cursor?
         public let kind: String
         public let ticket: UUID?
+        public let scopes, gaps: [ColumbusHistoryScope]?
+        public let step: UInt64?
+        public let done: Bool?
+        public let scanned, skipped: Int?
         public let size: Int?
         public let answer, digest, content: String?
         public let offset, next: Int?

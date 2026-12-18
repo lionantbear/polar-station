@@ -1416,6 +1416,34 @@ impl AdamAgentRunner {
         }
     }
 
+    /// Use an explicit Host-owned credential only for this compatible endpoint.
+    /// No proxy discovery, redirects or OAuth fallback for direct connections.
+    pub fn direct_api(config: AdamAgentConfig, token: Option<&str>) -> Result<Self, AdamBackendError> {
+        let AdamConnectionConfig::Llama(local) = &config.backend.connection else {
+            return Err(AdamBackendError::Auth("Expected compatible API".into()));
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = token {
+            let mut value = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| AdamBackendError::Auth("Invalid API key".into()))?;
+            value.set_sensitive(true);
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+        }
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(local.request_timeout_secs))
+            .build()
+            .map_err(|err| AdamBackendError::Transport(err.to_string()))?;
+        let connector: Arc<dyn AdamProviderConnector> = match local.transport {
+            LlamaTransport::OpenAiCompatibleResponses => Arc::new(OpenAiCompatibleResponsesConnector { config: local.clone(), http }),
+            LlamaTransport::OpenAiCompatibleChat => Arc::new(OpenAiCompatibleChatConnector { config: local.clone(), http }),
+            LlamaTransport::LlamacppSlots => return Err(AdamBackendError::Auth("Expected compatible API".into())),
+        };
+        Ok(Self::with_connector(config, connector))
+    }
+
     pub fn with_connector(
         config: AdamAgentConfig,
         connector: Arc<dyn AdamProviderConnector>,

@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod password_fido;
 mod route;
 use route::*;
 pub use route::{DohProvider, SshRouteKind};
@@ -50,7 +52,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 const RECEIPT_NAME: &str = "ownership.json";
 const RECOVERY_TRACE_NAME: &str = "recovery-trace.v1.json";
 const RECOVERY_TRACE_CAPACITY: usize = 100;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(35);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(crate::AgentSource::HANDSHAKE_SECS);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const LAN_CANDIDATE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_CONTROL_SOCKET_PATH_LEN: usize = 103;
@@ -260,9 +262,12 @@ impl std::error::Error for SshConnectionError {}
 #[derive(Clone)]
 pub struct SshConnectionManager {
     identity: Option<crate::DeviceKey>,
+    signing_claim: Option<Arc<AtomicBool>>,
     pinned_host_key: Option<Arc<str>>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     private_key_probe: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fido_probe: Option<crate::FidoIdentity>,
     #[cfg(unix)]
     jump_hosts: Arc<HashMap<String, ManagedJumpHost>>,
     inner: Arc<ManagerInner>,
@@ -291,6 +296,8 @@ pub struct SshConnectionStatusChange {
 static NEXT_TRANSPORT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ManagerInner {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    password_keys: password_fido::PasswordKeys,
     released_keys: StdMutex<HashSet<crate::DeviceKey>>,
     signing_gates: StdMutex<HashMap<String, Weak<Mutex<()>>>>,
     instance_id: u64,
@@ -573,12 +580,42 @@ struct OwnedReceipt {
 }
 
 impl SshConnectionManager {
+    // One claim per address race. Only a verified route may claim it. A failed
+    // signature must not cause another candidate to prompt again.
+    fn for_route_race(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.signing_claim = self.identity.as_ref().filter(|key| key.source.requires_station_ssh())
+            .map(|_| Arc::new(AtomicBool::new(false)));
+        scoped
+    }
+
+    fn claim_signature(&self) -> Result<(), SshConnectionError> {
+        if self.signing_claim.as_ref().is_some_and(|claimed| claimed.swap(true, Ordering::AcqRel)) {
+            return Err(path_failure("Another verified route was selected."));
+        }
+        Ok(())
+    }
+
     pub fn with_identity(&self, identity: Option<&crate::DeviceKey>) -> Self {
-        Self { identity: identity.cloned(), ..self.clone() }
+        Self {
+            identity: identity.cloned(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            private_key_probe: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            fido_probe: None,
+            signing_claim: None,
+            ..self.clone()
+        }
     }
 
     /// Admission allows an attempt. The agent still authorizes each signature.
     pub fn waiting_for_key(&self, key: &crate::DeviceKey) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.private_key_probe && self.fido_probe.as_ref().is_some_and(|f|f.identity()==*key) {return false;}
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(waiting) = self.inner.password_keys.waiting(key) {
+            return waiting;
+        }
         #[cfg(target_os = "macos")]
         if key.source.requires_station_ssh() {
             return key.wait_for_unlock && !crate::hardware_key::macos_private::is_unlocked(key);
@@ -669,9 +706,14 @@ impl SshConnectionManager {
             pinned_host_key: None,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             private_key_probe: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            fido_probe: None,
+            signing_claim: None,
             #[cfg(unix)]
             jump_hosts: Arc::default(),
             inner: Arc::new(ManagerInner {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                password_keys: Default::default(),
                 released_keys: StdMutex::default(),
                 signing_gates: StdMutex::new(HashMap::new()),
                 instance_id: NEXT_TRANSPORT_OWNER_ID.fetch_add(1, Ordering::Relaxed),
@@ -1146,8 +1188,16 @@ impl SshConnectionManager {
         }
         if self.pinned_host_key.is_some() || profile.selection() == RouteSelection::PreferRank {
             // The supervisor keeps higher-ranked attempts alive after this consumer returns.
+            #[cfg(not(unix))]
+            let extra = Duration::ZERO;
+            #[cfg(unix)]
+            let extra = if self.pinned_host_key.is_some() {
+                self.identity.as_ref().map(|k| k.source.signing_allowance()).unwrap_or_default()
+                    + profile.addresses().iter().filter_map(|route| route.jump_host_id.as_deref())
+                        .map(|id| self.jump_budget(id)).max().unwrap_or_default()
+            } else { Duration::ZERO };
             tokio::time::timeout(
-                STARTUP_TIMEOUT,
+                STARTUP_TIMEOUT + extra,
                 self.wait_for_connected_after_routed(target_id, destination, profile, None),
             )
             .await
@@ -1709,6 +1759,8 @@ impl SshConnectionManager {
     /// Stop demand before dropping the async runtime; no user Session is killed.
     pub async fn shutdown(&self) {
         self.inner.stopping.store(true, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.inner.password_keys.revoke_all();
         let mut targets: HashSet<_> = self
             .inner
             .supervisors
@@ -2505,13 +2557,16 @@ pub fn platform_ssh_runtime_root() -> PathBuf {
     }
 }
 
-fn validate_target(target_id: &str, destination: &str) -> Result<(), SshConnectionError> {
-    let id_is_valid = !target_id.is_empty()
+fn valid_target_id(target_id: &str) -> bool {
+    !target_id.is_empty()
         && target_id.len() <= 64
         && target_id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    if !id_is_valid || !crate::is_canonical_ssh_destination(destination) {
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn validate_target(target_id: &str, destination: &str) -> Result<(), SshConnectionError> {
+    if !valid_target_id(target_id) || !crate::is_canonical_ssh_destination(destination) {
         return Err(SshConnectionError::new(
             SshConnectionErrorCode::InvalidTarget,
             "the configured SSH target is invalid",

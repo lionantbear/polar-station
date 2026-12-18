@@ -4,8 +4,8 @@ use super::codex_endpoint::{CodexEndpoint, EndpointEvent, RpcFailure};
 use super::imessage_sender::now_ms;
 use super::session_registry::SessionRegistry;
 use polar_inhouse_backend_codex::client::AppServerEvent;
-use polar_station_settings::{CodexControlModeV1, CodexControlSettingsV1, SettingsRepository};
-use polar_station_store_sqlite::{CodexBindingRow, SqliteCodexStore};
+use polar_station_settings::{CodexControlModeV1, CodexControlSettingsV1};
+use polar_station_store_sqlite::{CodexBindingRow, SettingsRepository, SqliteCodexStore, ThreadBinding};
 use polar_station_protocol::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -15,6 +15,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 pub(super) struct EndpointConnection {
+    pub joined: std::collections::BTreeSet<String>,
     pub generation: u64,
     pub settings: polar_station_settings::CodexEndpointSettingsV1,
     pub client: Arc<CodexEndpoint>,
@@ -45,7 +46,9 @@ pub struct CodexControlService {
     pub(super) observations: std::sync::Mutex<BTreeMap<String, Observation>>,
     pub(super) endpoints: Mutex<BTreeMap<String, EndpointConnection>>,
     pub(super) inventories: Mutex<BTreeMap<String, u64>>,
-    pub(super) pending_history: std::sync::Mutex<BTreeMap<String, Arc<CodexEndpoint>>>,
+    // Binding -> endpoint identity and generation. Queued reconciliation
+    // must never pin a retired client or its SSH transport.
+    pub(super) pending_history: std::sync::Mutex<BTreeMap<String, (String, u64)>>,
     pub(super) next_generation: AtomicU64,
     pub(super) connection_attempts: super::codex_connections::ConnectionAttempts,
     pub(super) events: mpsc::Sender<EndpointEvent>,
@@ -119,7 +122,7 @@ impl CodexControlService {
             events,
         });
         let weak = Arc::downgrade(&service);
-        let mut changes = service.publisher.subscribe_work();
+        let mut changes = service.publisher.subscribe_observer();
         let mut session_events = service.sessions.subscribe();
         tokio::spawn(async move {
             let mut retry_at = None;
@@ -148,11 +151,12 @@ impl CodexControlService {
                                 service.recover_pending_history().await;
                                 retry_needed = service.needs_recovery().await;
                             }
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            Ok(HostChange::Configuration { kind, revision }) => {
+                                tracing::debug!(?kind, revision, "Reconciling Codex configuration");
                                 service.reconnect().await;
                                 retry_needed = service.needs_recovery().await;
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            Err(_) => break,
                         }
                     }
                     event = session_events.recv() => {
@@ -216,7 +220,19 @@ impl CodexControlService {
         } else if request.owner_host_id != self.owner {
             Err("owner_mismatch")
         } else {
-            Box::pin(self.command(principal, may_configure, request.command)).await
+            // History is also called from the Session editor. Keep its futures
+            // separate from the general command dispatcher on the IPC stack.
+            match &request.command {
+                CodexCommandV1::UpgradeHistory { endpoint_id, thread_id, expected_revision } => {
+                    if may_configure {
+                        Box::pin(self.upgrade_history(endpoint_id, thread_id, expected_revision)).await
+                    } else { Err("scope_denied") }
+                }
+                CodexCommandV1::ReadHistoryDetail { endpoint_id, thread_id }
+                | CodexCommandV1::ReadThread { endpoint_id, thread_id, .. } =>
+                    Box::pin(self.read_thread_details(endpoint_id, thread_id, &request.command)).await,
+                _ => Box::pin(self.command(principal, may_configure, request.command)).await,
+            }
         };
         valid_response(CodexResponseEnvelopeV1 {
             protocol_version: PROTOCOL_VERSION,
@@ -225,6 +241,28 @@ impl CodexControlService {
             owner_host_id: self.owner.clone(),
             result: result.unwrap_or_else(|code| CodexResultV1::Error { code: code.into() }),
         })
+    }
+
+    async fn read_thread_details(
+        &self, endpoint: &str, id: &str, command: &CodexCommandV1,
+    ) -> ControlResult<CodexResultV1> {
+        let client = self.endpoint(endpoint).await?;
+        let value = client.thread_metadata(id).await.map_err(RpcFailure::code)?;
+        if value["thread"]["id"].as_str() != Some(id) { return Err("thread_mismatch"); }
+        let thread = super::codex_session::history_thread(&value["thread"]);
+        if let CodexCommandV1::ReadThread { file_reference, .. } = command {
+            let resolved_file_reference = if let Some(fragment) = file_reference {
+                super::codex_file_references::lookup(&client, &value["thread"], fragment).await?
+            } else { None };
+            return Ok(CodexResultV1::Thread { thread, resolved_file_reference });
+        }
+        if thread.history_mode.as_deref() == Some("legacy") {
+            // Legacy turns/list replays the entire rollout even with limit=1.
+            return self.legacy_detail(endpoint, &client, thread).await
+                .map(|detail| CodexResultV1::HistoryDetail { detail });
+        }
+        let turns = client.request("thread/turns/list", json!({"threadId":id,"limit":1,"sortDirection":"desc","itemsView":"summary"})).await.map_err(RpcFailure::code)?;
+        Ok(CodexResultV1::HistoryDetail { detail: super::codex_session::history_detail(thread, &turns["data"][0]) })
     }
 
     async fn command(
@@ -302,6 +340,10 @@ impl CodexControlService {
                     .await.map_err(|_| "codex_handshake_timeout")??;
                 return Ok(CodexResultV1::EndpointReady);
             }
+            CodexCommandV1::ReadRunProfiles { endpoint_id, model_provider, cwd, thread_id } => {
+                let profiles = self.list_profiles(endpoint_id, model_provider, cwd, thread_id.as_deref()).await?;
+                return Ok(CodexResultV1::RunProfiles { profiles });
+            }
             CodexCommandV1::ReadRunCatalog { endpoint_id, model_provider } => {
                 let client = self.endpoint(endpoint_id).await?;
                 let catalog = self.run_catalog(endpoint_id, &client, model_provider.as_deref()).await?;
@@ -338,21 +380,6 @@ impl CodexControlService {
                 let revision = crate::services::inbox_overview::group_digest(&("conversation", &self.owner, endpoint_id, thread_id));
                 let page = self.read_conversation_page(endpoint_id, thread_id, revision, before.clone()).await?;
                 return Ok(CodexResultV1::ThreadPage { page });
-            }
-            CodexCommandV1::ReadThread { endpoint_id, thread_id, .. }
-            | CodexCommandV1::ReadHistoryDetail { endpoint_id, thread_id } => {
-                let client = self.endpoint(endpoint_id).await?;
-                let value = client.request("thread/read", json!({"threadId":thread_id,"includeTurns":false})).await.map_err(RpcFailure::code)?;
-                if value["thread"]["id"].as_str() != Some(thread_id.as_str()) { return Err("thread_mismatch"); }
-                let thread = super::codex_session::history_thread(&value["thread"]);
-                if let CodexCommandV1::ReadThread { file_reference, .. } = &command {
-                    let resolved_file_reference = if let Some(fragment) = file_reference {
-                        super::codex_file_references::lookup(&client, &value["thread"], fragment).await?
-                    } else { None };
-                    return Ok(CodexResultV1::Thread { thread, resolved_file_reference });
-                }
-                let turns = client.request("thread/turns/list", json!({"threadId":thread_id,"limit":1,"sortDirection":"desc","itemsView":"summary"})).await.map_err(RpcFailure::code)?;
-                return Ok(CodexResultV1::HistoryDetail { detail: super::codex_session::history_detail(thread, &turns["data"][0]) });
             }
             CodexCommandV1::ListHistory { endpoint_id, cursor, search_term, archived, include_subagents } => {
                 let client = self.endpoint(endpoint_id).await?;
@@ -408,6 +435,18 @@ impl CodexControlService {
                 return Ok(CodexResultV1::History { threads,
                     next_cursor: value["nextCursor"].as_str().filter(|cursor| !cursor.is_empty())
                         .map(|cursor| if legacy_sort { format!("{LEGACY_CURSOR}{cursor}") } else { cursor.to_owned() }) });
+            }
+            CodexCommandV1::GetSessionBindings { target_id, session_id, managed_reference, thread_id } => {
+                let selected = self.session_bindings(target_id, session_id, managed_reference.as_deref(), thread_id.as_deref()).await?;
+                let states = self.states.read().await;
+                let mut bindings = Vec::with_capacity(selected.len());
+                for binding in selected {
+                    let mut state = states.get(&binding.binding_id)
+                        .filter(|s| s.binding == binding).ok_or("binding_conflict")?.clone();
+                    state.final_answer = None;
+                    bindings.push(state);
+                }
+                return Ok(CodexResultV1::Bindings { bindings });
             }
             CodexCommandV1::GetBindings => {
                 let states: Vec<_> = self.states.read().await.values().cloned().collect();
@@ -468,8 +507,13 @@ impl CodexControlService {
                     if matching.next().is_some() { return Err("terminal_ambiguous"); }
                     current
                 };
-                let digest = Sha256::digest(serde_json::to_vec(&(&self.owner, endpoint_id, thread_id)).map_err(|_| "invalid_thread")?);
-                let binding = state.or_else(|| self.binding_row(&format!("codex-{digest:x}")).ok().and_then(|row| binding_from_row(row).ok()).map(disconnected));
+                let binding = match state {
+                    Some(current) => Some(current),
+                    None => self.ledger.active_thread_binding(&self.owner, endpoint_id, thread_id)
+                        .map_err(|_| "ledger_unavailable")?
+                        .map(|(id, revision)| self.checked_thread_row(&id, revision))
+                        .transpose()?.map(binding_from_row).transpose()?.map(disconnected),
+                };
                 return Ok(CodexResultV1::Binding { binding });
             }
             CodexCommandV1::GetBinding { binding_id } => {
@@ -580,10 +624,12 @@ impl CodexControlService {
                 let topology=self.settings.load_message_connectors().map_err(|_|"settings_unavailable")?;
                 if topology.disabled_monitors.contains(&endpoint_id) { return Err("monitor_disabled"); }
                 let client=self.endpoint(&endpoint_id).await?;
-                if options.model_provider.is_some() || options.model.is_some() {
+                if options.profile_name.is_none() && (options.model_provider.is_some() || options.model.is_some()) {
                     self.check_run_model(&endpoint_id, &client, options.model_provider.as_deref(), options.model.as_deref()).await?;
                 }
+                let profile = self.launch_profile(&endpoint_id, &client, working_directory.as_deref(), &options).await?;
                 let mut params=json!({"cwd":working_directory,"ephemeral":false});
+                if let Some(s) = &profile { s.apply(&mut params); }
                 if let Some(provider) = &options.model_provider { params["modelProvider"] = json!(provider); }
                 apply_run_overrides(&mut params, &options);
                 if yolo {
@@ -593,6 +639,10 @@ impl CodexControlService {
                 let value=client.request_session_open("thread/start",params).await.map_err(RpcFailure::code)?;
                 let thread=value.pointer("/thread/id").and_then(Value::as_str).ok_or("invalid_thread_response")?;
                 super::control_center_service::attempt::checkpoint("registering the Codex conversation",None,Some(&endpoint_id),Some(thread),None)?;
+                if let Some(s) = &profile {
+                    s.verify(&value)?;
+                    self.store_profile(&endpoint_id,thread,s)?;
+                }
                 let id=self.observe_loaded_thread(&endpoint_id,thread,None).await?;
                 if let Some(state) = self.states.write().await.get_mut(&id) {
                     state.metadata.observed_permission = effective_status_permission(&value).map(str::to_owned);
@@ -618,8 +668,21 @@ impl CodexControlService {
                 if topology.disabled_monitors.contains(&endpoint_id) { return Err("monitor_disabled"); }
                 // Observe first only after the original app server proves the exact ID.
                 // A failed thread/resume must never manufacture a fresh Thread.
+                // Reject ambiguous legacy releases before any upstream mutation.
+                // Fork creates a different identity and cannot enable its source.
+                let released = if options.fork {
+                    None
+                } else {
+                    match self.ledger.thread_binding(&self.owner, &endpoint_id, &thread_id)
+                        .map_err(|_| "ledger_unavailable")? {
+                        Some(ThreadBinding::Ambiguous) => return Err("binding_conflict"),
+                        Some(ThreadBinding::Released { revision: i64::MAX, .. }) => return Err("revision_exhausted"),
+                        Some(row @ ThreadBinding::Released { .. }) => Some(row),
+                        _ => None,
+                    }
+                };
                 let client = self.endpoint(&endpoint_id).await?;
-                if options.fork {
+                if options.fork && options.profile_name.is_none() {
                     self.check_run_model(&endpoint_id, &client, options.model_provider.as_deref(), options.model.as_deref()).await?;
                 }
                 if !options.fork && (options.model_provider.is_some() || options.model.is_some()) {
@@ -637,7 +700,23 @@ impl CodexControlService {
                         self.check_run_model(&endpoint_id, &client, Some(provider), Some(model)).await?;
                     }
                 }
+                let mut prepared = None;
+                let mut profile = if options.fork && options.profile_name.is_some() {
+                    let original=client.thread_metadata(&thread_id).await.map_err(RpcFailure::code)?;
+                    if original.pointer("/thread/id").and_then(Value::as_str)!=Some(thread_id.as_str()){return Err("thread_mismatch");}
+                    self.launch_profile(&endpoint_id,&client,original.pointer("/thread/cwd").and_then(Value::as_str),&options).await?
+                } else if options.fork {
+                    None
+                } else {
+                    if options.profile_name.is_some(){return Err("resume_provider_mismatch");}
+                    prepared = self.resume_profile(&endpoint_id,&client,&thread_id).await?;
+                    prepared.as_ref().map(|p| p.snapshot.clone())
+                };
                 let mut params = json!({"threadId":thread_id,"excludeTurns":true});
+                if let Some(s) = &mut profile {
+                    s.overrides(&options)?;
+                    if prepared.as_ref().is_none_or(|p| p.cold) { s.apply(&mut params); }
+                }
                 if options.fork { params["modelProvider"] = json!(options.model_provider); }
                 apply_run_overrides(&mut params, &options);
                 if yolo {
@@ -690,7 +769,17 @@ impl CodexControlService {
                         value["reasoningEffort"] = json!(effort);
                     }
                 }
-                self.enable_original_thread(&endpoint_id, &opened).await?;
+                if let Some(s)=profile {
+                    s.verify(&value)?;
+                    self.store_profile(&endpoint_id,&opened,&s)?;
+                }
+                drop(prepared);
+                if let Some(previous) = released {
+                    if !self.ledger.transition_thread_binding(&self.owner, &endpoint_id, &opened, previous)
+                        .map_err(|_| "ledger_unavailable")? {
+                        return Err("binding_conflict");
+                    }
+                }
                 let id = self.observe_loaded_thread(&endpoint_id, &opened, None).await?;
                 // The verified resume reply is the join evidence. Do not issue a
                 // second resume (a second writer operation) for the same Thread.
@@ -730,13 +819,7 @@ impl CodexControlService {
                 endpoint_id,
                 thread_id,
             } => {
-                if !self
-                    .sessions
-                    .snapshot()
-                    .await
-                    .sessions
-                    .iter()
-                    .any(|s| s.key == session)
+                if self.sessions.session_lifecycle(&session).await.is_none()
                 {
                     return Err("session_not_found");
                 }
@@ -751,13 +834,19 @@ impl CodexControlService {
                 }
                 drop(config);
                 let client = self.endpoint(&endpoint_id).await?;
-                if !loaded(&client).await?.contains(&thread_id) {
+                let joined = self.observing(&endpoint_id, &thread_id, &client).await;
+                if !joined && !Self::is_loaded(&client, &thread_id).await? {
                     return Err("thread_not_loaded");
                 }
                 let id = self
                     .observe_loaded_thread(&endpoint_id, &thread_id, None)
                     .await?;
-                let revision = self.persist_binding(&id)?.revision;
+                self.ensure_observation(&id, &client, true).await?;
+                let binding = self.persist_binding(&id)?;
+                if binding.session_key == "null" {
+                    self.anchor_first_view(&binding, &client).await?;
+                }
+                let revision = binding.revision;
                 if !self
                     .ledger
                     .observe_session(
@@ -770,7 +859,6 @@ impl CodexControlService {
                     return Err("binding_conflict");
                 }
                 self.reload_association(&id).await?;
-                self.join(&id, false).await?;
                 Ok(CodexResultV1::Binding {
                     binding: self.states.read().await.get(&id).cloned(),
                 })
@@ -798,23 +886,8 @@ impl CodexControlService {
                     return Err("codex_task_active");
                 }
                 let client = self.endpoint(&state.binding.endpoint_id).await?;
-                let reply = client.request("thread/unsubscribe", json!({"threadId":state.binding.thread_id})).await.map_err(RpcFailure::code)?;
-                if !matches!(reply["status"].as_str(), Some("unsubscribed" | "notLoaded" | "notSubscribed")) {
-                    return Err("unsubscribe_unconfirmed");
-                }
-                // This existing durable flag suppresses recovery/discovery after
-                // explicit exit. It does not archive or delete the original.
-                for mut row in self.ledger.bindings().map_err(|_| "ledger_unavailable")? {
-                    if row.owner_host_id != state.binding.owner_host_id || row.endpoint_id != state.binding.endpoint_id || row.thread_id != state.binding.thread_id || !row.enabled { continue; }
-                    let previous = row.revision;
-                    row.enabled = false;
-                    row.revision = row.revision.checked_add(1).ok_or("revision_exhausted")?;
-                    if !self.ledger.save_binding(previous, row).map_err(|_| "ledger_unavailable")? { return Err("binding_conflict"); }
-                }
-                self.states.write().await.retain(|_, s| s.binding.owner_host_id != state.binding.owner_host_id
-                    || s.binding.endpoint_id != state.binding.endpoint_id || s.binding.thread_id != state.binding.thread_id);
-                self.publisher.publish(ApplicationStateApiV1::CodexV1);
-                if loaded(&client).await?.contains(&state.binding.thread_id) { return Err("thread_release_pending"); }
+                self.release_idle_binding(&client, &state).await?;
+                if Self::is_loaded(&client, &state.binding.thread_id).await? { return Err("thread_release_pending"); }
                 Ok(CodexResultV1::Binding { binding: None })
             }
             CodexCommandV1::Unbind {
@@ -923,6 +996,29 @@ impl CodexControlService {
         Ok(CodexResultV1::Settings { settings: saved })
     }
 
+    /// Only a never-bound thread gets a derived ID. Existing databases may
+    /// contain earlier IDs, including an intentional release under one of them.
+    pub(super) fn stored_thread(&self, endpoint: &str, thread: &str) -> ControlResult<Option<CodexBindingRow>> {
+        match self.ledger.thread_binding(&self.owner, endpoint, thread).map_err(|_| "ledger_unavailable")? {
+            Some(ThreadBinding::Active { id, revision }) => self.checked_thread_row(&id, revision).map(Some),
+            Some(ThreadBinding::Released { .. } | ThreadBinding::Ambiguous) => Err("thread_released"),
+            None => Ok(None),
+        }
+    }
+
+    fn checked_thread_row(&self, id: &str, revision: i64) -> ControlResult<CodexBindingRow> {
+        let row = self.binding_row(id)?;
+        if row.revision != revision { return Err("binding_conflict"); }
+        Ok(row)
+    }
+
+    pub(super) fn new_binding_id(&self, endpoint: &str, thread: &str) -> ControlResult<String> {
+        let digest = Sha256::digest(
+            serde_json::to_vec(&(&self.owner, endpoint, thread)).map_err(|_| "invalid_thread")?,
+        );
+        Ok(format!("codex-{digest:x}"))
+    }
+
     pub(super) fn binding_row(&self, id: &str) -> ControlResult<CodexBindingRow> {
         self.ledger
             .binding(id)
@@ -933,11 +1029,19 @@ impl CodexControlService {
     }
 
     pub(super) fn persist_binding(&self, id: &str) -> ControlResult<CodexBindingRow> {
-        let row = self.binding_row(id)?;
-        if self.ledger.binding(id).map_err(|_| "ledger_unavailable")?.is_none()
-            && !self.ledger.save_binding(0, row.clone()).map_err(|_| "ledger_unavailable")? {
-            return Err("binding_conflict");
-        }
+        let row = match self.ledger.binding(id).map_err(|_| "ledger_unavailable")? {
+            Some(row) if row.enabled && row.owner_host_id == self.owner => row,
+            Some(_) => return Err("binding_not_found"),
+            None => {
+                let observed = self.observations.lock().unwrap().get(id)
+                    .filter(|o| o.row.enabled && o.row.owner_host_id == self.owner)
+                    .map(|o| o.row.clone()).ok_or("binding_not_found")?;
+                if !self.ledger.save_binding(0, observed.clone()).map_err(|_| "ledger_unavailable")? {
+                    return Err("binding_conflict");
+                }
+                observed
+            }
+        };
         self.observations.lock().unwrap().remove(id);
         Ok(row)
     }
@@ -971,7 +1075,64 @@ impl CodexControlService {
             .binding
             .clone();
         let client = self.endpoint(&binding.endpoint_id).await?;
-        if !allow_resume && !loaded(&client).await?.contains(&binding.thread_id) {
+        if allow_resume { return self.join_loaded(id, &client).await; }
+        self.ensure_observation(id, &client, false).await
+    }
+
+    async fn observing(&self, endpoint: &str, thread: &str, client: &Arc<CodexEndpoint>) -> bool {
+        self.endpoints.lock().await.get(endpoint).is_some_and(|entry|
+            Arc::ptr_eq(client, &entry.client) && client.connected() && entry.joined.contains(thread))
+    }
+
+    // Caller holds the binding mutation lock and has confirmed idle state.
+    pub(super) async fn release_idle_binding(&self, client: &Arc<CodexEndpoint>, state: &CodexStateV1) -> ControlResult<()> {
+        let revision = i64::try_from(state.binding.revision).map_err(|_| "invalid_revision")?;
+        if revision == i64::MAX { return Err("revision_exhausted"); }
+        self.unsubscribe_original(client, &state.binding.thread_id).await?;
+        // This existing durable flag suppresses recovery/discovery after
+        // explicit exit. It does not archive or delete the original.
+        if !self.ledger.transition_thread_binding(
+            &self.owner, &state.binding.endpoint_id, &state.binding.thread_id,
+            ThreadBinding::Active { id: state.binding.binding_id.clone(), revision },
+        ).map_err(|_| "ledger_unavailable")? {
+            return Err("binding_conflict");
+        }
+        self.states.write().await.remove(&state.binding.binding_id);
+        self.publisher.publish(ApplicationStateApiV1::CodexV1);
+        if let Some(entry) = self.endpoints.lock().await.get_mut(&state.binding.endpoint_id)
+            .filter(|e| Arc::ptr_eq(client, &e.client)) {
+            entry.joined.remove(&state.binding.thread_id);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn unsubscribe_original(&self, client: &CodexEndpoint, thread: &str) -> ControlResult<()> {
+        let reply = client.request("thread/unsubscribe", json!({"threadId":thread})).await.map_err(RpcFailure::code)?;
+        match reply["status"].as_str() {
+            Some("unsubscribed" | "notLoaded" | "notSubscribed") => Ok(()),
+            _ => Err("unsubscribe_unconfirmed"),
+        }
+    }
+
+    pub(super) async fn is_loaded(client: &CodexEndpoint, thread: &str) -> ControlResult<bool> {
+        let response = client.thread_metadata(thread).await.map_err(RpcFailure::code)?;
+        if response["thread"]["id"].as_str() != Some(thread) { return Err("thread_mismatch"); }
+        match response["thread"]["status"]["type"].as_str() {
+            Some("notLoaded") => Ok(false),
+            Some("idle" | "active" | "systemError") => Ok(true),
+            _ => Err("invalid_codex_response"),
+        }
+    }
+
+    pub(super) async fn ensure_observation(&self, id: &str, client: &Arc<CodexEndpoint>, known_loaded: bool) -> ControlResult<()> {
+        let _gate = self.connection_attempts.gate(super::codex_connections::ConnectionKey::Observation(id.into())).await.lock_owned().await;
+        let binding = self.binding_row(id)?;
+        if !binding.enabled { return Err("thread_released"); }
+        if self.observing(&binding.endpoint_id, &binding.thread_id, client).await
+            && self.states.read().await.get(id).is_some_and(|s| s.connection == CodexConnectionStateV1::Connected) {
+            return Ok(());
+        }
+        if !known_loaded && !Self::is_loaded(client, &binding.thread_id).await? {
             if let Some(state) = self.states.write().await.get_mut(id) {
                 mark_disconnected(state, "thread_not_loaded");
                 state.connection = CodexConnectionStateV1::Stale;
@@ -979,12 +1140,12 @@ impl CodexControlService {
             }
             return Err("thread_not_loaded");
         }
-        self.join_loaded(id, &client).await
+        self.join_loaded(id, client).await
     }
 
     pub(super) async fn join_loaded(&self, id: &str, client: &Arc<CodexEndpoint>) -> ControlResult<()> {
         let binding = self.binding_row(id)?;
-        let value = Self::resume_original_thread(client, &binding.thread_id).await?;
+        let value = self.resume_original_thread(&binding.endpoint_id,client, &binding.thread_id).await?;
         let current = self.binding_row(id)?;
         if !current.enabled || current.revision != binding.revision { return Err("binding_conflict"); }
         if self.endpoints.lock().await.get(&binding.endpoint_id).is_none_or(|endpoint|!Arc::ptr_eq(client,&endpoint.client)) {
@@ -993,8 +1154,20 @@ impl CodexControlService {
         self.finish_join(id, client, value).await
     }
 
-    pub(super) async fn resume_original_thread(client: &CodexEndpoint, thread: &str) -> ControlResult<Value> {
-        let value = client.request("thread/resume", json!({"threadId":thread,"excludeTurns":true})).await.map_err(RpcFailure::code)?;
+    pub(super) async fn resume_original_thread(&self, endpoint:&str, client: &CodexEndpoint, thread: &str) -> ControlResult<Value> {
+        let value = if let Some(s)=self.resume_profile(endpoint,client,thread).await? {
+            let mut params=json!({"threadId":thread,"excludeTurns":true});
+            if s.cold { s.snapshot.apply(&mut params); }
+            let response=client.request_session_open("thread/resume",params).await.map_err(RpcFailure::code)?;
+            if response.pointer("/thread/id").and_then(Value::as_str) != Some(thread) {
+                return Err("thread_mismatch");
+            }
+            s.snapshot.verify(&response)?;
+            if s.cold {
+                self.store_profile(endpoint, thread, &s.snapshot)?;
+            }
+            response
+        }else{client.observe_thread(thread).await.map_err(RpcFailure::code)?};
         if value.pointer("/thread/id").and_then(Value::as_str) != Some(thread) { return Err("thread_mismatch"); }
         Ok(value)
     }
@@ -1002,15 +1175,19 @@ impl CodexControlService {
     async fn finish_join(&self, id: &str, client: &Arc<CodexEndpoint>, value: Value) -> ControlResult<()> {
         let started = self.observations.lock().unwrap().get(id).is_some_and(|o| o.started);
         let binding = self.persist_binding(id)?;
-        if started { self.anchor_empty_history(&binding)?; }
+        let cold = !started && binding.session_key == "null" &&
+            self.ledger.checkpoint(id).map_err(|_| "ledger_unavailable")?.is_none();
+        if started || cold { self.anchor_empty_history(&binding)?; }
         self.apply_join_metadata(id, &value).await?;
-        let generation = self.endpoints.lock().await.get(&binding.endpoint_id).map(|entry| entry.generation);
-        if let (Some(generation), Some(store)) = (generation, self.columbus.get()) {
-            if let Some(doc) = self.columbus_document(&binding.endpoint_id, &binding.thread_id).await {
-                store.backfill(client.clone(), generation, doc);
-            }
+        let mut endpoints = self.endpoints.lock().await;
+        let connection = endpoints.get_mut(&binding.endpoint_id)
+            .filter(|current| Arc::ptr_eq(client, &current.client))
+            .ok_or("endpoint_changed")?;
+        connection.joined.insert(binding.thread_id);
+        if !cold {
+            self.pending_history.lock().unwrap()
+                .insert(id.into(), (binding.endpoint_id, connection.generation));
         }
-        self.pending_history.lock().unwrap().insert(id.into(), client.clone());
         Ok(())
     }
 
@@ -1126,15 +1303,28 @@ impl CodexControlService {
         // Completion admission observes the same binding/configuration boundary
         // as submission and rebind. RPC responses use the independent client lane.
         let _operation = self.operations.lock().await;
-        if self
-            .endpoints
-            .lock()
-            .await
-            .get(&event.endpoint_id)
-            .is_none_or(|e| e.generation != event.generation)
         {
-            return false;
+            use codex_app_server_protocol::{ServerNotification, ThreadStatus};
+            let mut endpoints = self.endpoints.lock().await;
+            let Some(current) = endpoints.get_mut(&event.endpoint_id)
+                .filter(|entry| entry.generation == event.generation) else { return false };
+            // An unloaded thread can return on this very same connection. Forget
+            // membership even when there are no views, before status coalescing.
+            if let AppServerEvent::ServerNotification(notification) = &event.event {
+                match notification.as_ref() {
+                    ServerNotification::ThreadClosed(n) => {
+                        current.joined.remove(&n.thread_id);
+                        let _ = self.conversation_changes.send((event.endpoint_id.clone(), n.thread_id.clone()));
+                    }
+                    ServerNotification::ThreadStatusChanged(n) if matches!(n.status, ThreadStatus::NotLoaded) => {
+                        current.joined.remove(&n.thread_id);
+                        let _ = self.conversation_changes.send((event.endpoint_id.clone(), n.thread_id.clone()));
+                    }
+                    _ => {}
+                }
+            }
         }
+        let mut late_load = None;
         // Repeated connected status is a no-op, including permissions. Check
         // after the generation/operation fences but before settings I/O. Changed
         // facts and completion admission still validate current durable settings.
@@ -1145,11 +1335,14 @@ impl CodexControlService {
                     let mut matching = states.values().filter(|state| state.binding.endpoint_id == event.endpoint_id &&
                         state.binding.thread_id == status.thread_id).peekable();
                     if matching.peek().is_none() {
-                        drop(states);
-                        self.publisher.publish(ApplicationStateApiV1::CodexV1);
-                        return false;
-                    }
-                    if matching.all(|state| {
+                        use codex_app_server_protocol::ThreadStatus;
+                        if !matches!(status.status, ThreadStatus::Idle | ThreadStatus::Active { .. }) {
+                            drop(states);
+                            self.publisher.publish(ApplicationStateApiV1::CodexV1);
+                            return false;
+                        }
+                        late_load = Some(status.thread_id.as_str());
+                    } else if matching.all(|state| {
                         if state.connection != CodexConnectionStateV1::Connected { return false; }
                         let mut next = state.clone();
                         apply_status(&mut next, &value);
@@ -1166,6 +1359,18 @@ impl CodexControlService {
         {
             return false;
         }
+        // A CLI can resume after this connection's inventory, emitting only a
+        // global status. Confirm that exact thread is still loaded before joining.
+        if let Some(thread) = late_load {
+            let client = self.endpoints.lock().await.get(&event.endpoint_id)
+                .filter(|entry| entry.generation == event.generation)
+                .map(|entry| entry.client.clone());
+            let Some(client) = client else { return false };
+            let discovered = matches!(Self::is_loaded(&client, thread).await, Ok(true))
+                && self.subscribe_discovered_thread(&event.endpoint_id, thread, &client).await.is_ok();
+            self.publisher.publish(ApplicationStateApiV1::CodexV1);
+            return discovered;
+        }
         let value = match event.event {
             AppServerEvent::ServerNotification(n) => serde_json::to_value(n).ok(),
             AppServerEvent::ServerRequest(r) => serde_json::to_value(r).ok(),
@@ -1173,6 +1378,9 @@ impl CodexControlService {
             | AppServerEvent::ThreadStreamDisconnected(_)
             | AppServerEvent::ThreadStreamReconnected(_) => return false,
             AppServerEvent::Disconnected { .. } | AppServerEvent::Lagged { .. } => {
+                if let Some(store) = self.columbus.get() {
+                    store.mark_endpoint_gap(&self.owner, &event.endpoint_id);
+                }
                 self.endpoints.lock().await.remove(&event.endpoint_id);
                 for state in self
                     .states
@@ -1202,8 +1410,12 @@ impl CodexControlService {
         if method == "item/completed" && params["item"]["type"] == "userMessage" {
             if let Some(store) = self.columbus.get() {
                 if let Some(doc) = self.columbus_document(&event.endpoint_id, thread_id).await {
-                    if let Err(error) = store.collect_item(doc, params).await {
-                        tracing::warn!(%error, "Columbus could not persist completed user input");
+                    use super::columbus::Admission;
+                    match store.collect_item(doc, params).await {
+                        Ok(Admission::Accepted | Admission::Filtered) => {}
+                        Ok(Admission::Closed | Admission::Full) | Err(_) => {
+                            store.mark_endpoint_gap(&self.owner, &event.endpoint_id);
+                        }
                     }
                 }
             }
@@ -1299,7 +1511,8 @@ impl CodexControlService {
                 }
             }
         }
-        if matches!(method, "turn/started" | "turn/completed" | "item/completed" | "thread/status/changed") {
+        if matches!(method, "turn/started" | "turn/completed" | "item/completed")
+            || (method == "thread/status/changed" && params["status"]["type"] != "notLoaded") {
             let _ = self.conversation_changes.send((event.endpoint_id.clone(), thread_id.to_owned()));
         }
         if changed {

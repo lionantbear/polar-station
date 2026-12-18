@@ -14,6 +14,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
     var displayRetired: ((String) -> Void)?
     var displayInteraction: (() -> Void)?
     var displayActivated: ((String) -> Void)?
+    var inputPanePressed: ((NSWindow, String) -> Void)?
     var displaySelected: ((String) -> Void)?
     var setupSelected:((NSWindow,String)->Void)?
     var terminalSelected: ((NSWindow, String, String, String) -> Void)?
@@ -798,7 +799,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
     }
 
     func selectRestoredInput(paneID: String, window: NSWindow) {
-        if setupPanes[paneID] != nil || displayPanes[paneID]?.content.kind == .toolSetup {
+        if setupPanes[paneID] != nil || displayPanes[paneID]?.content.kind == .toolSetup || displayPanes[paneID]?.content.kind == .fileBrowser {
             setupSelected?(window,paneID)
         } else if displayPanes[paneID] != nil {
             displaySelected?(paneID)
@@ -813,7 +814,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             focusPane(nil);setupSelected?(window,entry.key);return
         }
         if let surface=notification.object as? Ghostty.SurfaceView,let window=surface.window,window.isKeyWindow,
-           let entry=displayPanes.first(where:{$0.value.display.view === surface && $0.value.content.kind == .toolSetup}) {
+           let entry=displayPanes.first(where:{$0.value.display.view === surface && ($0.value.content.kind == .toolSetup || $0.value.content.kind == .fileBrowser)}) {
             focusPane(nil);setupSelected?(window,entry.key);return
         }
         if let surface = notification.object as? Ghostty.SurfaceView,
@@ -841,7 +842,12 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             let nativeFocused = pane.content.kind != .lgpText &&
                 (window.firstResponder as? NSView)?.isDescendant(of: pane.display.view) == true
             guard window.firstResponder === pane.display.view || nativeFocused else { continue }
-            if pane.content.kind != .lgpText || NSEvent.pressedMouseButtons & 1 == 0 { displaySelected?(id) }
+            if pane.content.kind == .fileBrowser {
+                focusPane(nil)
+                setupSelected?(window, id)
+            } else if pane.content.kind != .lgpText || NSEvent.pressedMouseButtons & 1 == 0 {
+                displaySelected?(id)
+            }
         }
         for (id, resident) in residentPanes where resident.surface.window === window && window.firstResponder === resident.surface {
             observeRecovery(paneID: id, resident: resident)
@@ -873,6 +879,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
               let event = notification.userInfo?["event"] as? NSEvent,
               event.type == .leftMouseDown,
               let entry = displayPanes.first(where: { $0.value.display.view === surface }) else { return }
+        guard entry.value.content.kind == .lgpText else { return }
         // The Surface owns hit testing and may consume this focus-transfer
         // click. Track it before that happens; only an undragged release below
         // selects the conversation, preserving transcript selection gestures.
@@ -939,21 +946,31 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             }
             return
         }
-        if let window = event.window, let root = window.contentView,
-           let hit = root.hitTest(root.convert(event.locationInWindow, from: nil)) {
-            for (id, pane) in displayPanes where pane.display.view.window === window {
-                guard pane.content.kind == .localDiagnostics || pane.content.kind == .remoteHosts || pane.content.kind == .settingsText || pane.content.kind == .settingsPane else { continue }
-                guard hit === pane.display.view || hit.isDescendant(of: pane.display.view) else { continue }
+        guard event.type == .leftMouseDown, let window = event.window,
+              let root = window.contentView,
+              let hit = root.hitTest(root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)
+        else { return }
+        // Observe the actual target before NSTableView or a control tracks the
+        // press. The local monitor still delivers the original event unchanged.
+        for (id, pane) in displayPanes where pane.display.view.window === window {
+            guard hit === pane.display.view || hit.isDescendant(of: pane.display.view) else { continue }
+            switch pane.content.kind {
+            case .fileBrowser:
+                focusPane(nil)
+                inputPanePressed?(window, id)
+            case .localDiagnostics, .remoteHosts, .settingsText, .settingsPane:
                 focusPane(nil)
                 displaySelected?(id)
-                return
+            default: break
             }
+            return
         }
-        for (id, resident) in residentPanes where resident.surface.window === event.window {
-            guard resident.surface.bounds.contains(resident.surface.convert(event.locationInWindow, from: nil)) else { continue }
+        for (id, resident) in residentPanes where resident.surface.window === window {
+            guard hit === resident.surface || hit.isDescendant(of: resident.surface) else { continue }
             StationOperationTrace.record(70, identity: resident.channelID, generation: Self.selectionSequence + 1)
             observeRecovery(paneID: id, resident: resident)
             focusPane(id, clicked: true)
+            inputPanePressed?(window, id)
             break
         }
     }

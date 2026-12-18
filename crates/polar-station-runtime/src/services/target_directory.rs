@@ -83,7 +83,7 @@ async fn read_local(id: &str, path: Option<&str>, list: bool) -> Result<SessionD
     Ok(directory)
 }
 
-fn quote(s: &str) -> String {
+pub(super) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 fn remote_script(path: Option<&str>, list: bool) -> String {

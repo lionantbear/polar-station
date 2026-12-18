@@ -183,6 +183,7 @@ impl DictateStore for SqliteDictateStore {
         fresh.set_project(recording.project.clone())?;
         // These are trusted Host configuration snapshots, not frontend state.
         fresh.transcription_mode = recording.transcription_mode;
+        fresh.profile_selection = recording.profile_selection.clone();
         let settings = polar_dictate::VoiceSettings {
             glossary: recording.glossary.clone(),
             ..Default::default()

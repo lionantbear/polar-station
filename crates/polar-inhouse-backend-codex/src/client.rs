@@ -28,6 +28,7 @@ pub enum RequestFailure {
     InvalidRequest,
     Unavailable,
     Rejected,
+    MethodNotFound,
     Unknown,
     Timeout,
 }
@@ -37,7 +38,7 @@ impl RequestFailure {
         match self {
             Self::InvalidRequest => "invalid_codex_request",
             Self::Unavailable => "codex_unavailable",
-            Self::Rejected => "codex_rejected",
+            Self::Rejected | Self::MethodNotFound => "codex_rejected",
             Self::Unknown => "codex_result_unknown",
             Self::Timeout => "codex_request_timeout",
         }
@@ -50,6 +51,18 @@ impl SessionRequests {
             handle: client.request_handle(),
             next_id: std::sync::atomic::AtomicU64::new(1),
         }
+    }
+
+    /// Read exactly one thread without loading its turns or subscribing to it.
+    pub async fn thread_metadata(&self, thread: &str) -> Result<serde_json::Value, RequestFailure> {
+        self.request("thread/read", serde_json::json!({"threadId":thread,"includeTurns":false}),
+            std::time::Duration::from_secs(10)).await
+    }
+
+    /// Subscribe a remote observer without downloading the conversation.
+    pub async fn observe_thread(&self, thread: &str) -> Result<serde_json::Value, RequestFailure> {
+        self.request("thread/resume", serde_json::json!({"threadId":thread,"excludeTurns":true}),
+            std::time::Duration::from_secs(10)).await
     }
 
     pub async fn request(
@@ -67,6 +80,7 @@ impl SessionRequests {
         .map_err(|_| RequestFailure::InvalidRequest)?;
         match tokio::time::timeout(timeout, self.handle.request(request)).await {
             Ok(Ok(Ok(value))) => Ok(value),
+            Ok(Ok(Err(error))) if error.code == -32601 => Err(RequestFailure::MethodNotFound),
             Ok(Ok(Err(_))) => Err(RequestFailure::Rejected),
             Ok(Err(_)) => Err(RequestFailure::Unknown),
             Err(_) => Err(RequestFailure::Timeout),

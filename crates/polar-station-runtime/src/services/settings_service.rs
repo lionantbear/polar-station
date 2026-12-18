@@ -5,18 +5,16 @@ use polar_station_protocol::{
     ApplicationStateApiV1, CodexNotifyConfigStateV1, ProtocolError, SettingsCommandV1,
     SettingsRequestEnvelopeV1, SettingsResponseEnvelopeV1, SettingsResultV1, PROTOCOL_VERSION,
 };
-use polar_station_settings::{
-    SettingsRepository, SettingsSectionUpdateV1, SettingsV1, TmuxStatusFacts, UpdateError,
-};
+use polar_station_settings::{SettingsSectionUpdateV1, SettingsV1, TmuxStatusFacts};
+use polar_station_store_sqlite::{SettingsRepository, UpdateError};
 
 use super::{
     application_state::ApplicationStatePublisher,
     codex_config::{
-        configure_codex_notify, default_codex_config_path, inspect_codex_notify,
+        default_codex_config_path, inspect_codex_notify,
         station_notify_command, CodexNotifyConfigStatus,
     },
     session_lifecycle::SessionLifecycle,
-    session_monitor::SessionMonitorSupervisor,
     session_registry::SessionRegistry,
     session_summary_provider::CodexAppServerSummaryProvider,
 };
@@ -38,7 +36,6 @@ type SettingsOutcome = Result<(u64, SettingsResultV1), (&'static str, String, bo
 pub struct SettingsService {
     repository: Arc<SettingsRepository>,
     sessions: SessionRegistry,
-    session_monitors: SessionMonitorSupervisor,
     events: ApplicationStatePublisher,
 }
 
@@ -46,7 +43,6 @@ impl SettingsService {
     pub async fn open(
         repository: SettingsRepository,
         sessions: SessionRegistry,
-        session_monitors: SessionMonitorSupervisor,
         events: ApplicationStatePublisher,
     ) -> anyhow::Result<Self> {
         let settings = repository.load_or_initialize()?;
@@ -58,16 +54,9 @@ impl SettingsService {
                 Duration::from_millis(settings.monitoring.quiet_period_ms),
             )
             .await;
-        session_monitors
-            .configure(
-                settings.monitoring.enabled,
-                settings.monitoring.codex_title_detection,
-            )
-            .await;
         Ok(Self {
             repository: Arc::new(repository),
             sessions,
-            session_monitors,
             events,
         })
     }
@@ -165,10 +154,13 @@ impl SettingsService {
             }
             SettingsCommandV1::GetCodexNotifyStatus {
                 execution_target_id,
-            } => Ok((0, codex_notify_status(&execution_target_id, false))),
+            } => Ok((0, codex_notify_status(&execution_target_id))),
             SettingsCommandV1::ConfigureCodexNotify {
                 execution_target_id,
-            } => Ok((0, codex_notify_status(&execution_target_id, true))),
+            } => Ok((0, SettingsResultV1::CodexNotifyStatus {
+                execution_target_id,
+                status: CodexNotifyConfigStateV1::Unsupported,
+            })),
         };
         let (revision, result) = match outcome {
             Ok(value) => value,
@@ -225,12 +217,6 @@ impl SettingsService {
                 Duration::from_millis(settings.monitoring.quiet_period_ms),
             )
             .await;
-        self.session_monitors
-            .configure(
-                settings.monitoring.enabled,
-                settings.monitoring.codex_title_detection,
-            )
-            .await;
         self.events.publish(ApplicationStateApiV1::SettingsV1);
         Ok(Self::project(settings, None, None))
     }
@@ -274,18 +260,14 @@ impl SettingsService {
     }
 }
 
-fn codex_notify_status(execution_target_id: &str, configure: bool) -> SettingsResultV1 {
+fn codex_notify_status(execution_target_id: &str) -> SettingsResultV1 {
     let status = if execution_target_id != "local" {
         CodexNotifyConfigStateV1::Unsupported
     } else {
         let status = default_codex_config_path()
             .and_then(|path| {
                 let command = station_notify_command()?;
-                if configure {
-                    configure_codex_notify(&path, &command)
-                } else {
-                    Ok(inspect_codex_notify(&path, &command))
-                }
+                Ok(inspect_codex_notify(&path, &command))
             })
             .unwrap_or(CodexNotifyConfigStatus::Invalid);
         match status {

@@ -1,10 +1,6 @@
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
-};
-
 use polar_station_protocol::{ApplicationStateApiV1, LocalHostFrame};
-use tokio::sync::broadcast;
+use std::collections::BTreeMap;
+use tokio::sync::watch::{self, error::RecvError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigurationKind {
@@ -18,48 +14,47 @@ pub enum DeliveryChannel {
     Imessage,
     Connector,
 }
-#[derive(Clone, Debug)]
-pub enum HostChange {
-    Projection {
-        api: ApplicationStateApiV1,
-        state_revision: u64,
-    },
-    #[cfg(feature = "codex-control")]
-    Configuration {
-        kind: ConfigurationKind,
-        revision: u64,
-    },
-    #[cfg(feature = "codex-control")]
-    Work(DeliveryChannel),
-    #[cfg(feature = "codex-control")]
-    Recovery,
+
+// A projection is an invalidation, never a queue of work. Keep the last dirty
+// revision of every API, even if a different API changes thousands of times.
+#[derive(Debug, Default)]
+struct Projections {
+    revision: u64,
+    latest: BTreeMap<ApplicationStateApiV1, u64>,
 }
-pub struct ProjectionReceiver(broadcast::Receiver<HostChange>);
-impl HostChange {
-    fn into_projection(self) -> Option<LocalHostFrame> {
-        match self {
-            Self::Projection {
-                api,
-                state_revision,
-            } => Some(LocalHostFrame::ApplicationStateChanged {
-                api,
-                state_revision,
-            }),
-            #[cfg(feature = "codex-control")]
-            _ => None,
-        }
-    }
+
+pub struct ProjectionReceiver {
+    updates: watch::Receiver<Projections>,
+    seen: BTreeMap<ApplicationStateApiV1, u64>,
 }
+
 impl ProjectionReceiver {
-    pub async fn recv(&mut self) -> Result<LocalHostFrame, broadcast::error::RecvError> {
+    fn next_pending(&mut self) -> Option<LocalHostFrame> {
+        let updates = self.updates.borrow_and_update();
+        let (&api, &state_revision) = updates
+            .latest
+            .iter()
+            .filter(|(api, revision)| self.seen.get(*api) != Some(*revision))
+            .min_by_key(|(_, revision)| **revision)?;
+        self.seen.insert(api, state_revision);
+        Some(LocalHostFrame::ApplicationStateChanged {
+            api,
+            state_revision,
+        })
+    }
+
+    pub async fn recv(&mut self) -> Result<LocalHostFrame, RecvError> {
         loop {
-            if let Some(frame) = self.0.recv().await?.into_projection() {
+            if let Some(frame) = self.next_pending() {
                 return Ok(frame);
             }
+            self.updates.changed().await?;
         }
     }
+
     
 }
+
 #[cfg(feature = "codex-control")]
 pub struct RecoveryAfterMutation<'a>(&'a ApplicationStatePublisher);
 #[cfg(feature = "codex-control")]
@@ -68,60 +63,67 @@ impl Drop for RecoveryAfterMutation<'_> {
         self.0.recovery();
     }
 }
-const APPLICATION_STATE_EVENT_CAPACITY: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct ApplicationStatePublisher {
-    next_revision: Arc<AtomicU64>,
-    sender: broadcast::Sender<HostChange>,
+    projections: watch::Sender<Projections>,
+    #[cfg(feature = "codex-control")]
+    signals: std::sync::Arc<Signals>,
 }
 
 impl ApplicationStatePublisher {
     pub fn new() -> Self {
-        let (sender, _) = broadcast::channel(APPLICATION_STATE_EVENT_CAPACITY);
         Self {
-            next_revision: Arc::new(AtomicU64::new(1)),
-            sender,
+            projections: watch::channel(Projections::default()).0,
+            #[cfg(feature = "codex-control")]
+            signals: Default::default(),
         }
     }
 
     pub fn subscribe(&self) -> ProjectionReceiver {
-        ProjectionReceiver(self.sender.subscribe())
-    }
-    #[cfg(feature = "codex-control")]
-    pub fn subscribe_work(&self) -> broadcast::Receiver<HostChange> {
-        self.sender.subscribe()
-    }
-    #[cfg(feature = "codex-control")]
-    pub fn recovery_after_mutation(&self) -> RecoveryAfterMutation<'_> {
-        RecoveryAfterMutation(self)
-    }
-    #[cfg(feature = "codex-control")]
-    pub fn recovery(&self) {
-        let _ = self.sender.send(HostChange::Recovery);
-    }
-    pub fn configuration(&self, kind: ConfigurationKind, revision: u64) {
-        #[cfg(feature = "codex-control")]
-        let _ = self
-            .sender
-            .send(HostChange::Configuration { kind, revision });
-        #[cfg(not(feature = "codex-control"))]
-        let _ = (kind, revision);
-    }
-    pub fn work(&self, channel: DeliveryChannel) {
-        #[cfg(feature = "codex-control")]
-        let _ = self.sender.send(HostChange::Work(channel));
-        #[cfg(not(feature = "codex-control"))]
-        let _ = channel;
+        let mut updates = self.projections.subscribe();
+        let seen = updates.borrow_and_update().latest.clone();
+        ProjectionReceiver { updates, seen }
     }
 
     pub fn publish(&self, api: ApplicationStateApiV1) -> u64 {
-        let state_revision = self.next_revision.fetch_add(1, Ordering::Relaxed);
-        let _ = self.sender.send(HostChange::Projection {
-            api,
-            state_revision,
+        let mut revision = 0;
+        self.projections.send_modify(|state| {
+            state.revision += 1;
+            revision = state.revision;
+            state.latest.insert(api, revision);
         });
-        state_revision
+        #[cfg(feature = "codex-control")]
+        if api == ApplicationStateApiV1::CodexV1 {
+            self.signals.codex_status.send_replace(());
+        }
+        revision
+    }
+
+    pub fn configuration(&self, kind: ConfigurationKind, revision: u64) {
+        #[cfg(feature = "codex-control")]
+        {
+            let sender = match kind {
+                ConfigurationKind::Codex => &self.signals.codex,
+                ConfigurationKind::Connectors => &self.signals.connectors,
+            };
+            sender.send_if_modified(|current| {
+                if current.is_some_and(|value| value >= revision) {
+                    return false;
+                }
+                *current = Some(revision);
+                true
+            });
+        }
+        #[cfg(not(feature = "codex-control"))]
+        let _ = (kind, revision);
+    }
+
+    pub fn work(&self, channel: DeliveryChannel) {
+        #[cfg(feature = "codex-control")]
+        self.signals.channel(channel).send_replace(());
+        #[cfg(not(feature = "codex-control"))]
+        let _ = channel;
     }
 }
 
@@ -131,48 +133,149 @@ impl Default for ApplicationStatePublisher {
     }
 }
 
-
-
-/// Work consumers never interpret native projection invalidation as durable work.
-/// Lag is returned to the owner for one bounded ledger reconciliation.
 #[cfg(feature = "codex-control")]
-pub async fn wait_for_work(
-    receiver: &mut broadcast::Receiver<HostChange>,
-    channel: DeliveryChannel,
-) -> Result<(), broadcast::error::RecvError> {
-    loop {
-        match receiver.recv().await? {
-            HostChange::Work(actual) if actual == channel => return Ok(()),
-            HostChange::Configuration { .. } => return Ok(()),
-            _ => {}
-        }
-    }
+#[derive(Debug)]
+struct Signals {
+    codex: watch::Sender<Option<u64>>,
+    connectors: watch::Sender<Option<u64>>,
+    telegram: watch::Sender<()>,
+    imessage: watch::Sender<()>,
+    connector: watch::Sender<()>,
+    recovery: watch::Sender<()>,
+    codex_status: watch::Sender<()>,
 }
 
-
-
 #[cfg(feature = "codex-control")]
-pub async fn wait_configuration(
-    receiver: &mut broadcast::Receiver<HostChange>,
-) -> Result<(ConfigurationKind, u64), broadcast::error::RecvError> {
-    loop {
-        if let HostChange::Configuration { kind, revision } = receiver.recv().await? {
-            return Ok((kind, revision));
+impl Default for Signals {
+    fn default() -> Self {
+        Self {
+            codex: watch::channel(None).0,
+            connectors: watch::channel(None).0,
+            telegram: watch::channel(()).0,
+            imessage: watch::channel(()).0,
+            connector: watch::channel(()).0,
+            recovery: watch::channel(()).0,
+            codex_status: watch::channel(()).0,
         }
     }
 }
 
 #[cfg(feature = "codex-control")]
-pub async fn wait_observer_change(
-    receiver: &mut broadcast::Receiver<HostChange>,
-) -> Result<HostChange, broadcast::error::RecvError> {
-    loop {
-        let event = receiver.recv().await?;
-        if matches!(
-            event,
-            HostChange::Configuration { .. } | HostChange::Recovery
-        ) {
-            return Ok(event);
+impl Signals {
+    fn channel(&self, channel: DeliveryChannel) -> &watch::Sender<()> {
+        match channel {
+            DeliveryChannel::Telegram => &self.telegram,
+            DeliveryChannel::Imessage => &self.imessage,
+            DeliveryChannel::Connector => &self.connector,
         }
     }
 }
+
+// A subscriber watches only its own durable work and the configuration that
+// drives it. Each signal remains dirty until observed, including during I/O.
+#[cfg(feature = "codex-control")]
+pub(super) struct ObserverReceiver {
+    configuration: ConfigurationReceiver,
+    recovery: watch::Receiver<()>,
+}
+
+#[cfg(feature = "codex-control")]
+pub(super) struct WorkReceiver {
+    pub(super) configuration: ConfigurationReceiver,
+    work: watch::Receiver<()>,
+}
+
+#[cfg(feature = "codex-control")]
+pub(super) struct ConfigurationReceiver {
+    codex: watch::Receiver<Option<u64>>,
+    connectors: watch::Receiver<Option<u64>>,
+}
+
+#[cfg(feature = "codex-control")]
+impl ApplicationStatePublisher {
+    pub(super) fn subscribe_codex_status(&self) -> watch::Receiver<()> {
+        self.signals.codex_status.subscribe()
+    }
+
+    pub(super) fn subscribe_configuration(&self) -> ConfigurationReceiver {
+        ConfigurationReceiver {
+            codex: self.signals.codex.subscribe(),
+            connectors: self.signals.connectors.subscribe(),
+        }
+    }
+
+    pub(super) fn subscribe_work(&self, channel: DeliveryChannel) -> WorkReceiver {
+        WorkReceiver {
+            configuration: self.subscribe_configuration(),
+            work: self.signals.channel(channel).subscribe(),
+        }
+    }
+
+    pub(super) fn subscribe_observer(&self) -> ObserverReceiver {
+        ObserverReceiver {
+            configuration: self.subscribe_configuration(),
+            recovery: self.signals.recovery.subscribe(),
+        }
+    }
+
+    pub fn recovery_after_mutation(&self) -> RecoveryAfterMutation<'_> {
+        RecoveryAfterMutation(self)
+    }
+    pub fn recovery(&self) {
+        self.signals.recovery.send_replace(());
+    }
+}
+
+#[cfg(feature = "codex-control")]
+#[derive(Debug)]
+pub(super) enum HostChange {
+    Configuration {
+        kind: ConfigurationKind,
+        revision: u64,
+    },
+    Recovery,
+}
+
+#[cfg(feature = "codex-control")]
+impl ConfigurationReceiver {
+    pub(super) async fn changed(&mut self) -> Result<(ConfigurationKind, u64), RecvError> {
+        tokio::select! {
+            result = self.codex.changed() => {
+                result?;
+                Ok((ConfigurationKind::Codex, self.codex.borrow_and_update().expect("published revision")))
+            }
+            result = self.connectors.changed() => {
+                result?;
+                Ok((ConfigurationKind::Connectors, self.connectors.borrow_and_update().expect("published revision")))
+            }
+        }
+    }
+}
+
+#[cfg(feature = "codex-control")]
+pub(super) async fn wait_observer_change(
+    receiver: &mut ObserverReceiver,
+) -> Result<HostChange, RecvError> {
+    tokio::select! {
+        result = receiver.configuration.changed() => {
+            let (kind, revision) = result?;
+            Ok(HostChange::Configuration { kind, revision })
+        }
+        result = receiver.recovery.changed() => {
+            result?;
+            Ok(HostChange::Recovery)
+        }
+    }
+}
+
+#[cfg(feature = "codex-control")]
+pub(super) async fn wait_for_work(receiver: &mut WorkReceiver) -> Result<(), RecvError> {
+    tokio::select! {
+        result = receiver.configuration.changed() => result.map(|_| ()),
+        result = receiver.work.changed() => result,
+    }
+}
+
+
+
+

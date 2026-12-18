@@ -122,6 +122,8 @@ pub struct Request {
 pub struct Batch {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cursor_rejected: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reached_boundary: bool,
     pub head: Option<String>,
     pub next: Option<String>,
     pub inputs: BTreeMap<String, CollectedInput>,
@@ -137,6 +139,7 @@ impl Batch {
             let id = codex_message_key(turn, item["id"].as_str().context("missing item ID")?);
             self.head.get_or_insert_with(|| id.clone());
             if Some(id.as_str()) == boundary {
+                self.reached_boundary = true;
                 return Ok(());
             }
             if item["type"] != "userMessage" {

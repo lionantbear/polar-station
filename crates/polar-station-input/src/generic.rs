@@ -1,6 +1,7 @@
 //! Generic drafts are independent of transient window selection and delivery credentials.
 use polar_station_session::{SendRequest, SessionReference};
 use polar_station_protocol::{CodexBindingV1, CodexCommandV1};
+use polar_station_session::discovery::SessionSource;
 use serde::{Deserialize, Serialize};
 
 use polar_station_lgp::send_history::{Outcome, Row as SendHistoryView, MAX_ENTRIES as MAX_SEND_HISTORY};
@@ -32,9 +33,19 @@ where D:serde::Deserializer<'de>,T:Deserialize<'de> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Destination {
     Terminal(SessionReference),
-    Codex(CodexBindingV1),
+    Codex(SessionSource),
     Unavailable(String),
     NonInput,
+}
+
+impl From<CodexBindingV1> for Destination {
+    fn from(binding: CodexBindingV1) -> Self {
+        Self::Codex(SessionSource {
+            owner: binding.owner_host_id,
+            endpoint: binding.endpoint_id,
+            thread: binding.thread_id,
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,20 +88,26 @@ struct Draft {
 
 #[derive(Clone, Debug)]
 struct Context {
+    bar:crate::bottom_bar::Bar,
     pane: String,
     key: String,
     revision: u64,
     destination: Destination,
     label: String,
+    kind: &'static str,
+    host: String,
     project:Option<String>,
     conversation_context:Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct GenericView {
+    pub bar:crate::bottom_bar::Bar,
     pub project:Option<String>,
     pub conversation_context:Option<String>,
     pub target_label: String,
+    pub target_kind: &'static str,
+    pub target_host: String,
     pub target_status: Option<&'static str>,
     pub lease: Lease,
     pub text: String,
@@ -190,22 +207,33 @@ impl GenericDrafts {
             .checked_add(1)
             .ok_or("Input context revision exhausted")?;
         self.drafts.entry(key.clone()).or_default();
-        let label = self
+        let (label, kind, host) = self
             .contexts
             .get(&window)
             .filter(|c| c.pane == pane && c.key == key)
-            .map(|c| c.label.clone())
-            .unwrap_or_else(|| "Terminal input".into());
+            .map(|c| (c.label.clone(), c.kind, c.host.clone()))
+            .unwrap_or_else(|| ("Shell".into(), "shell", String::new()));
         let project=self.contexts.get(&window).filter(|c|c.pane==pane&&c.key==key).and_then(|c|c.project.clone());
         let conversation_context=self.contexts.get(&window).filter(|c|c.pane==pane&&c.key==key&&matches!(&destination,Destination::Codex(_))).and_then(|c|c.conversation_context.clone());
+        let bar = self.contexts.get(&window)
+            .filter(|c| c.pane == pane && c.key == key)
+            .map(|c| c.bar.clone())
+            .unwrap_or_else(|| if matches!(destination, Destination::NonInput) {
+                crate::bottom_bar::Bar { mode: crate::bottom_bar::Mode::Page, edit: true, ..Default::default() }
+            } else {
+                crate::bottom_bar::Bar::terminal(&host, None, None, false)
+            });
         self.contexts.insert(
             window.clone(),
             Context {
+                bar,
                 pane,
                 key,
                 revision: self.revision,
                 destination,
                 label,
+                kind,
+                host,
                 project,
                 conversation_context,
             },
@@ -217,10 +245,21 @@ impl GenericDrafts {
     pub fn view(&self, window: &str) -> Option<GenericView> {
         let context = self.contexts.get(window)?;
         let draft = self.drafts.get(&context.key)?;
+        let mut bar=context.bar.clone();
+        if let Destination::Codex(binding) = &context.destination {
+            let key=polar_station_session::codex_recipient(&binding.owner,&binding.endpoint,&binding.thread);
+            bar=crate::bottom_bar::Bar::terminal(&context.host,Some(&bar.directory),key,true);
+        }
+        if bar.mode==crate::bottom_bar::Mode::Agent {
+            bar.title=format!("{} · {}",context.host,context.label);
+        }
         Some(GenericView {
+            bar,
             project:context.project.clone(),
             conversation_context:if matches!(&context.destination,Destination::Codex(_)){context.conversation_context.clone()}else{None},
             target_label: context.label.clone(),
+            target_kind: if matches!(context.destination, Destination::NonInput) { "page" } else { context.kind },
+            target_host: context.host.clone(),
             target_status: if let Some(pending) = &draft.pending {
                 Some(if pending.error.is_some() { "Sending result unknown" } else { "Sending…" })
             } else if draft.last_send_error.is_some() { Some("Send failed")
@@ -235,7 +274,7 @@ impl GenericDrafts {
             },
             text: draft.text.clone(),
             can_refresh: draft.pending.is_some() || matches!(context.destination, Destination::Unavailable(_)),
-            can_send: !matches!(context.destination, Destination::NonInput)
+            can_send: (!matches!(context.destination, Destination::NonInput) || context.bar.attach)
                 && draft.pending.as_ref().map_or_else(|| !draft.text.trim().is_empty(), |pending| pending.error.is_some()),
             send_history: draft.send_history(),
             send_label: match &draft.pending {
@@ -250,6 +289,7 @@ impl GenericDrafts {
             } else {
                 match &context.destination {
                     Destination::Unavailable(reason) => Some(reason.clone()),
+                    Destination::NonInput if context.bar.attach => None,
                     Destination::NonInput => Some("This page does not accept terminal input.".into()),
                     Destination::Terminal(_) if !draft.text.trim().is_empty() => {
                         polar_station_session::validate_terminal_text(&draft.text)
@@ -285,7 +325,10 @@ impl GenericDrafts {
     }
 
     pub fn edit(&mut self, lease: &Lease, text: String) -> Result<GenericView, String> {
-        self.validate(lease)?;
+        let context = self.validate(lease)?;
+        if !context.bar.edit && !text.is_empty() {
+            return Err("Select a file recipient before editing".into());
+        }
         if text.len() > 1024 * 1024 {
             return Err("Input draft exceeds storage budget".into());
         }
@@ -312,7 +355,17 @@ impl GenericDrafts {
         intent: String,
         press_enter: bool,
     ) -> Result<Submission, String> {
-        let context = self.validate(lease)?;
+        let destination = &self.validate(lease)?.destination;
+        self.prepare_for(lease, intent, press_enter, destination)
+    }
+
+    fn prepare_for(
+        &self,
+        lease: &Lease,
+        intent: String,
+        press_enter: bool,
+        destination: &Destination,
+    ) -> Result<Submission, String> {
         polar_station_protocol::validate_stable_identifier(&intent, "input intent")
             .map_err(|e| e.to_string())?;
         let text = self
@@ -321,7 +374,7 @@ impl GenericDrafts {
             .ok_or("Input draft missing")?
             .text
             .clone();
-        match &context.destination {
+        match destination {
             Destination::Unavailable(reason) => Err(reason.clone()),
             Destination::NonInput => Err("This page does not accept terminal input.".into()),
             Destination::Terminal(reference) => {
@@ -340,10 +393,10 @@ impl GenericDrafts {
                 }
                 polar_station_protocol::validate_codex_input(&text).map_err(|e| e.to_string())?;
                 Ok(Submission::Codex {
-                    owner_host_id: binding.owner_host_id.clone(),
+                    owner_host_id: binding.owner.clone(),
                     command: CodexCommandV1::SubmitThreadText {
-                        endpoint_id: binding.endpoint_id.clone(),
-                        thread_id: binding.thread_id.clone(),
+                        endpoint_id: binding.endpoint.clone(),
+                        thread_id: binding.thread.clone(),
                         intent_id: intent,
                         text,
                     },
@@ -361,6 +414,45 @@ impl GenericDrafts {
         press_enter: bool,
     ) -> Result<(), String> {
         let request = self.prepare(lease, intent.clone(), press_enter)?;
+        self.stage_request(lease, intent, request, true)
+    }
+
+    pub(crate) fn stage_file(
+        &mut self,
+        lease: &Lease,
+        intent: String,
+        route: polar_station_protocol::FileRoute,
+    ) -> Result<(), String> {
+        let bar = &self.validate(lease)?.bar;
+        if !bar.is_file()
+            || !bar.attach
+            || bar.recipient != route.recipient
+            || bar.host != route.target_id
+        {
+            return Err("File recipient changed".into());
+        }
+        let destination = match (route.codex, route.terminal) {
+            (Some(c), None)
+                if polar_station_session::codex_recipient(&c.owner, &c.endpoint, &c.thread)
+                    .as_ref()
+                    == Some(&bar.recipient) =>
+            {
+                Destination::Codex(c)
+            }
+            (None, Some(r)) if r.target_id == bar.host => Destination::Terminal(r),
+            _ => return Err("Invalid File recipient".into()),
+        };
+        let request = self.prepare_for(lease, intent.clone(), true, &destination)?;
+        self.stage_request(lease, intent, request, false)
+    }
+
+    fn stage_request(
+        &mut self,
+        lease: &Lease,
+        intent: String,
+        request: Submission,
+        clear_on_save: bool,
+    ) -> Result<(), String> {
         if self.drafts.values().any(|draft| {
             draft
                 .pending
@@ -381,9 +473,11 @@ impl GenericDrafts {
         // No alignment guesses: retain all source text and let the existing
         // conservative learner compare it with the single successfully sent draft.
         let mut groups:BTreeMap<_,crate::learning::Refinement>=BTreeMap::new();
-        for source in &draft.refinement {
+        // A final draft mixing destinations must not be sent to either learner.
+        let mixed=draft.refinement.windows(2).any(|p| p[0].editor!=p[1].editor);
+        for source in draft.refinement.iter().filter(|_| !mixed) {
             let group=groups.entry((source.project.clone(),source.english)).or_insert_with(||
-                crate::learning::Refinement{original:String::new(),refined:String::new(),english:source.english,project:source.project.clone()});
+                crate::learning::Refinement{editor:source.editor.clone(),original:String::new(),refined:String::new(),english:source.english,project:source.project.clone()});
             if !group.original.is_empty(){group.original.push_str("\n\n");group.refined.push_str("\n\n");}
             group.original.push_str(&source.original); group.refined.push_str(&source.refined);
         }
@@ -399,7 +493,7 @@ impl GenericDrafts {
             learning,
             intent,
             revision: lease.draft_revision,
-            clear_on_save: true,
+            clear_on_save,
             request,
             dispatched: false,
             error: None,
@@ -575,14 +669,106 @@ impl GenericDrafts {
                 pending.error.get_or_insert_with(|| "Previous send is unconfirmed; Retry checks its receipt before continuing".into());
             }
         }
+        // Import a unique legacy Browse draft only when its Host and key are known.
+        let mut legacy = BTreeMap::<String, Vec<String>>::new();
+        for key in drafts.keys() {
+            if let Ok((kind, _, mode, host, recipient)) =
+                serde_json::from_str::<(String, String, String, String, String)>(key)
+            {
+                if kind == "file" && mode == "browse" && !host.is_empty() && !recipient.is_empty() {
+                    legacy
+                        .entry(crate::bottom_bar::file_key(&host, &recipient))
+                        .or_default()
+                        .push(key.clone());
+                }
+            }
+        }
+        for (key, old) in legacy {
+            if old.len() == 1 && !drafts.contains_key(&key) {
+                if let Some(value) = drafts.remove(&old[0]) {
+                    drafts.insert(key, value);
+                }
+            }
+        }
         self.drafts = drafts;
         self.contexts.clear();
         Ok(())
     }
 
-    pub(crate) fn label(&mut self, window: &str, label: String) {
+    pub(crate) fn append_paths(&mut self, key: &str, paths: Vec<String>) -> Result<(), String> {
+        let (kind, host, recipient): (String, String, String) =
+            serde_json::from_str(key).map_err(|_| "Invalid File draft")?;
+        if kind != "file-thread"
+            || key != crate::bottom_bar::file_key(&host, &recipient)
+            || paths.is_empty()
+            || paths
+                .iter()
+                .any(|p| !p.starts_with('/') || p.chars().any(char::is_control))
+        {
+            return Err("Invalid file reference".into());
+        }
+        if !self.drafts.contains_key(key) && self.drafts.len() >= 256 {
+            return Err("Draft storage full".into());
+        }
+        let draft = self.drafts.entry(key.into()).or_default();
+        let mut text = draft.text.clone();
+        for path in paths {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&path);
+        }
+        if text.len() > 1024 * 1024 {
+            return Err("File references exceed draft capacity".into());
+        }
+        draft.revision = draft
+            .revision
+            .checked_add(1)
+            .ok_or("Draft revision exhausted")?;
+        draft.text = text;
+        Ok(())
+    }
+
+    pub(crate) fn set_bar(&mut self, window:&str, bar:crate::bottom_bar::Bar) {
+        if let Some(context)=self.contexts.get_mut(window) { context.bar=bar; }
+    }
+
+    pub(crate) fn describe_session(&mut self, window: &str, session: &polar_station_session::SessionView) {
+        let Some(context) = self.contexts.get_mut(window) else { return };
+        let (kind, fallback) = match session.kind.as_str() {
+            "codex_plane" => ("codex", "Codex"),
+            "claude_plane" => ("claude", "Claude"),
+            "command" => ("command", "Command"),
+            _ => ("shell", "Shell"),
+        };
+        let name = session.display_title().trim();
+        let generated = session.original_agent_id.as_ref().is_some_and(|id| {
+            name == id || name.strip_prefix(kind).and_then(|s| s.strip_prefix('-')) == Some(id)
+        });
+        let directory=session.agent.as_ref().and_then(|a|a.project_directory.as_deref())
+            .or_else(||session.input_pane().map(|p|p.working_directory.as_str()));
+        let key=if kind=="claude" {polar_station_session::claude_recipient(session)} else {None};
+        context.bar=crate::bottom_bar::Bar::terminal(&session.target_id,directory,key,matches!(kind,"codex"|"claude"));
+        context.host.clone_from(&session.target_id);
+        if name.is_empty() || generated || (kind == "codex" && session.agent.is_none()) {
+            if context.kind != kind { context.label = fallback.to_owned(); }
+        } else {
+            context.label = name.to_owned();
+        }
+        context.kind = kind;
+    }
+
+    pub(crate) fn describe_codex(&mut self, window: &str, target: &str, title: Option<&str>) {
         if let Some(context) = self.contexts.get_mut(window) {
-            context.label = label;
+            context.kind = "codex";
+            context.host = target.to_owned();
+            context.label = title.filter(|s| !s.trim().is_empty()).unwrap_or("Codex").to_owned();
+        }
+    }
+
+    pub(crate) fn describe_thread(&mut self, window: &str, title: Option<&str>) {
+        if let (Some(context), Some(name)) = (self.contexts.get_mut(window), title) {
+            if context.kind == "codex" { context.label = name.to_owned(); }
         }
     }
 
@@ -629,7 +815,7 @@ impl GenericDrafts {
         if let Some(context)=self.contexts.get_mut(window){context.project=project.filter(|p|p.starts_with('/')&&p.len()<=4096&&!p.chars().any(char::is_control));}
     }
     pub(crate) fn refined(&mut self,lease:&Lease,original:String,text:String,english:bool)->Result<GenericView,String>{
-        self.record_refinement(lease,crate::learning::Refinement{original,refined:text.clone(),english,project:None},text)
+        self.record_refinement(lease,crate::learning::Refinement{editor:None,original,refined:text.clone(),english,project:None},text)
     }
     pub(crate) fn record_refinement(&mut self,lease:&Lease,mut source:crate::learning::Refinement,text:String)->Result<GenericView,String>{
         let current=self.view(&lease.window).ok_or("Input window closed")?;
@@ -651,7 +837,19 @@ impl GenericDrafts {
     pub(crate) fn learned(&mut self,intent:&str){for draft in self.drafts.values_mut(){draft.learn_pending.retain(|s|s.intent!=intent);}}
 
     pub fn close_window(&mut self, window: &str) {
-        self.contexts.remove(window);
+        let Some(context) = self.contexts.remove(window) else { return };
+        // A File shortcut creates fresh Pane IDs. Empty prompts must not fill
+        // the persistent draft budget just by opening and closing a browser.
+        if context.bar.is_file()
+            && !self.contexts.values().any(|other| other.key == context.key)
+            && self.drafts.get(&context.key).is_some_and(|d| {
+                d.text.is_empty() && d.pending.is_none() && d.history.is_empty()
+                    && d.learn_pending.is_empty() && d.refinement.is_empty()
+                    && d.last_send_error.is_none()
+            })
+        {
+            self.drafts.remove(&context.key);
+        }
     }
 }
 

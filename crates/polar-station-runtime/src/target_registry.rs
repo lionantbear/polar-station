@@ -1,5 +1,8 @@
+mod commands;
+pub use commands::{ClientPolicy, DispatchOutcome, protocol_failure};
 mod connections;
 mod transfer;
+pub(crate) mod recovery_files;
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -7,12 +10,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex as StdMutex, RwLock as StdRwLock,
+        Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock,
     },
 };
 
 use anyhow::{bail, Context, Result};
-use polar_tmux_core::{TmuxClient, TmuxControlConnection, TmuxTarget};
+use polar_tmux_core::{TmuxClient, TmuxControlConnection, TmuxError, TmuxErrorKind, TmuxTarget};
+use polar_station_protocol::ProtocolError;
 use polar_station_protocol::{
     is_canonical_ssh_destination, is_canonical_tmux_socket_name, ExecutionTarget,
     ExecutionTargetDescriptor, ExecutionTargetKind, SshRouteProfileV1, SshTransportGenerationV1,
@@ -27,6 +31,63 @@ use crate::ssh_connection_manager::{
 
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+pub fn protocol_error(error: TmuxError) -> ProtocolError {
+    let (code, message, retryable) = match error.kind() {
+        TmuxErrorKind::InvalidInput => (
+            "tmux_invalid_input",
+            "the tmux operation contains invalid input",
+            false,
+        ),
+        TmuxErrorKind::ExecutableMissing => (
+            "tmux_executable_missing",
+            "the configured tmux executable is unavailable",
+            false,
+        ),
+        TmuxErrorKind::NoServer => ("tmux_no_server", "the tmux server is not running", true),
+        TmuxErrorKind::TargetNotFound => (
+            "tmux_target_not_found",
+            "the requested tmux target was not found",
+            false,
+        ),
+        TmuxErrorKind::UnsupportedTarget => (
+            "tmux_unsupported_target",
+            "the tmux operation is not available for this target",
+            false,
+        ),
+        TmuxErrorKind::TargetUnavailable => (
+            "tmux_target_unavailable",
+            "the configured tmux target is unavailable",
+            true,
+        ),
+        TmuxErrorKind::SshMasterUnavailable => (
+            "ssh_master_unavailable",
+            "the shared SSH master is unavailable; retry the operation",
+            true,
+        ),
+        TmuxErrorKind::CommandFailed => ("tmux_command_failed", "the tmux operation failed", false),
+        TmuxErrorKind::SessionAlreadyExists => (
+            "tmux_session_already_exists",
+            "a tmux session with this name already exists",
+            false,
+        ),
+        TmuxErrorKind::ParseFailed => (
+            "tmux_parse_failed",
+            "the tmux response could not be parsed",
+            false,
+        ),
+        TmuxErrorKind::Timeout => ("tmux_timeout", "the tmux operation timed out", true),
+    };
+    ProtocolError::new(code, message, retryable)
+}
+
+pub fn ssh_protocol_error(error: SshConnectionError) -> ProtocolError {
+    ProtocolError::new(
+        error.code().as_str(),
+        error.sanitized_message(),
+        error.code().retryable(),
+    )
+}
 
 pub const LOCAL_TARGET_ID: &str = "local";
 
@@ -59,7 +120,7 @@ pub struct RegisteredTarget {
 type TargetControlConnection = (Option<SshTransportGenerationV1>, TmuxControlConnection);
 
 pub struct ManagedAttachClient {
-    pub client: TmuxClient,
+    pub(crate) client: TmuxClient,
     pub transport_generation: Option<SshTransportGenerationV1>,
     pub ssh_lease: Option<SshConnectionLease>,
 }
@@ -101,7 +162,9 @@ impl RegisteredTarget {
         }
     }
 
-    pub async fn managed_client(
+    
+
+    pub(crate) async fn managed_client(
         &self,
         ssh_connections: &SshConnectionManager,
     ) -> Result<TmuxClient, SshConnectionError> {
@@ -158,7 +221,7 @@ impl RegisteredTarget {
     /// Background terminal size activation must share the target control channel,
     /// not compete with discovery for another SSH session. The caller bounds and
     /// cancels this wait; no connection or observation is started here.
-    pub async fn wait_for_control_client(
+    pub(crate) async fn wait_for_control_client(
         &self,
         transport: Option<&SshTransportGenerationV1>,
     ) -> Result<TmuxClient> {
@@ -195,6 +258,12 @@ impl RegisteredTarget {
         Ok(())
     }
 
+    /// A background transfer may follow a live connection, never start one.
+    pub(crate) async fn connected_file_lease(&self,manager:&SshConnectionManager)->Option<SshConnectionLease> {
+        let TmuxTarget::Ssh{destination}=self.client.target() else {return None;};
+        self.ssh_manager(manager).ok()?.lease_if_connected(&self.id,destination,self.route_profile.as_ref()).await.ok()
+    }
+
     pub async fn resource_ssh_lease(
         &self,
         ssh_connections: &SshConnectionManager,
@@ -213,7 +282,7 @@ impl RegisteredTarget {
         }
     }
 
-    pub async fn managed_client_for_attach(
+    pub(crate) async fn managed_client_for_attach(
         &self,
         ssh_connections: &SshConnectionManager,
     ) -> Result<ManagedAttachClient, SshConnectionError> {
@@ -319,7 +388,7 @@ impl RegisteredTarget {
     /// Configuration identity only; SSH execution requires a verified lease.
     pub fn configured_target(&self) -> &TmuxTarget { self.client.target() }
 
-    pub fn configured_client(&self) -> &TmuxClient {
+    pub(crate) fn configured_client(&self) -> &TmuxClient {
         &self.client
     }
 
@@ -394,12 +463,28 @@ impl RegisteredTarget {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TargetRegistry {
+/// One owner per Host. Services clone the same target state, operation gates and SSH manager.
+#[derive(Clone)]
+pub struct StationExecutionResources {
+    ssh_root: Arc<PathBuf>,
+    ssh: Arc<OnceLock<SshConnectionManager>>,
     state: Arc<StdRwLock<TargetRegistryState>>,
     config_path: Option<Arc<PathBuf>>,
     update_gate: Arc<StdMutex<()>>,
     next_configuration_revision: Arc<AtomicU64>,
+}
+
+// Internal service signatures retain the registry name during migration.
+// The Host cannot detach the registry or inject a second set of targets.
+pub(crate) use StationExecutionResources as TargetRegistry;
+
+impl std::fmt::Debug for StationExecutionResources {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StationExecutionResources")
+            .field("config_path", &self.config_path)
+            .field("ssh_initialized", &self.ssh.get().is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -464,7 +549,41 @@ impl TargetRegistry {
             .map_err(|_| anyhow::anyhow!("target configuration generation exhausted"))
     }
 
-    pub fn local(client: TmuxClient) -> Self {
+    /// Embedded Polar uses the same local defaults as a direct invocation of tmux.
+    pub fn system(path: Option<&Path>) -> Result<Self> {
+        Self::load(TmuxClient::local(), path)
+    }
+
+    pub fn with_local_tmux(
+        executable: String,
+        timeout: std::time::Duration,
+        socket_name: Option<String>,
+        path: Option<&Path>,
+    ) -> Result<Self> {
+        let mut local = TmuxClient::local()
+            .with_tmux_executable(executable)
+            .with_command_timeout(timeout);
+        if let Some(name) = socket_name {
+            if !is_canonical_tmux_socket_name(&name) {
+                bail!("Host mode tmux socket names must match [A-Za-z0-9][A-Za-z0-9._-]{{0,95}}");
+            }
+            local = local.with_socket_name(name);
+        }
+        Self::load(local, path)
+    }
+
+    pub fn ssh_runtime_root(&self) -> &Path {
+        self.ssh_root.as_path()
+    }
+
+    /// Start the platform network monitor only after the Host owns this namespace.
+    pub fn ssh(&self) -> &SshConnectionManager {
+        self.ssh.get_or_init(|| SshConnectionManager::system(self.ssh_root.as_ref().clone()))
+    }
+
+    
+
+    pub(crate) fn local(client: TmuxClient) -> Self {
         let local = RegisteredTarget {
             #[cfg(unix)]
             jump_hosts: Arc::from([]),
@@ -482,6 +601,8 @@ impl TargetRegistry {
             control: watch::channel(None).0,
         };
         Self {
+            ssh_root: Arc::new(crate::ssh_connection_manager::platform_ssh_runtime_root()),
+            ssh: Arc::new(OnceLock::new()),
             state: Arc::new(StdRwLock::new(TargetRegistryState {
                 targets: HashMap::from([(LOCAL_TARGET_ID.to_string(), local)]),
                 configured_targets: Vec::new(),
@@ -494,7 +615,7 @@ impl TargetRegistry {
         }
     }
 
-    pub fn load(local_client: TmuxClient, path: Option<&Path>) -> Result<Self> {
+    pub(crate) fn load(local_client: TmuxClient, path: Option<&Path>) -> Result<Self> {
         let local = Self::local(local_client);
         let mut targets = local
             .state
@@ -561,8 +682,7 @@ impl TargetRegistry {
                 portability: config.portability,
             })),
             config_path: Some(Arc::new(path.to_path_buf())),
-            update_gate: Arc::new(StdMutex::new(())),
-            next_configuration_revision: Arc::new(AtomicU64::new(2)),
+            ..local
         })
     }
 

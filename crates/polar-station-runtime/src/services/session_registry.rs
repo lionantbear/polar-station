@@ -22,6 +22,9 @@ use polar_station_workspace::ManagedSessionId;
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
+#[cfg(unix)]
+pub(super) mod program_status;
+
 const SESSION_EVENT_CAPACITY: usize = 256;
 const DEFAULT_SUMMARY_QUIET_PERIOD: Duration = Duration::from_secs(5);
 const MAX_ANALYSIS_SNAPSHOT_BYTES: usize = 64 * 1024;
@@ -70,6 +73,8 @@ impl DiscoveredSession {
 struct SessionRegistryState {
     revision: u64,
     sessions: BTreeMap<SessionKeyV1, SessionProjectionV1>,
+    #[cfg(unix)]
+    program_views: BTreeMap<SessionKeyV1, Vec<(u64, SessionAttentionStateV1)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +112,8 @@ impl SessionRegistry {
             state: Arc::new(Mutex::new(SessionRegistryState {
                 revision: 1,
                 sessions: BTreeMap::new(),
+                #[cfg(unix)]
+                program_views: BTreeMap::new(),
             })),
             monitor_reducer: Arc::new(Mutex::new(SessionMonitorReducer::default())),
             summary_provider: Arc::new(RwLock::new(summary_provider)),
@@ -120,8 +127,38 @@ impl SessionRegistry {
 
     pub fn epoch(&self) -> &str { &self.epoch }
 
+    #[cfg(feature = "codex-control")]
+    pub(super) async fn display_name(&self, key: &SessionKeyV1) -> Option<String> {
+        self.state.lock().await.sessions.get(key).map(|s|s.display_name.clone())
+    }
+
     pub async fn session_lifecycle(&self, key: &SessionKeyV1) -> Option<SessionLifecycleV1> {
         self.state.lock().await.sessions.get(key).map(|session| session.lifecycle)
+    }
+
+    /// Match the ownership lock order used by protocol attention publication.
+    pub(super) async fn terminal_attention(&self, key: &SessionKeyV1) -> Option<SessionProjectionV1> {
+        let owned = self.protocol_sessions.read().await;
+        if owned.contains(key) { return None; }
+        self.state.lock().await.sessions.get(key).cloned()
+    }
+
+    /// Join only summaries for rows already selected by the catalog owner.
+    pub(super) async fn fill_catalog_summaries(
+        &self,
+        target: &ExecutionTarget,
+        rows: &mut [polar_station_session::SessionView],
+    ) {
+        let state = self.state.lock().await;
+        for row in rows {
+            let key = SessionKeyV1 {
+                execution_target: target.clone(),
+                tmux_session_id: row.managed_reference.as_ref().unwrap_or(&row.session_id).clone(),
+            };
+            if let Some(attention) = state.sessions.get(&key).and_then(|s| s.attention.as_ref()) {
+                row.summary.clone_from(&attention.summary_sections);
+            }
+        }
     }
 
     pub async fn snapshot(&self) -> SessionFeedSnapshotV1 {
@@ -559,6 +596,8 @@ impl SessionRegistry {
         let mut next: BTreeSet<_> = projections.iter().map(|(key, _)| key.clone()).collect();
         if let Some(scope) = scope { next.extend(owned.iter().filter(|key| !scope.contains(key)).cloned()); }
         for key in owned.symmetric_difference(&next) {
+            #[cfg(unix)]
+            self.state.lock().await.program_views.remove(key);
             self.abort_monitor_jobs_for_session(key).await;
             self.monitor_reducer.lock().await.remove(key);
         }
@@ -697,6 +736,22 @@ impl SessionRegistry {
     fn commit_locked(
         &self,
         state: &mut SessionRegistryState,
+        changes: Vec<SessionFeedChangeV1>,
+    ) -> Result<bool, ProtocolValidationError> {
+        let changed = self.commit_feed_locked(state, changes)?;
+        if changed {
+            if let Some(events) = &self.application_events {
+                events.publish(ApplicationStateApiV1::ControlCenterV1);
+            }
+        }
+        Ok(changed)
+    }
+
+    // Program status affects only the existing Session UI. Do not invalidate
+    // unrelated control-center data for a terminal redraw.
+    fn commit_feed_locked(
+        &self,
+        state: &mut SessionRegistryState,
         mut changes: Vec<SessionFeedChangeV1>,
     ) -> Result<bool, ProtocolValidationError> {
         if changes.is_empty() {
@@ -706,6 +761,18 @@ impl SessionRegistry {
         let revision = state.revision;
         changes.sort_by(|left, right| change_key(left).cmp(change_key(right)));
         for change in &mut changes {
+            #[cfg(unix)]
+            match change {
+                SessionFeedChangeV1::Remove { key } => { state.program_views.remove(key); }
+                SessionFeedChangeV1::Upsert { session } if session.lifecycle != SessionLifecycleV1::Ready
+                    || state.sessions.get(&session.key).is_some_and(|prior| prior.transport_generation != session.transport_generation) => {
+                    state.program_views.remove(&session.key);
+                    if session.attention.as_ref().is_some_and(|a| a.primary_source == SessionAttentionSourceV1::ProgramStatus) {
+                        session.attention = None;
+                    }
+                }
+                _ => {}
+            }
             if let SessionFeedChangeV1::Upsert { session } = change {
                 session.revision = revision;
                 session.validate()?;
@@ -719,9 +786,6 @@ impl SessionRegistry {
         };
         event.validate()?;
         let _ = self.events.send(event);
-        if let Some(events) = &self.application_events {
-            events.publish(ApplicationStateApiV1::ControlCenterV1);
-        }
         Ok(true)
     }
 }

@@ -17,10 +17,21 @@ const WAIT: Duration = Duration::from_millis(15);
 // Sparse input is synchronized on demand. Sustained capture publishes in bulk.
 const INDEX_ITEMS: usize = 256;
 
-type Reply = oneshot::Sender<Result<Snapshot>>;
+const MAX_READERS: usize = 32;
+const MAX_GAPS: usize = 1024;
+type SnapshotResult = Result<Arc<Snapshot>>;
+type Reply = oneshot::Sender<SnapshotResult>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::services) enum Admission {
+    Accepted,
+    Full,
+    Closed,
+    Filtered,
+}
 enum Command {
     Input(Box<[u8]>),
-    Snapshot(Reply),
+    Snapshot(u64),
     Close(Reply),
 }
 
@@ -31,6 +42,10 @@ pub struct CaptureStats {
     pub searchable: u64,
     pub dropped: u64,
     pub failed: u64,
+    pub gap_sources: usize,
+    pub gap_overflow: bool,
+    pub waiting: usize,
+    pub snapshots: u64,
 }
 #[derive(Default)]
 struct State {
@@ -38,6 +53,18 @@ struct State {
     items: usize,
     bytes: usize,
     closed: bool,
+    fences: BTreeMap<u64, Vec<Reply>>,
+    gaps: std::collections::BTreeSet<uuid::Uuid>,
+}
+impl State {
+    fn mark_gap(&mut self, key: uuid::Uuid) {
+        if self.gaps.len() < MAX_GAPS {
+            self.gaps.insert(key);
+            self.stats.gap_sources = self.gaps.len();
+        } else if !self.gaps.contains(&key) {
+            self.stats.gap_overflow = true;
+        }
+    }
 }
 #[derive(Clone)]
 pub(super) struct Writer {
@@ -64,41 +91,61 @@ impl Writer {
         self.state.lock().expect("capture admission").stats
     }
 
-    pub fn offer(&self, doc: SessionDocument) -> Result<()> {
-        // Charge the exact retained heap payload. Per-envelope overhead is bounded by MAX_ITEMS.
-        let data = serde_json::to_vec(&doc)?.into_boxed_slice();
-        let mut state = self.state.lock().expect("capture admission");
-        if state.closed || state.items >= MAX_ITEMS || data.len() > MAX_BYTES - state.bytes {
-            state.stats.dropped += 1;
-            return Ok(());
-        }
-        let bytes = data.len();
-        self.tx
-            .send(Command::Input(data))
-            .map_err(|_| anyhow::anyhow!("Columbus writer stopped"))?;
-        state.items += 1;
-        state.bytes += bytes;
-        state.stats.accepted += 1;
-        Ok(())
+    pub fn mark_gap(&self, key: uuid::Uuid) {
+        self.state.lock().expect("capture admission").mark_gap(key);
     }
 
-    pub fn snapshot(&self) -> Result<oneshot::Receiver<Result<Snapshot>>> {
-        self.fence(false)
+    pub fn has_gap(&self, key: uuid::Uuid) -> bool {
+        let state = self.state.lock().expect("capture admission");
+        state.stats.gap_overflow || state.gaps.contains(&key)
     }
-    pub fn close(&self) -> Result<oneshot::Receiver<Result<Snapshot>>> {
-        self.fence(true)
+
+    pub fn offer(&self, doc: SessionDocument) -> Result<Admission> {
+        let key = super::endpoint_key(&doc.source.owner, &doc.source.endpoint);
+        let data = serde_json::to_vec(&doc)?.into_boxed_slice();
+        let bytes = data.len();
+        let mut state = self.state.lock().expect("capture admission");
+        let result = if state.closed {
+            Admission::Closed
+        } else if state.items >= MAX_ITEMS || bytes > MAX_BYTES - state.bytes {
+            Admission::Full
+        } else if self.tx.send(Command::Input(data)).is_err() {
+            state.closed = true;
+            Admission::Closed
+        } else {
+            state.items += 1;
+            state.bytes += bytes;
+            state.stats.accepted += 1;
+            return Ok(Admission::Accepted);
+        };
+        state.stats.dropped += 1;
+        state.mark_gap(key);
+        Ok(result)
     }
-    fn fence(&self, close: bool) -> Result<oneshot::Receiver<Result<Snapshot>>> {
+
+    pub fn snapshot(&self) -> Result<oneshot::Receiver<SnapshotResult>> {
+        let mut state = self.state.lock().expect("capture admission");
+        anyhow::ensure!(!state.closed, "Columbus capture closed");
+        anyhow::ensure!(state.stats.waiting < MAX_READERS, "Columbus search busy");
+        let (tx, rx) = oneshot::channel();
+        let sequence = state.stats.accepted;
+        if !state.fences.contains_key(&sequence) {
+            self.tx
+                .send(Command::Snapshot(sequence))
+                .map_err(|_| anyhow::anyhow!("Columbus writer stopped"))?;
+        }
+        state.fences.entry(sequence).or_default().push(tx);
+        state.stats.waiting += 1;
+        Ok(rx)
+    }
+
+    pub fn close(&self) -> Result<oneshot::Receiver<SnapshotResult>> {
         let mut state = self.state.lock().expect("capture admission");
         anyhow::ensure!(!state.closed, "Columbus capture closed");
         let (tx, rx) = oneshot::channel();
-        state.closed = close;
+        state.closed = true;
         self.tx
-            .send(if close {
-                Command::Close(tx)
-            } else {
-                Command::Snapshot(tx)
-            })
+            .send(Command::Close(tx))
             .map_err(|_| anyhow::anyhow!("Columbus writer stopped"))?;
         Ok(rx)
     }
@@ -132,6 +179,7 @@ impl Worker {
         let mut written = 0;
         let mut changed = false;
         let mut last_error = None;
+        let mut gaps = Vec::new();
         for docs in groups.into_values() {
             let append = |docs: &[SessionDocument]| {
                 with_archive(&self.directory, &self.archive, |_, a| a.capture(docs))
@@ -141,7 +189,10 @@ impl Worker {
                     written += docs.len();
                     changed |= updated;
                 }
-                Err(e) if docs.len() == 1 => last_error = Some(e),
+                Err(e) if docs.len() == 1 => {
+                    gaps.push(super::endpoint_key(&docs[0].source.owner, &docs[0].source.endpoint));
+                    last_error = Some(e);
+                }
                 // Isolate conflicting provenance. Reopening after ambiguous I/O replays
                 // the stable keys before changing any already accepted evidence.
                 Err(_) => {
@@ -151,13 +202,19 @@ impl Worker {
                                 written += 1;
                                 changed |= updated;
                             }
-                            Err(e) => last_error = Some(e),
+                            Err(e) => {
+                                gaps.push(super::endpoint_key(&doc.source.owner, &doc.source.endpoint));
+                                last_error = Some(e);
+                            }
                         }
                     }
                 }
             }
         }
         let mut state = self.state.lock().expect("capture admission");
+        for key in gaps {
+            state.mark_gap(key);
+        }
         state.items -= batch.len();
         state.bytes -= batch.iter().map(|b| b.len()).sum::<usize>();
         state.stats.written += written as u64;
@@ -198,17 +255,40 @@ impl Worker {
                         since_checkpoint = 0;
                     }
                 }
-                Some(Command::Snapshot(reply)) => {
-                    let result = self.checkpoint();
+                Some(Command::Snapshot(sequence)) => {
+                    // Detach before reading the archive. A later metadata write
+                    // can then never join a snapshot already being evaluated.
+                    let waiting = self
+                        .state
+                        .lock()
+                        .expect("capture admission")
+                        .fences
+                        .remove(&sequence)
+                        .expect("registered fence");
+                    let result = self.checkpoint().map(Arc::new);
                     if result.is_ok() {
                         since_checkpoint = 0;
                     }
-                    let _ = reply.send(result);
+                    let mut state = self.state.lock().expect("capture admission");
+                    state.stats.waiting -= waiting.len();
+                    state.stats.snapshots += 1;
+                    drop(state);
+                    for reply in waiting {
+                        let _ = reply.send(match &result {
+                            Ok(s) => Ok(s.clone()),
+                            Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                        });
+                    }
                 }
                 Some(Command::Close(reply)) => {
-                    let result = self.checkpoint().context("drain Columbus capture");
+                    let result = self
+                        .checkpoint()
+                        .map(Arc::new)
+                        .context("drain Columbus capture");
                     // A successful shutdown acknowledgment also releases the index writer lock.
-                    if let Ok(mut archive) = self.archive.lock() { archive.take(); }
+                    if let Ok(mut archive) = self.archive.lock() {
+                        archive.take();
+                    }
                     let _ = reply.send(result);
                     break;
                 }

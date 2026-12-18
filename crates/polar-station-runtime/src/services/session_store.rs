@@ -15,6 +15,10 @@ pub(super) struct SessionOperationProgress {
     pub thread: Option<String>,
     pub stage: String,
 }
+fn restore_key(record: &polar_station_workspace::ManagedSessionRecord) -> String {
+    format!("command-restore/{}/{}", record.id, record.server_generation)
+}
+
 fn runtime_metadata(state: &SessionRuntimeState) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "schema_version":state.schema_version, "revision":state.revision,
@@ -26,8 +30,8 @@ impl SessionStore {
     pub fn from_database(database: HostDatabase) -> Self {
         Self { database }
     }
-    pub(super) fn settings_repository(&self) -> polar_station_settings::SettingsRepository {
-        polar_station_settings::SettingsRepository::from_database(self.database.clone())
+    pub(super) fn settings_repository(&self) -> polar_station_store_sqlite::SettingsRepository {
+        polar_station_store_sqlite::SettingsRepository::from_database(self.database.clone())
     }
     
     pub fn load_runtime_or_initialize(&self) -> anyhow::Result<SessionRuntimeState> {
@@ -114,6 +118,12 @@ impl SessionStore {
             Ok(())
         })?)
     }
+    pub(super) fn operation_result(&self, key: String) -> anyhow::Result<Option<String>> {
+        Ok(self.database.runtime()?.read_blocking(move |db| db.query_row(
+            "SELECT response FROM station_session_operation WHERE operation_key=?1", [key], |r| r.get(0)
+        ))?)
+    }
+
     pub(super) fn operation_progress(&self, key: &str) -> anyhow::Result<SessionOperationProgress> {
         let key = key.to_owned();
         Ok(self.database.runtime()?.read_blocking(move |db| db.query_row(
@@ -149,6 +159,33 @@ impl SessionStore {
         })?)
     }
 
+    // One durable admission per previous incarnation of each work item.
+    // A process crash or lost reply cannot authorize another dispatch.
+    pub(super) fn admit_restores(
+        &self,
+        records: &[polar_station_workspace::ManagedSessionRecord],
+    ) -> anyhow::Result<Vec<bool>> {
+        let intents: Vec<_> = records.iter().map(|record| (
+            restore_key(record), record.execution_target_id.to_string(), record.id.to_string(),
+        )).collect();
+        Ok(self.database.runtime()?.write_blocking(move |connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut admitted = Vec::with_capacity(intents.len());
+            {
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO station_session_operation(operation_key,fingerprint,stage,target_id,terminal_id,updated_ms)
+                     VALUES(?1,?1,'command_restore',?2,?3,unixepoch('subsec')*1000)
+                     ON CONFLICT(operation_key) DO NOTHING"
+                )?;
+                for intent in intents {
+                    admitted.push(insert.execute(intent)? == 1);
+                }
+            }
+            tx.commit()?;
+            Ok(admitted)
+        })?)
+    }
+
     pub fn save_runtime(
         &self,
         previous: &SessionRuntimeState,
@@ -171,6 +208,11 @@ impl SessionStore {
             .filter(|(i, row)| previous.sessions.get(*i) != Some(*row))
             .map(|(_, row)| serde_json::to_string(row))
             .collect::<Result<Vec<_>, _>>()?;
+        let verified: Vec<_> = previous.sessions.iter().zip(&state.sessions)
+            .filter(|(old, new)| old.server_generation != new.server_generation
+                && new.status == polar_station_workspace::SessionRecoveryStatus::Ready
+                && matches!(new.launch.process, polar_station_workspace::ProcessRestoreSpec::Command { .. }))
+            .map(|(old, _)| restore_key(old)).collect();
         let bytes = runtime_metadata(state);
         self.database.runtime()?.write_blocking(move |connection| {
             let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -180,6 +222,13 @@ impl SessionStore {
                 for record in changed {
                     insert.execute([record])?;
                 }
+            }
+            if !verified.is_empty() {
+                let mut finish = tx.prepare_cached(
+                    "UPDATE station_session_operation SET status='completed',response='{}',updated_ms=unixepoch('subsec')*1000
+                     WHERE operation_key=?1 AND stage='command_restore' AND response IS NULL"
+                )?;
+                for key in verified { finish.execute([key])?; }
             }
             write_document(&tx, HostDocument::SessionRuntime, &bytes)?;
             tx.commit()?;

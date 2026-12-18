@@ -38,6 +38,7 @@ import CPolarStationDesktopClient
         public let waiting_hosts: [String]
         public let keys: [KeyChoice]
         public let can_confirm_key, picker_can_recheck: Bool
+        public let can_restore_handle, can_save_handle: Bool
         public let picker_status, key_candidate: String?
         public let can_save_name_only: Bool
         public let login_pending: Bool
@@ -105,6 +106,7 @@ import CPolarStationDesktopClient
         public var keep_label: String
     }
     public struct Effect: Decodable {
+        public let identity: SSHDeviceKey?
         public let request: HostTransferRequestV1?
         public let replace_setup_id: String?
         public let status: ToolSetupStatus?
@@ -124,7 +126,7 @@ import CPolarStationDesktopClient
         public let confirmation: PolarTmuxJSONValue?
         public let settings: CodexControlSettingsV1?
         public let codex_revision: UInt64?
-        private enum CodingKeys: String, CodingKey { case type, token, machine, previous, setup, replace_setup_id, status, key, phase, setup_id, trust_only, source, destination, expected_revision, change, settings, request, bundle, confirmation, title, detail, fingerprint, accept_label }
+        private enum CodingKeys: String, CodingKey { case type, token, machine, identity, previous, setup, replace_setup_id, status, key, phase, setup_id, trust_only, source, destination, expected_revision, change, settings, request, bundle, confirmation, title, detail, fingerprint, accept_label }
         public init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             title = try c.decodeIfPresent(String.self, forKey: .title)
@@ -144,6 +146,7 @@ import CPolarStationDesktopClient
             trust_only = try c.decodeIfPresent(Bool.self, forKey: .trust_only)
             machine = try c.decodeIfPresent(MachineConnectionV1.self, forKey: .machine)
             confirmation = try c.decodeIfPresent(PolarTmuxJSONValue.self, forKey: .confirmation)
+            identity = try c.decodeIfPresent(SSHDeviceKey.self, forKey: .identity)
             previous = try c.decodeIfPresent(PreviousSshKeyV1.self, forKey: .previous)
             type = try c.decode(String.self, forKey: .type)
             token = try c.decodeIfPresent(UInt64.self, forKey: .token)

@@ -11,6 +11,7 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 polar-station-client = { workspace = true, features = ["desktop-pairing"] }
 polar-local-access-runtime.workspace = true
+polar-station-settings.workspace = true
 polar-station-workspace.workspace = true
 polar-station-protocol.workspace = true
 polar-tmux-types.workspace = true

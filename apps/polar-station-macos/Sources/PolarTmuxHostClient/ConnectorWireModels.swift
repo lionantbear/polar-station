@@ -6,7 +6,7 @@ public struct MessageConnectorV1: Codable, Equatable, Sendable {
     public var host_id = ""
     public var provider = "telegram"
     public var connection_ref: String?
-    public var enabled = true
+    public var enabled = false
     public var allowed_source_hosts: [String] = []
     public init() {}
 }
@@ -15,7 +15,7 @@ public struct CodexMessageRouteV1: Codable, Equatable, Sendable {
     public var thread_id: String?
     public var connector_id = ""
     public var destination_ref = "current"
-    public var enabled = true
+    public var enabled = false
     public init() {}
 }
 public struct MessageConnectorSettingsV1: Codable, Equatable, Sendable {

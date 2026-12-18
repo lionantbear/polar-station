@@ -1,4 +1,5 @@
 pub mod chat;
+pub mod notify;
 pub mod conversation;
 pub use conversation::*;
 pub mod inquiry;

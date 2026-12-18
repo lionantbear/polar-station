@@ -9,20 +9,29 @@ pub enum AgentSource {
     Secretive,
     SecureEnclave,
     StationPrivate,
+    PasswordFido2,
     Fido2,
     Tpm,
 }
 
 impl AgentSource {
+    /// Includes device choice, PIN, hardware response and local IPC.
+    pub const PRIVATE_SIGN_SECS: u64 = 95;
+    pub const HANDSHAKE_SECS: u64 = 35;
+
+    pub fn signing_allowance(self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self.requires_station_ssh() { Self::PRIVATE_SIGN_SECS } else { 0 })
+    }
+
     pub fn requires_station_ssh(self) -> bool {
-        self == Self::StationPrivate
+        matches!(self, Self::StationPrivate | Self::PasswordFido2)
     }
 
     pub fn supports_station_ssh(self) -> bool {
         match self {
             Self::DefaultAgent | Self::Tpm | Self::Secretive => true,
             Self::SecureEnclave => cfg!(target_os = "macos"),
-            Self::StationPrivate => cfg!(any(target_os = "linux", target_os = "macos")),
+            Self::StationPrivate | Self::PasswordFido2 => cfg!(any(target_os = "linux", target_os = "macos")),
             Self::OpenSsh | Self::Fido2 => false,
         }
     }
@@ -104,6 +113,7 @@ impl SshPublicKey {
             "ecdsa-sha2-nistp384" => "ECDSA P-384",
             "ecdsa-sha2-nistp521" => "ECDSA P-521",
             "sk-ssh-ed25519@openssh.com" => "Ed25519 · FIDO2",
+            "sk-ecdsa-sha2-nistp384@openssh.com" => "ECDSA P-384 · FIDO2",
             "sk-ecdsa-sha2-nistp256@openssh.com" => "ECDSA P-256 · FIDO2",
             "" => "SSH public key",
             other => other,
@@ -289,7 +299,7 @@ pub(crate) mod agent {
                 let config = effective(destination, &[]).await?;
                 configured_agent_socket(&config)?
             }
-            AgentSource::StationPrivate => return Err(invalid("This key is available only through Polar SSH")),
+            AgentSource::StationPrivate | AgentSource::PasswordFido2 => return Err(invalid("This key is available only through Polar SSH")),
             AgentSource::Fido2 => return Err(invalid("FIDO2 uses a device-bound OpenSSH key handle")),
             AgentSource::SecureEnclave => return Err(invalid("Secure Enclave uses a connection-specific SSH agent")),
             AgentSource::DefaultAgent => default(),
@@ -343,6 +353,10 @@ pub(crate) mod agent {
     }
 
     pub async fn list_keys(destination: &str, source: AgentSource) -> io::Result<Vec<AgentKey>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if source == AgentSource::PasswordFido2 {
+            return tokio::task::spawn_blocking(crate::managed::fido::catalog::list).await?;
+        }
         #[cfg(target_os = "linux")]
         if source == AgentSource::StationPrivate {
             return crate::private_tpm::list().await;

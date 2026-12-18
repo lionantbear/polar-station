@@ -1,5 +1,5 @@
-use crate::{SettingsSectionUpdateV1, SettingsV1, ValidationError};
-use polar_station_store_sqlite::{read_document, write_document, HostDatabase, HostDocument};
+use polar_station_settings::{SettingsSectionUpdateV1, SettingsV1, ValidationError};
+use crate::{read_document, write_document, HostDatabase, HostDocument};
 use rusqlite::{Connection, TransactionBehavior};
 use std::path::{Path, PathBuf};
 
@@ -9,9 +9,9 @@ pub struct SettingsRepository {
 }
 
 impl SettingsRepository {
-    pub fn load_columbus_prompt(&self) -> Result<crate::ColumbusPromptSettings, RepositoryError> {
+    pub fn load_columbus_prompt(&self) -> Result<polar_station_settings::ColumbusPromptSettings, RepositoryError> {
         use std::io::Read;
-        let mut settings: crate::ColumbusPromptSettings = self.load_module(HostDocument::ColumbusPrompt)?;
+        let mut settings: polar_station_settings::ColumbusPromptSettings = self.load_module(HostDocument::ColumbusPrompt)?;
         if settings.revision == 0 {
             let file = self.path().with_file_name("columbus").join("review-prompt.md");
             match std::fs::File::open(file) {
@@ -28,9 +28,9 @@ impl SettingsRepository {
         Ok(settings)
     }
 
-    pub fn update_columbus_prompt(&self, expected_revision: u64, instruction: Option<String>) -> Result<crate::ColumbusPromptSettings, UpdateError> {
+    pub fn update_columbus_prompt(&self, expected_revision: u64, instruction: Option<String>) -> Result<polar_station_settings::ColumbusPromptSettings, UpdateError> {
         self.update_module(HostDocument::ColumbusPrompt, expected_revision,
-            crate::ColumbusPromptSettings {revision: expected_revision, instruction})
+            polar_station_settings::ColumbusPromptSettings {revision: expected_revision, instruction})
     }
 
     pub fn load_voice(&self) -> Result<polar_dictate::VoiceSettings, RepositoryError> {
@@ -65,37 +65,37 @@ impl SettingsRepository {
 
     pub fn load_message_connectors(
         &self,
-    ) -> Result<crate::MessageConnectorSettingsV1, RepositoryError> {
+    ) -> Result<polar_station_settings::MessageConnectorSettingsV1, RepositoryError> {
         self.load_module(HostDocument::MessageConnectors)
     }
     pub fn update_message_connectors(
         &self,
         expected_revision: u64,
-        settings: crate::MessageConnectorSettingsV1,
-    ) -> Result<crate::MessageConnectorSettingsV1, UpdateError> {
+        settings: polar_station_settings::MessageConnectorSettingsV1,
+    ) -> Result<polar_station_settings::MessageConnectorSettingsV1, UpdateError> {
         self.update_module(HostDocument::MessageConnectors, expected_revision, settings)
     }
-    pub fn load_codex_control(&self) -> Result<crate::CodexControlSettingsV1, RepositoryError> {
+    pub fn load_codex_control(&self) -> Result<polar_station_settings::CodexControlSettingsV1, RepositoryError> {
         self.load_module(HostDocument::CodexControl)
     }
 
     pub fn update_codex_control(
         &self,
         expected_revision: u64,
-        settings: crate::CodexControlSettingsV1,
-    ) -> Result<crate::CodexControlSettingsV1, UpdateError> {
+        settings: polar_station_settings::CodexControlSettingsV1,
+    ) -> Result<polar_station_settings::CodexControlSettingsV1, UpdateError> {
         self.update_module(HostDocument::CodexControl, expected_revision, settings)
     }
 
-    pub fn load_imessage_sender(&self) -> Result<crate::ImessageSenderSettingsV1, RepositoryError> {
+    pub fn load_imessage_sender(&self) -> Result<polar_station_settings::ImessageSenderSettingsV1, RepositoryError> {
         self.load_module(HostDocument::ImessageSender)
     }
 
     pub fn update_imessage_sender(
         &self,
         expected_revision: u64,
-        settings: crate::ImessageSenderSettingsV1,
-    ) -> Result<crate::ImessageSenderSettingsV1, UpdateError> {
+        settings: polar_station_settings::ImessageSenderSettingsV1,
+    ) -> Result<polar_station_settings::ImessageSenderSettingsV1, UpdateError> {
         self.update_module(HostDocument::ImessageSender, expected_revision, settings)
     }
 
@@ -136,7 +136,7 @@ impl SettingsRepository {
                             .ok_or(RepositoryError::RevisionExhausted)?,
                     );
                     if value.invalidates_codex_bindings(&current)
-                        && !polar_station_store_sqlite::advance_codex_binding_revisions(
+                        && !crate::advance_codex_binding_revisions(
                             &transaction,
                         )
                         .map_err(RepositoryError::from)?
@@ -199,7 +199,7 @@ impl SettingsRepository {
         })()))?
     }
 
-    pub fn save_codex_template(&self, template: crate::CodexSessionTemplateV1) -> Result<Option<Vec<crate::CodexSessionTemplateV1>>, RepositoryError> {
+    pub fn save_codex_template(&self, template: polar_station_settings::CodexSessionTemplateV1) -> Result<Option<Vec<polar_station_settings::CodexSessionTemplateV1>>, RepositoryError> {
         template.validate()?;
         self.database.runtime()?.write_blocking(move |connection| Ok((|| {
             let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -247,7 +247,7 @@ trait ControlDocument:
     }
 }
 
-impl ControlDocument for crate::ColumbusPromptSettings {
+impl ControlDocument for polar_station_settings::ColumbusPromptSettings {
     fn validate(&self) -> Result<(), ValidationError> { self.validate() }
     fn revision(&self) -> u64 { self.revision }
     fn set_revision(&mut self, revision: u64) { self.revision = revision; }
@@ -265,7 +265,7 @@ impl ControlDocument for polar_dictate::VoiceSettings {
         self.revision = revision;
     }
 }
-impl ControlDocument for crate::CodexControlSettingsV1 {
+impl ControlDocument for polar_station_settings::CodexControlSettingsV1 {
     fn normalize_legacy(&mut self) {
         if !self.enabled {
             self.enabled = true;
@@ -290,7 +290,7 @@ impl ControlDocument for crate::CodexControlSettingsV1 {
         self.revision = revision;
     }
 }
-impl ControlDocument for crate::ImessageSenderSettingsV1 {
+impl ControlDocument for polar_station_settings::ImessageSenderSettingsV1 {
     fn validate(&self) -> Result<(), ValidationError> {
         self.validate()
     }
@@ -301,7 +301,7 @@ impl ControlDocument for crate::ImessageSenderSettingsV1 {
         self.revision = revision;
     }
 }
-impl ControlDocument for crate::MessageConnectorSettingsV1 {
+impl ControlDocument for polar_station_settings::MessageConnectorSettingsV1 {
     fn validate(&self) -> Result<(), ValidationError> {
         self.validate()
     }
@@ -392,7 +392,7 @@ pub enum RepositoryError {
     #[error(transparent)]
     Validation(#[from] ValidationError),
     #[error(transparent)]
-    Store(#[from] polar_station_store_sqlite::StoreError),
+    Store(#[from] crate::StoreError),
     #[error(transparent)]
     Runtime(#[from] polar_sqlite_runtime::SqliteRuntimeError),
     #[error(transparent)]

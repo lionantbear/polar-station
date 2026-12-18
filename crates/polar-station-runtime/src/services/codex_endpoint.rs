@@ -16,6 +16,7 @@ pub(super) struct EndpointEvent {
 }
 
 pub(super) struct CodexEndpoint {
+    pub(super) codex_home: Option<String>,
     pub(super) input_filter: tokio::sync::OnceCell<Result<String, String>>,
     pub(super) reading_page: std::sync::Mutex<Option<super::codex_conversation::ReadingPage>>,
     handle: SessionRequests,
@@ -47,6 +48,10 @@ impl CodexEndpoint {
         )
         .await
         .map_err(|_| RpcFailure::Unavailable)?;
+        let codex_home = match &client {
+            polar_inhouse_backend_codex::client::AppServerClient::Remote(remote) => remote.codex_home().map(str::to_owned),
+            _ => None,
+        };
         let handle = SessionRequests::new(&client);
         let connected = Arc::new(AtomicBool::new(true));
         let live = connected.clone();
@@ -95,6 +100,7 @@ impl CodexEndpoint {
             let _ = client.shutdown().await;
         });
         Ok(Self {
+            codex_home,
             reading_page: Default::default(),
             input_filter: Default::default(),
             handle,
@@ -117,6 +123,16 @@ impl CodexEndpoint {
     /// endpoints the owned forwarding lease remains in `forward`.
     pub fn local_socket_path(&self) -> &str {
         &self.local_socket_path
+    }
+
+    pub async fn thread_metadata(&self, thread: &str) -> Result<Value, RpcFailure> {
+        if !self.connected() { return Err(RpcFailure::Unavailable); }
+        self.handle.thread_metadata(thread).await
+    }
+
+    pub async fn observe_thread(&self, thread: &str) -> Result<Value, RpcFailure> {
+        if !self.connected() { return Err(RpcFailure::Unavailable); }
+        self.handle.observe_thread(thread).await
     }
 
     pub async fn request(&self, method: &'static str, params: Value) -> Result<Value, RpcFailure> {

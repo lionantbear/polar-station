@@ -120,6 +120,10 @@ impl SessionClient {
 }
 #[async_trait::async_trait]
 impl SessionBackend for SessionClient {
+    async fn resolve_input(&self, input: ResolveInput) -> Result<InputResolution> {
+        self.target(&input.target_id)?;
+        self.call(Request::ResolveInput { input }).await
+    }
     async fn show(&self, principal: &str, input: polar_station_session::ShowRequest) -> Result<polar_station_session::ShownSession> {
         self.target(&input.reference.target_id)?;
         self.call(Request::Show { principal: principal.into(), input }).await

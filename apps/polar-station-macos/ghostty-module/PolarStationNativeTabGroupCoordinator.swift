@@ -51,8 +51,6 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
     private weak var observedTabGroup: NSWindowTabGroup?
     private var nativeTransferID: UUID?
     var terminalFocusSettled: (@MainActor (String, Ghostty.SurfaceView) -> Void)?
-    var nativeSelectionRequested: (@MainActor (TerminalController) -> Void)?
-    var nativeTransferRequested: (@MainActor (TerminalController, NSWindow, @escaping (Bool) -> Void) -> Bool)?
     var nativeTransferRecoveryFailed: (@MainActor (NSWindow) -> Void)?
     var nativeOrderChanged: (@MainActor ([String], UInt64) -> Void)?
 
@@ -74,8 +72,12 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
 
     func nativeTabOrderChanged() {
         guard foldDragTabID == nil, nativeTransferID == nil, let order = nativeTabOrder(), order != expectedTabIDs,
-              displayedTabOrder() == order,
-              let nativeOrderChanged else { return }
+              displayedTabOrder() == order else { return }
+        persistVisibleOrder(order)
+    }
+
+    private func persistVisibleOrder(_ order: [String]) {
+        guard let nativeOrderChanged else { return }
         let ordinaryCount = order.filter { !foldedTabIDs.contains($0) }.count
         // A native reorder must keep the two sets of visible members contiguous.
         // Cross-group drops are handled by the drag destination on the same strip.
@@ -121,8 +123,7 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         tabOrderObservation = nil
         observedTabGroup = group
         tabOrderObservation = group.observe(\.windows, options: [.new]) { [weak self] group, _ in
-            // AppKit has already previewed a transfer. Restore the source before
-            // asking for its destination; callbacks from our own repair are ignored.
+            // Also reconcile unexpected group changes made outside pointer tracking.
             MainActor.assumeIsolated {
                 guard let self, !self.isMutatingNativeTabs else { return }
                 DispatchQueue.main.async { [weak self, weak group] in
@@ -138,12 +139,7 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         }
     }
 
-    private func handleNativeTabGroupChange(
-        from sourceGroup: NSWindowTabGroup,
-        priorSelection: NSWindow? = nil,
-        priorResponder: NSResponder? = nil,
-        cancelled: Bool = false
-    ) {
+    private func handleNativeTabGroupChange(from sourceGroup: NSWindowTabGroup) {
         guard nativeTransferID == nil else { return }
         // AppKit can replace the group object during an ordinary reorder.
         if nativeTabOrder() != nil {
@@ -152,49 +148,24 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             return
         }
         let sourceControllers = expectedTabIDs.compactMap { controllers[$0] }
-        guard let moved = sourceControllers.first(where: { controller in
+        guard sourceControllers.contains(where: { controller in
             guard let window = controller.window else { return false }
             return !sourceGroup.windows.contains(window)
         }), let anchor = sourceGroup.windows.first(where: { window in
             sourceControllers.contains { $0.window === window }
         }) else { return }
-        let selected = priorSelection
-            ?? selectionIngressState.effectiveSelectedTabID.flatMap { controllers[$0]?.window }
-            ?? anchor
-        let responder = priorResponder ?? selected.firstResponder
+        let selected = selectionIngressState.effectiveSelectedTabID.flatMap { controllers[$0]?.window } ?? anchor
+        let responder = selected.firstResponder
         let fullscreen = anchor.styleMask.contains(.fullScreen)
         let id = UUID()
         nativeTransferID = id
-        presentationLogger.notice("Native Tab transfer: source anchor=\(anchor.windowNumber) selected=\(selected.windowNumber) moved=\(moved.window?.windowNumber ?? -1) fullscreen=\(fullscreen)")
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let parent = await restoreNativeTransfer(id, anchor: anchor, selected: selected, responder: responder, fullscreen: fullscreen)
+            let restored = await restoreNativeTransfer(id, anchor: anchor, selected: selected,
+                                                       responder: responder, fullscreen: fullscreen)
             guard nativeTransferID == id else { return }
-            guard let parent else {
-                nativeTransferID = nil
-                nativeTransferRecoveryFailed?(anchor)
-                return
-            }
-            guard !cancelled,
-                  nativeTransferRequested?(moved, parent, { [weak self] confirmed in
-                      guard let self, self.nativeTransferID == id else { return }
-                      if confirmed {
-                          self.nativeTransferID = nil
-                      } else {
-                          Task { @MainActor [weak self] in
-                              guard let self else { return }
-                              let restored = await self.restoreNativeTransfer(
-                                  id, anchor: anchor, selected: selected, responder: responder, fullscreen: fullscreen
-                              )
-                              guard self.nativeTransferID == id else { return }
-                              self.nativeTransferID = nil
-                              if restored == nil { self.nativeTransferRecoveryFailed?(anchor) }
-                          }
-                      }
-                  }) == true else {
-                nativeTransferID = nil
-                return
-            }
+            nativeTransferID = nil
+            if restored == nil { nativeTransferRecoveryFailed?(anchor) }
         }
     }
 
@@ -631,9 +602,8 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
             foldedStrip.unmount()
             return
         }
-        NativeFoldedTabDrag.observe(bar) { [weak self] tab, track in
-            guard let self else { track(); return }
-            self.trackFoldedTabDrag(from: tab, track: track)
+        NativeFoldedTabDrag.observe(bar) { [weak self] tab, gesture in
+            self?.trackFoldedTabDrag(from: tab, gesture: gesture)
         }
         let expanded = showsFoldedTabs && !foldedTabIDs.isEmpty
         let boundaryIndex = expectedTabIDs.prefix { !foldedTabIDs.contains($0) }.count
@@ -699,23 +669,23 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         return window.convertToScreen(view.convert(view.bounds, to: nil))
     }
 
-    private struct OrdinaryTabSlot {
+    private struct TabSlot {
         let id: String
         let frame: NSRect
     }
 
-    private func ordinaryTabSlots(in bar: NSView) -> [OrdinaryTabSlot] {
+    private func tabSlots(in bar: NSView) -> [TabSlot] {
         guard let strip = screenFrame(bar) else { return [] }
         return expectedTabIDs.compactMap { id in
-            guard !foldedTabIDs.contains(id), let accessory = focusButtons[id],
+            guard let accessory = focusButtons[id],
                   let tab = nativeTabButton(for: accessory), tab.isDescendant(of: bar),
                   let frame = screenFrame(tab), frame.width > 0 else { return nil }
             let visible = frame.intersection(strip)
-            return visible.isEmpty ? nil : OrdinaryTabSlot(id: id, frame: visible)
+            return visible.isEmpty ? nil : TabSlot(id: id, frame: visible)
         }
     }
 
-    private func ordinaryDrop(at point: NSPoint, in slots: [OrdinaryTabSlot])
+    private func tabDrop(at point: NSPoint, in slots: [TabSlot])
         -> (placement: NativeTabGroupPlacement, marker: NSRect)? {
         guard !foldedStrip.contains(screenPoint: point),
               let slot = slots.first(where: { $0.frame.insetBy(dx: -1, dy: 0).contains(point) })
@@ -732,76 +702,67 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         foldInsertionMarker.removeFromSuperview()
     }
 
-    private func trackFoldedTabDrag(from view: NSView, track: () -> Void) {
-        guard foldDragTabID == nil, catalogTabIDs.count > 1,
+    private func trackFoldedTabDrag(from view: NSView, gesture: NativeFoldedTabDrag.Gesture) {
+        let bar = gesture.bar
+        guard foldDragTabID == nil, nativeTransferID == nil, catalogTabIDs.count > 1,
               let tabID = expectedTabIDs.first(where: {
                   focusButtons[$0].flatMap(nativeTabButton(for:)) === view
-              }) else {
-            track()
-            return
-        }
-        let folded = foldedTabIDs.contains(tabID)
-        let bar = view.firstSuperview(withClassName: "NSTabBar")
-        let sourceGroup = controllers[tabID]?.window?.tabGroup
-        let priorSelection = selectionIngressState.effectiveSelectedTabID.flatMap { controllers[$0]?.window }
-            ?? sourceGroup?.selectedWindow
-        let priorResponder = priorSelection?.firstResponder
-        // AppKit moves the Tab views while previewing a reorder, including
-        // across the boundary. Keep the original ordinary insertion slots.
-        let restoreSlots = folded && showsFoldedTabs ? bar.map(ordinaryTabSlots(in:)) ?? [] : []
-        let canFold = catalogTabIDs.count - foldedTabIDs.count > 1
+              }), let group = controllers[tabID]?.window?.tabGroup,
+              nativeTabOrder() == expectedTabIDs else { return }
+
+        let selected = group.selectedWindow
+        let order = expectedTabIDs
+        let membership = foldedTabIDs
+        let folded = membership.contains(tabID)
+        let slots = tabSlots(in: bar).filter { folded || !membership.contains($0.id) }
+        let canFold = !folded && catalogTabIDs.count - membership.count > 1
         foldDragTabID = tabID
-        var drop: (NativeTabGroupOperation, NativeTabGroupPlacement?)?
-        var cancelled = false
-        NativeFoldedTabDrag.trackEvents(during: track) { [self] event in
-            if event.type == .keyDown, event.keyCode == 53 {
-                cancelled = true
+        let end = gesture.follow { [self] point in
+            guard let point else {
                 foldedStrip.highlight(false)
                 foldInsertionMarker.removeFromSuperview()
-            }
-            guard !cancelled, event.type == .leftMouseDragged || event.type == .leftMouseUp else { return }
-            let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
-            let foldsHere = !folded && canFold && foldedStrip.contains(screenPoint: point)
-            let restore = restoreSlots.isEmpty ? nil : ordinaryDrop(at: point, in: restoreSlots)
-            if event.type == .leftMouseUp {
-                if foldsHere { drop = (.fold, nil) }
-                else if let restore { drop = (.restore, restore.placement) }
                 return
             }
-            foldedStrip.highlight(foldsHere)
-            if let marker = restore?.marker, let host = bar?.superview, let window = host.window {
-                if foldInsertionMarker.superview !== host {
-                    host.addSubview(foldInsertionMarker, positioned: .above, relativeTo: bar)
-                }
-                foldInsertionMarker.frame = host.convert(window.convertFromScreen(marker), from: nil)
-            } else {
+            foldedStrip.highlight(canFold && foldedStrip.contains(screenPoint: point))
+            guard let drop = tabDrop(at: point, in: slots), drop.placement.neighbor != tabID,
+                  let host = bar.superview, let window = host.window else {
                 foldInsertionMarker.removeFromSuperview()
+                return
             }
+            if foldInsertionMarker.superview !== host {
+                host.addSubview(foldInsertionMarker, positioned: .above, relativeTo: bar)
+            }
+            foldInsertionMarker.frame = host.convert(window.convertFromScreen(drop.marker), from: nil)
         }
         finishFoldDrag()
-
-        if let (operation, placement) = drop {
-            // Discard AppKit's reorder preview before committing membership and
-            // placement through the existing workspace action.
-            if nativeTabOrder() != expectedTabIDs {
-                tabTreeMutationDepth += 1
-                reorderTabs(expectedTabIDs.compactMap { controllers[$0] })
-                tabTreeMutationDepth -= 1
-            }
-            tabGroupAction?(operation, tabID, placement)
-        } else {
-            if let sourceGroup, nativeTabOrder() == nil {
-                handleNativeTabGroupChange(
-                    from: sourceGroup, priorSelection: priorSelection,
-                    priorResponder: priorResponder, cancelled: cancelled
-                )
-            } else {
-                nativeTabOrderChanged()
-                if let key = controllers.values.first(where: { $0.window?.isKeyWindow == true }) {
-                    nativeSelectionRequested?(key)
-                }
-            }
+        guard let end, expectedTabIDs == order, foldedTabIDs == membership,
+              currentNativeTabBar() === bar, controllers[tabID]?.window?.tabGroup === group,
+              group.selectedWindow === selected, nativeTabOrder() == order else { return }
+        if canFold && foldedStrip.contains(screenPoint: end) {
+            tabGroupAction?(.fold, tabID, nil)
+            return
         }
+        guard let placement = tabDrop(at: end, in: slots)?.placement,
+              placement.neighbor != tabID else { return }
+        if folded && !membership.contains(placement.neighbor) {
+            tabGroupAction?(.restore, tabID, placement)
+            return
+        }
+
+        var reordered = order.filter { $0 != tabID }
+        guard let index = reordered.firstIndex(of: placement.neighbor) else { return }
+        reordered.insert(tabID, at: index + (placement.after ? 1 : 0))
+        guard reordered != order else { return }
+        tabTreeMutationDepth += 1
+        reorderTabs(reordered.compactMap { controllers[$0] }, anchoredAt: selected)
+        tabTreeMutationDepth -= 1
+        guard nativeTabOrder() == reordered else {
+            tabTreeMutationDepth += 1
+            reorderTabs(order.compactMap { controllers[$0] }, anchoredAt: selected)
+            tabTreeMutationDepth -= 1
+            return
+        }
+        persistVisibleOrder(reordered)
     }
 
     @objc private func focusClicked(_ sender: NSButton) {
@@ -1317,13 +1278,17 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
         if controller.focusedSurface !== surface {
             controller.focusedSurfaceDidChange(to: surface)
         }
-        if window.firstResponder !== surface {
+        // A mounted table or path editor already owns keyboard focus.
+        let childFocused = surface.stationNativeContent.map { content in
+            (window.firstResponder as? NSView)?.isDescendant(of: content) == true
+        } ?? false
+        if window.firstResponder !== surface && !childFocused {
             _ = window.makeFirstResponder(surface)
         }
         if request.observe(
             selectedTabID: selectedManagedTabID(),
             focusedPaneID: controller.focusedSurface === surface ? request.paneID : nil,
-            firstResponderPaneID: window.firstResponder === surface ? request.paneID : nil
+            firstResponderPaneID: childFocused || window.firstResponder === surface ? request.paneID : nil
         ) {
             StationOperationTrace.record(4, identity: request.paneID)
             pendingFocusRequest = nil
@@ -1480,47 +1445,97 @@ final class PolarStationNativeTabGroupCoordinator: NSObject {
     }
 }
 
-/// Observes AppKit's existing drag loop without replacing native event tracking.
+/// Intercept AppKit before its drag loop can select or detach a managed Tab.
 @MainActor
 final class NativeFoldedTabDrag {
     private static var barKey: UInt8 = 0
-    private static var eventObserver: ((NSEvent) -> Void)?
-    private let track: (NSView, () -> Void) -> Void
+    private let track: (NSView, Gesture) -> Void
 
-    private init(track: @escaping (NSView, () -> Void) -> Void) {
+    private init(track: @escaping (NSView, Gesture) -> Void) {
         self.track = track
     }
 
-    static func observe(_ bar: NSView, track: @escaping (NSView, () -> Void) -> Void) {
+    static func observe(_ bar: NSView, track: @escaping (NSView, Gesture) -> Void) {
         guard installed else { return }
         objc_setAssociatedObject(bar, &barKey, NativeFoldedTabDrag(track: track), .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
-    static func trackEvents(during tracking: () -> Void, observe: @escaping (NSEvent) -> Void) {
-        let previous = eventObserver
-        eventObserver = observe
-        defer { eventObserver = previous }
-        tracking()
+    @MainActor struct Gesture {
+        let bar: NSView
+        let window: NSWindow
+        let strip: NSRect
+        let first: NSEvent
+
+        // Leaving the strip clears the preview. Only release commits a drop.
+        func follow(preview: (NSPoint?) -> Void) -> NSPoint? {
+            var event = first
+            while true {
+                guard bar.window === window, window.isVisible, !bar.isHiddenOrHasHiddenAncestor else { return nil }
+                if event.type == .keyDown {
+                    if event.keyCode == 53 { return nil }
+                } else {
+                    let point = event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
+                    let inside = (event.window == nil || event.window === window) && strip.contains(point)
+                    if event.type == .leftMouseUp { return inside ? point : nil }
+                    preview(inside ? point : nil)
+                }
+                guard let next = nextPointerEvent() else { return nil }
+                event = next
+            }
+        }
     }
 
-    static func didDequeue(_ event: NSEvent) {
-        eventObserver?(event)
+    private static func nextPointerEvent() -> NSEvent? {
+        repeat {
+            if let event = NSApp.nextEvent(matching: [.leftMouseDragged, .leftMouseUp, .keyDown],
+                                          until: .now.addingTimeInterval(0.25), inMode: .eventTracking,
+                                          dequeue: true) { return event }
+        } while NSEvent.pressedMouseButtons & 1 != 0
+        return nil
+    }
+
+    private func intercept(_ down: NSEvent, on bar: NSView) -> Bool {
+        guard let window = bar.window,
+              let tabs = bar.perform(NSSelectorFromString("tabButtons"))?.takeUnretainedValue() as? [NSView],
+              let tab = tabs.first(where: {
+                  !$0.isHiddenOrHasHiddenAncestor && $0.bounds.contains($0.convert(down.locationInWindow, from: nil))
+              }) else { return false }
+        let strip = window.convertToScreen(bar.convert(bar.bounds, to: nil))
+        let start = window.convertPoint(toScreen: down.locationInWindow)
+        while let next = Self.nextPointerEvent() {
+            if next.type == .keyDown {
+                if next.keyCode == 53 { return true }
+                continue
+            }
+            let point = next.window?.convertPoint(toScreen: next.locationInWindow) ?? next.locationInWindow
+            if next.type == .leftMouseUp {
+                guard next.window == nil || next.window === window, strip.contains(point) else { return true }
+                // Hand an ordinary click, including native close and accessory hits,
+                // back to AppKit with its matching release still queued.
+                NSApp.postEvent(next, atStart: true)
+                return false
+            }
+            guard hypot(point.x - start.x, point.y - start.y) >= 3 else { continue }
+            track(tab, Gesture(bar: bar, window: window, strip: strip, first: next))
+            return true
+        }
+        return true
     }
 
     private static let installed: Bool = {
-        let selector = NSSelectorFromString("_trackReorderingEventsWithStartEvent:forTabButton:")
+        let selector = #selector(NSResponder.mouseDown(with:))
         guard let type = NSClassFromString("NSTabBar"),
+              class_getInstanceMethod(type, NSSelectorFromString("tabButtons")) != nil,
               let method = class_getInstanceMethod(type, selector) else { return false }
-        typealias Track = @convention(c) (AnyObject, Selector, NSEvent, NSView) -> Void
-        let original = unsafeBitCast(method_getImplementation(method), to: Track.self)
-        let observe: @convention(block) (AnyObject, NSEvent, NSView) -> Void = { bar, event, tab in
-            if let observer = objc_getAssociatedObject(bar, &barKey) as? NativeFoldedTabDrag {
-                observer.track(tab) { original(bar, selector, event, tab) }
-            } else {
-                original(bar, selector, event, tab)
-            }
+        typealias Press = @convention(c) (NSView, Selector, NSEvent) -> Void
+        let original = unsafeBitCast(method_getImplementation(method), to: Press.self)
+        let press: @convention(block) (NSView, NSEvent) -> Void = { bar, event in
+            if let observer = objc_getAssociatedObject(bar, &barKey) as? NativeFoldedTabDrag,
+               observer.intercept(event, on: bar) { return }
+            original(bar, selector, event)
         }
-        method_setImplementation(method, imp_implementationWithBlock(observe))
+        // Replace only NSTabBar, even when mouseDown is inherited.
+        class_replaceMethod(type, selector, imp_implementationWithBlock(press), method_getTypeEncoding(method))
         return true
     }()
 }

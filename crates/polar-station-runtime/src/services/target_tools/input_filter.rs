@@ -8,6 +8,13 @@ const MANIFEST: &str = include_str!("codex-inputs/manifest.json");
 
 // Only a numeric index crosses back from the probe. Never interpolate remote output.
 const HOSTS: &[&str] = &[
+    r#""$HOME/Applications/Polar Station Host.app/Contents/MacOS/polar-station-host""#,
+    r#""$HOME/.local/bin/polar-station-host""#,
+    r#""/Applications/Polar Station.app/Contents/Helpers/Polar Station Host.app/Contents/MacOS/polar-station-host""#,
+    "/usr/local/bin/polar-station-host",
+    "/usr/bin/polar-station-host",
+    "polar-station-host",
+    // Older remote installations retain the original executable name.
     r#""$HOME/Applications/Polar Station Host.app/Contents/MacOS/polar-tmux""#,
     r#""$HOME/.local/bin/polar-tmux""#,
     r#""/Applications/Polar Station.app/Contents/Helpers/polar-tmux""#,

@@ -36,7 +36,6 @@ import AppKit
     public let updateSessionSummary: (SessionSummarySettingsV1) -> Void
     public let testSessionSummary: (SessionSummarySettingsV1) -> Void
     public let inspectCodexNotify: () -> Void
-    public let configureCodexNotify: () -> Void
     public let openConnections: () -> Void
     public let openResources: () -> Void
     public let dismiss: @MainActor () -> Void
@@ -71,7 +70,6 @@ import AppKit
         updateSessionSummary: @escaping (SessionSummarySettingsV1) -> Void,
         testSessionSummary: @escaping (SessionSummarySettingsV1) -> Void,
         inspectCodexNotify: @escaping () -> Void,
-        configureCodexNotify: @escaping () -> Void,
         openConnections: @escaping () -> Void, openResources: @escaping () -> Void,
         openConnectors: @escaping () -> Void = {},
         dismiss: @escaping @MainActor () -> Void,
@@ -116,7 +114,7 @@ import AppKit
         self.reload = reload; self.updateAppearance = updateAppearance; self.updateAttention = updateAttention
         self.updateMonitoring = updateMonitoring
         self.updateSessionSummary = updateSessionSummary; self.testSessionSummary = testSessionSummary
-        self.inspectCodexNotify = inspectCodexNotify; self.configureCodexNotify = configureCodexNotify
+        self.inspectCodexNotify = inspectCodexNotify
         self.openConnections = openConnections; self.openResources = openResources
         self.dismiss = dismiss;self.openConnectors=openConnectors
         self.messagesSettings = messagesSettings; self.messagesStatus = messagesStatus
@@ -137,7 +135,7 @@ import AppKit
         .onChange(of:initialPage) { page in if let page, let value = Page(rawValue:page) { selectedPage = value } }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PolarStationOpenVoiceSettings"))) { _ in selectedPage = .voice }
         .task {
-            applyProjection(); reload(); inspectCodexNotify()
+            applyProjection(); reload()
             applyMessages()
         }
         .onChange(of: projection) { _ in applyProjection() }
@@ -251,12 +249,8 @@ import AppKit
             }
             if selectedPage == .intelligence || selectedPage == .notify { Section("Codex Notify") {
                 Text(codexNotifyStatus.map { "Status: \($0.rawValue.capitalized)" } ?? "Status: Not checked")
-                HStack {
-                    Button("Check", action: inspectCodexNotify)
-                    Button("Add Polar Station Notify", action: configureCodexNotify)
-                        .disabled(codexNotifyStatus == .conflict || codexNotifyStatus == .invalid || codexNotifyStatus == .unsafe || codexNotifyStatus == .configured)
-                }
-                Text("An existing notify command is reported as Conflict and is never overwritten or chained.")
+                Button("Check", action: inspectCodexNotify)
+                Text("Legacy configuration only. Notifications use the app server. Existing commands are preserved.")
                     .foregroundStyle(.secondary)
             }
             }

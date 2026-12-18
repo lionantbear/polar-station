@@ -489,3 +489,94 @@ public struct PolarStationTerminalGeometry: Codable, Equatable, Sendable {
         case windowPolicy = "window_policy"
     }
 }
+
+
+/// Read-only switcher row. Order is supplied by the native Tab, never by Focus geometry.
+public struct StationPaneChoice: Decodable, Equatable, Sendable {
+    public let id: String
+    public let kind: String
+    public let label: String
+    public let title: String
+    public let number: Int
+    public let file: Bool
+    public let iconPath: String
+    public let host: String?
+    public let project: String?
+    public let cwd: String?
+    public let preview: String?
+    public let updatedAt: Int64?
+    public private(set) var tab = ""
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, label, title, number, file, host, project, cwd, preview
+        case iconPath = "icon_path"
+        case updatedAt = "updated_at"
+    }
+
+    public struct Binding {
+        let id: String
+        let target: String?
+        let session: String?
+        let thread: String?
+        let content: StationPaneContentV1?
+
+        public init(id: String, target: String?, session: String?, thread: String?, content: StationPaneContentV1?) {
+            self.id = id
+            self.target = target
+            self.session = session
+            self.thread = thread
+            self.content = content
+        }
+    }
+
+    private struct Candidate: Encodable {
+        let target, thread, title: String
+        let located: Bool
+        let cwd, preview: String?
+        let updated_at: Int64?
+    }
+
+    private struct Facts: Encodable {
+        let id, kind: String
+        var target, session, thread, host, name, cwd: String?
+        var agents: [Candidate] = []
+    }
+
+    public static func project(tab: String, panes: [Binding], sessions: [SessionRowProjectionV1],
+                               agents: [AgentSessionCatalogRowV1]) -> [StationPaneChoice] {
+        guard !panes.isEmpty else { return [] }
+        let facts = panes.map { pane -> Facts in
+            if let content = pane.content {
+                return Facts(id: pane.id, kind: content.kind.rawValue,
+                             host: content.location?.target_id ?? content.targetID, cwd: content.location?.path)
+            }
+            let row = sessions.first {
+                $0.identity.executionTargetID == pane.target && $0.identity.tmuxSessionID == pane.session
+            }
+            let thread = pane.thread ?? row?.originalAgentID
+            var result = Facts(id: pane.id, kind: row?.sessionKind?.rawValue ?? "unknown_terminal",
+                               target: pane.target, session: pane.session, thread: thread,
+                               host: row?.targetLabel ?? pane.target, name: row?.displayName)
+            guard row?.sessionKind == nil || row?.sessionKind == .codexPlane else { return result }
+            for agent in agents where agent.execution_target_id == pane.target {
+                if let thread, thread != agent.thread_id { continue }
+                let located = agent.terminalLocations.contains {
+                    $0.executionTargetID == pane.target && $0.tmuxSessionID == pane.session
+                }
+                guard thread != nil || located else { continue }
+                result.agents.append(Candidate(target: agent.execution_target_id, thread: agent.thread_id,
+                    title: agent.display_name, located: located, cwd: agent.metadata?.cwd,
+                    preview: agent.metadata?.preview, updated_at: agent.metadata?.updated_at))
+            }
+            return result
+        }
+        guard let data = try? JSONEncoder().encode(facts) else { return [] }
+        return data.withUnsafeBytes { bytes -> [StationPaneChoice] in
+            guard let output = polar_station_pane_switcher(bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count) else { return [] }
+            defer { polar_station_desktop_string_free(output) }
+            guard var rows = try? JSONDecoder().decode([StationPaneChoice].self, from: Data(String(cString: output).utf8)) else { return [] }
+            for index in rows.indices { rows[index].tab = tab }
+            return rows
+        }
+    }
+}

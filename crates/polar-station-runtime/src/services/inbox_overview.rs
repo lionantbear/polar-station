@@ -1,7 +1,7 @@
 //! Read-only composition of existing Session, Inbox and original Codex facts.
 use super::inbox_service::InboxService;
 use polar_station_protocol::mobile_wire::{
-    MOBILE_INBOX_PAGE_SIZE, MobileInboxDetailReadV1, MobileInboxDetailV1,
+    MobileInboxDetailReadV1, MobileInboxDetailV1,
 };
 use polar_station_protocol::*;
 
@@ -29,32 +29,6 @@ pub(super) fn group_digest(identity: &impl serde::Serialize) -> String {
 
 pub fn terminal_notice_instance(target: &str, session: &str, server_hash: &str, created: i64) -> String {
     group_digest(&("terminal", target, session, server_hash, created))
-}
-
-fn grouped_inbox_page(
-    mut records: Vec<MobileInboxRecord>, before: Option<(u64, &str)>, history: Option<&str>,
-) -> Result<Vec<MobileInboxRecord>, ProtocolError> {
-    records.sort_unstable_by(|a, b| (b.row.created_at_ms, &b.row.id).cmp(&(a.row.created_at_ms, &a.row.id)));
-    if let Some(anchor) = history {
-        let group = records.iter().find(|record| record.row.id == anchor)
-            .map(|record| record.group_id.clone())
-            .ok_or_else(|| ProtocolError::new("notice_unavailable", "Notification history is unavailable", false))?;
-        records.retain(|record| record.group_id == group);
-    } else {
-        let mut counts = std::collections::HashMap::new();
-        for record in &records {
-            *counts.entry(record.group_id.clone()).or_insert(0) += 1;
-        }
-        records.retain_mut(|record| {
-            record.notice_count = counts.remove(&record.group_id);
-            record.notice_count.is_some()
-        });
-    }
-    if let Some(position) = before {
-        records.retain(|record| (record.row.created_at_ms, record.row.id.as_str()) < position);
-    }
-    records.truncate(MOBILE_INBOX_PAGE_SIZE + 1);
-    Ok(records)
 }
 
 impl InboxService {
@@ -150,42 +124,58 @@ impl InboxService {
         Err(not_found())
     }
 
-    /// Group durable notices before applying the mobile page limit.
-    pub async fn mobile_notice_history(
-        &self,
-        before: Option<(u64, &str)>,
-        history: Option<&str>,
-    ) -> Result<Vec<MobileInboxRecord>, ProtocolError> {
-        let terminal = self.terminal_notice_records();
-        #[cfg(feature = "codex-control")]
-        let (terminal, codex) = tokio::try_join!(terminal, async {
-            match self.codex.get() {
-                Some(codex) => codex.mobile_completion_history().await,
-                None => Ok(Vec::new()),
-            }
-        })?;
-        #[cfg(not(feature = "codex-control"))]
-        let terminal = terminal.await?;
-        let records: Vec<_> = terminal.iter().map(|message| {
-            let mut record = MobileInboxRecord::new(terminal_notice(&super::inbox_service::project(message)));
-            let origin = &message.origin;
-            let reference = origin.stable_session_reference.as_deref().unwrap_or(&origin.tmux_session_id);
-            let managed = reference.strip_prefix("station-session-")
-                .and_then(|id| uuid::Uuid::parse_str(id).ok());
-            if let Some(managed) = managed {
-                if let Some(session) = &mut record.row.session {
-                    session.tmux_session_id = reference.to_owned();
+    fn notice_owner(&self) -> String {
+        #[cfg(feature="codex-control")]
+        if let Some(service) = self.codex.get() { return service.owner.clone(); }
+        String::new()
+    }
+
+    pub async fn check_notice(&self, host: &str, id: &str, targets: Vec<String>) -> Result<(), ProtocolError> {
+        let denied = || ProtocolError::new("notice_unavailable", "Notification unavailable", false);
+        let owner = self.notice_owner();
+        let key = id.strip_prefix(host).and_then(|s|s.strip_prefix('/')).ok_or_else(denied)?;
+        let (owner,key)=if let Some(raw)=key.strip_prefix("terminal:"){
+            (String::new(),raw.to_owned())
+        }else{
+            let raw=key.strip_prefix(&format!("codex:{owner}:")).filter(|_|!owner.is_empty()).ok_or_else(denied)?;
+            (owner,raw.to_owned())
+        };
+        if self.notice_read(move |store| store.notice_allowed(&owner, &targets, &key, super::inbox_service::now_ms())).await? {
+            Ok(())
+        } else { Err(denied()) }
+    }
+
+    pub async fn mobile_notice_page(&self, targets: Vec<String>, before: Option<(u64,String)>)
+        -> Result<(Vec<MobileInboxRecord>,bool,i64), ProtocolError> {
+        let owner = self.notice_owner();
+        let page = self.notice_read(move |store| store.notice_page(&owner, &targets, before, super::inbox_service::now_ms())).await?;
+        let mut rows = Vec::with_capacity(page.rows.len());
+        for notice in page.rows {
+            use polar_station_store_sqlite::Notice;
+            let record = match notice {
+                Notice::Terminal(message) => {
+                    let mut record = MobileInboxRecord::new(terminal_notice(&super::inbox_service::project(&message)));
+                    record.terminal_instance = message.origin.session_instance;
+                    record
                 }
-                record.group_id = group_digest(&("managed-terminal", &origin.execution_target_id, managed));
-            } else if let Some(instance) = &origin.session_instance {
-                record.group_id = instance.clone();
-                record.terminal_instance = Some(instance.clone());
-            }
-            record
-        }).collect();
-        #[cfg(feature = "codex-control")]
-        let records = records.into_iter().chain(codex).collect();
-        grouped_inbox_page(records, before, history)
+                #[cfg(feature="codex-control")]
+                Notice::Codex(completion) => {
+                    let owner = completion.origin.owner_host_id.clone();
+                    let turn = completion.origin.turn_id.clone();
+                    let title = completion.session_title.clone();
+                    let mut record = MobileInboxRecord::new(codex_notice(&owner, CodexCompletionProjectionV1 { completion, deliveries: vec![] }));
+                    // Resolve a live destination only on the separately authorized open.
+                    record.row.session = None;
+                    record.turn_id = Some(turn);
+                    record.saved_title = title;
+                    record
+                }
+                #[cfg(not(feature="codex-control"))]
+                Notice::Codex(_) => continue,
+            };
+            rows.push(record);
+        }
+        Ok((rows,page.more,page.revision))
     }
 
     pub(super) async fn overview(&self, messages: &[InboxMessageProjectionV1]) -> InboxOverviewV1 {
@@ -199,7 +189,9 @@ impl InboxService {
             let Some(attention) = session.attention else {
                 continue;
             };
-            if attention.state == SessionAttentionStateV1::Idle {
+            if attention.state == SessionAttentionStateV1::Idle
+                || attention.primary_source == SessionAttentionSourceV1::ProgramStatus
+            {
                 continue;
             }
             let (status, label) = terminal_status(attention.state);
@@ -350,126 +342,6 @@ impl super::codex_control::CodexControlService {
             };
             origin.tmux_session_id.clone_from(destination);
         }
-    }
-
-    async fn local_inbox_completions(&self) -> Result<Vec<CodexCompletionProjectionV1>, ProtocolError> {
-        let ledger = self.ledger.clone();
-        let owner = self.owner.clone();
-        let unavailable = || ProtocolError::new("inbox_unavailable", "Notification history is unavailable", true);
-        let records = tokio::task::spawn_blocking(move || ledger.retained_completions(&owner))
-            .await.map_err(|_| unavailable())?.map_err(|_| unavailable())?;
-        // New notices classify the writer at capture. Resolve each legacy origin
-        // at most once, independent of the number of saved turns.
-        let sources: std::collections::BTreeSet<_> = records.iter()
-            .filter(|record| !record.source_verified)
-            .map(|record| (&record.origin.endpoint_id, &record.origin.thread_id)).collect();
-        let excluded: std::collections::BTreeSet<_> = futures_util::future::join_all(
-            sources.into_iter().map(|(endpoint, thread)| async move {
-                self.is_columbus_assistant(endpoint, thread).await
-                    .then(|| (endpoint.clone(), thread.clone()))
-            }),
-        ).await.into_iter().flatten().collect();
-        Ok(records.into_iter().filter(|record| {
-            !excluded.contains(&(record.origin.endpoint_id.clone(), record.origin.thread_id.clone()))
-        }).map(|completion| CodexCompletionProjectionV1 { completion, deliveries: Vec::new() }).collect())
-    }
-
-    async fn mobile_completion_history(&self) -> Result<Vec<MobileInboxRecord>, ProtocolError> {
-        let owners = {
-            let config = self.config.read().await;
-            std::iter::once(self.owner.clone())
-                .chain(
-                    config
-                        .endpoints
-                        .iter()
-                        .map(|endpoint| endpoint.owner_host_id.clone()),
-                )
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        let reads = owners.into_iter().map(|owner| async move {
-            let mut cursor: Option<CodexCompletionCursor> = None;
-            let mut records = Vec::new();
-            loop {
-                let result = if owner == self.owner {
-                    CodexResultV1::Completions { completions: self.local_inbox_completions().await?, next_before: None }
-                } else {
-                    self.dispatch(
-                        "mobile-inbox",
-                        true,
-                        CodexRequestEnvelopeV1 {
-                            protocol_version: PROTOCOL_VERSION,
-                            api: CodexApiV1::CodexV1,
-                            request_id: crate::host_identity::random_uuid_v4(),
-                            owner_host_id: owner.clone(),
-                            command: CodexCommandV1::GetCompletions {
-                                endpoint_id: None,
-                                before: cursor.clone(),
-                                limit: 32,
-                            },
-                        },
-                    )
-                    .await.result
-                };
-                match result {
-                    CodexResultV1::Completions {
-                        completions,
-                        next_before,
-                    } => {
-                        records.extend(completions);
-                        let Some(next) = next_before else {
-                            break;
-                        };
-                        // Peer topology can leave a sparse page even when its store has older records.
-                        if cursor.as_ref().is_some_and(|old| {
-                            (next.created_at_ms, next.id.as_str())
-                                >= (old.created_at_ms, old.id.as_str())
-                        }) {
-                            return Err(ProtocolError::new(
-                                "inbox_unavailable",
-                                "Invalid notification history cursor",
-                                true,
-                            ));
-                        }
-                        cursor = Some(next);
-                    }
-                    CodexResultV1::Error { code } if owner != self.owner => {
-                        tracing::debug!(%owner, %code, "Remote notification history unavailable");
-                        break;
-                    }
-                    CodexResultV1::Error { code } => {
-                        return Err(ProtocolError::new(
-                            "inbox_unavailable",
-                            format!("Notification history is unavailable ({code})"),
-                            true,
-                        ));
-                    }
-                    _ => {
-                        return Err(ProtocolError::new(
-                            "inbox_unavailable",
-                            "Notification history is unavailable",
-                            true,
-                        ));
-                    }
-                }
-            }
-            self.link_inbox_completions(&owner, &mut records).await;
-            Ok(records
-                .into_iter()
-                .map(|item| {
-                    let origin = &item.completion.origin;
-                    let group_id = group_digest(&("codex", &owner, &origin.execution_target_id, &origin.endpoint_id, &origin.thread_id));
-                    let turn_id = origin.turn_id.clone();
-                    let saved_title = item.completion.session_title.clone();
-                    let mut record = MobileInboxRecord::new(codex_notice(&owner, item));
-                    record.group_id = group_id;
-                    record.turn_id = Some(turn_id);
-                    record.saved_title = saved_title;
-                    record
-                })
-                .collect::<Vec<_>>())
-        });
-        let pages = futures_util::future::try_join_all(reads).await?;
-        Ok(pages.into_iter().flatten().collect())
     }
 
     async fn append_inbox_overview(&self, overview: &mut InboxOverviewV1) {

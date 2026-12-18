@@ -56,7 +56,9 @@ impl VoiceMenuFacts {
         if let Some(name) = &self.voice.input_name {
             rows.insert("voice_input_device", name.clone());
         }
-        if let Some(connected) = self.voice.account_signed_in {
+        if self.voice.direct_asr {
+            rows.insert("voice_account", "Direct API".into());
+        } else if let Some(connected) = self.voice.account_signed_in {
             rows.insert(
                 "voice_account",
                 if connected { "Connected" } else { "Sign in" }.into(),

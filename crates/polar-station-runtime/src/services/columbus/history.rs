@@ -1,13 +1,14 @@
-//! Source-side projection for background indexing. Interactive reads keep their own RPC.
+//! Source-side projection for explicit history batches. Interactive reads keep their own RPC.
 use super::ColumbusStore;
 use crate::services::{
-    codex_conversation, codex_endpoint::CodexEndpoint, ssh_socket_forward::SshSocketForward,
+    codex_conversation::list_items, codex_endpoint::CodexEndpoint,
+    ssh_socket_forward::SshSocketForward,
 };
 use anyhow::{ensure, Context, Result};
 use polar_station_session::discovery::SessionDocument;
 use serde::{Deserialize, Serialize};
 
-use std::{collections::BTreeSet, time::Duration};
+use std::time::Duration;
 
 use polar_station_codex_inputs::{Batch, Request, Scan, LIMIT};
 
@@ -23,7 +24,7 @@ async fn scan(
     );
     let mut scan = Scan::new(boundary, cursor);
     loop {
-        let page = match codex_conversation::list_items(client, thread, scan.cursor()).await {
+        let page = match list_items(client, thread, scan.cursor()).await {
             Ok(page) => page,
             Err("codex_rejected") => return scan.rejected(),
             Err(code) => anyhow::bail!(code),
@@ -126,6 +127,10 @@ impl Progress {
         }
     }
     fn advance(&mut self, batch: &Batch) -> Result<Option<String>> {
+        ensure!(
+            self.boundary.is_none() || batch.next.is_some() || batch.reached_boundary,
+            "history boundary no longer present"
+        );
         if self.head.is_none() {
             self.head.clone_from(&batch.head);
         }
@@ -137,70 +142,453 @@ impl Progress {
     }
 }
 
-impl ColumbusStore {
-    pub(super) async fn read_history(
+use super::super::codex_control::CodexControlService;
+use polar_station_protocol::columbus::{
+    ColumbusCommand, ColumbusResult, HistoryMode, HistoryScope,
+};
+use polar_station_settings::{CodexControlModeV1, CodexEndpointSettingsV1};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    time::Instant,
+};
+use uuid::Uuid;
+
+// The desktop receives only a short-lived opaque ticket. Cursors and endpoint
+// settings stay here. Never keep a client, assistant text or raw history page.
+#[derive(Default)]
+pub(super) struct Tasks(BTreeMap<Uuid, Ticket>);
+
+struct Ticket {
+    expires: Instant,
+    reserved: Vec<HistoryScope>,
+    task: Arc<tokio::sync::Mutex<Task>>,
+}
+
+impl Tasks {
+    // Reserve under the existing short registry lock. Never hold this lock
+    // during an RPC or while waiting for another desktop's task.
+    fn reserve(&mut self, ticket: Uuid, selections: &[HistoryScope]) -> Result<()> {
+        let now = Instant::now();
+        ensure!(
+            !self.0.values().any(|entry| entry.expires > now
+                && entry.reserved.iter().any(|s| selections.contains(s))),
+            "A selected source already has a scan in progress."
+        );
+        let entry = self
+            .0
+            .get_mut(&ticket)
+            .filter(|e| e.expires > now)
+            .context("history ticket expired")?;
+        entry.reserved = selections.to_vec();
+        Ok(())
+    }
+}
+
+struct Task {
+    principal: String,
+    sources: BTreeMap<HistoryScope, CodexEndpointSettingsV1>,
+    mode: Option<HistoryMode>,
+    selected: VecDeque<HistoryScope>,
+    pending: VecDeque<SessionDocument>,
+    cursor: Option<String>,
+    archived: bool,
+    end_of_list: bool,
+    step: u64,
+    scanned: usize,
+    skipped: usize,
+    previous: Option<ColumbusResult>,
+}
+
+impl CodexControlService {
+    pub async fn manual_history(
         &self,
-        client: &CodexEndpoint,
-        doc: SessionDocument,
-    ) -> Result<()> {
-        let key = doc.source.uuid();
-        let mut saved = self
+        principal: &str,
+        command: ColumbusCommand,
+    ) -> Result<ColumbusResult> {
+        let store = self.columbus.get().context("Columbus unavailable")?;
+        let ticket = match &command {
+            ColumbusCommand::HistorySources {} => {
+                let config = self.config.read().await;
+                ensure!(config.enabled, "Codex disabled");
+                let sources: BTreeMap<_, _> = config
+                    .endpoints
+                    .iter()
+                    .filter(|e| {
+                        e.owner_host_id == self.owner
+                            && e.control_mode != CodexControlModeV1::RemoteHost
+                    })
+                    .map(|e| {
+                        (
+                            HistoryScope {
+                                host: e.execution_target_id.clone(),
+                                endpoint: e.id.clone(),
+                                harness: "codex".into(),
+                            },
+                            e.clone(),
+                        )
+                    })
+                    .collect();
+                let scopes = sources.keys().cloned().collect();
+                let gaps = sources
+                    .keys()
+                    .filter(|s| {
+                        store
+                            .capture
+                            .has_gap(super::endpoint_key(&self.owner, &s.endpoint))
+                    })
+                    .cloned()
+                    .collect();
+                let task = Task {
+                    principal: principal.into(),
+                    sources,
+                    selected: Default::default(),
+                    mode: None,
+                    cursor: None,
+                    pending: Default::default(),
+                    archived: false,
+                    end_of_list: false,
+                    step: 0,
+                    scanned: 0,
+                    skipped: 0,
+                    previous: None,
+                };
+                let mut tasks = store.history_tasks.lock().expect("history tasks");
+                tasks.0.retain(|_, entry| entry.expires > Instant::now());
+                // Unused chooser tickets may be evicted, never ongoing scans.
+                if tasks.0.len() >= 16 {
+                    let oldest = tasks
+                        .0
+                        .iter()
+                        .filter(|(_, entry)| {
+                            entry.reserved.is_empty() && entry.task.try_lock().is_ok()
+                        })
+                        .min_by_key(|(_, entry)| entry.expires)
+                        .map(|(id, _)| *id)
+                        .context("history busy")?;
+                    tasks.0.remove(&oldest);
+                }
+                let ticket = polar_identity::generation::new_uuid_v7();
+                tasks.0.insert(
+                    ticket,
+                    Ticket {
+                        expires: Instant::now() + Duration::from_secs(1800),
+                        task: Arc::new(tokio::sync::Mutex::new(task)),
+                        reserved: Vec::new(),
+                    },
+                );
+                return Ok(ColumbusResult::HistorySources {
+                    ticket,
+                    scopes,
+                    gaps,
+                });
+            }
+            ColumbusCommand::HistoryStart { ticket, .. }
+            | ColumbusCommand::HistoryNext { ticket, .. }
+            | ColumbusCommand::HistoryCancel { ticket } => *ticket,
+            _ => anyhow::bail!("expected manual history operation"),
+        };
+        let (expires, handle) = store
+            .history_tasks
+            .lock()
+            .expect("history tasks")
+            .0
+            .get(&ticket)
+            .map(|entry| (entry.expires, entry.task.clone()))
+            .context("history ticket expired")?;
+        let mut task = handle.try_lock().context("history busy")?;
+        ensure!(
+            task.principal == principal && expires > Instant::now(),
+            "history authorization expired"
+        );
+        match command {
+            ColumbusCommand::HistoryCancel { .. } => {
+                store
+                    .history_tasks
+                    .lock()
+                    .expect("history tasks")
+                    .0
+                    .remove(&ticket);
+                return Ok(task.report(ticket, true, "cancelled"));
+            }
+            ColumbusCommand::HistoryStart {
+                selections, mode, ..
+            } => {
+                if task.step == 1 && task.mode == Some(mode) && task.selected.iter().eq(&selections)
+                {
+                    return task
+                        .previous
+                        .clone()
+                        .context("history progress unavailable");
+                }
+                ensure!(
+                    task.mode.is_none()
+                        && (1..=16).contains(&selections.len())
+                        && selections.iter().all(|s| task.sources.contains_key(s)),
+                    "invalid history selection"
+                );
+                ensure!(
+                    selections
+                        .iter()
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == selections.len(),
+                    "duplicate selection"
+                );
+                {
+                    let config = self.config.read().await;
+                    ensure!(
+                        config.enabled
+                            && selections
+                                .iter()
+                                .all(|s| config.endpoints.contains(&task.sources[s])),
+                        "history source changed"
+                    );
+                    store
+                        .history_tasks
+                        .lock()
+                        .expect("history tasks")
+                        .reserve(ticket, &selections)?;
+                }
+                task.selected = selections.into();
+                task.mode = Some(mode);
+                return Ok(task.report(ticket, false, "ready"));
+            }
+            ColumbusCommand::HistoryNext { step, .. } => {
+                if step.checked_add(1) == Some(task.step) && step != 0 {
+                    return task
+                        .previous
+                        .clone()
+                        .context("history progress unavailable");
+                }
+                ensure!(
+                    step == task.step && step < 10000 && !task.selected.is_empty(),
+                    "stale history step"
+                );
+            }
+            _ => anyhow::bail!("invalid history operation"),
+        }
+        let scope = task
+            .selected
+            .front()
+            .context("missing history source")?
+            .clone();
+        let endpoint = task
+            .sources
+            .get(&scope)
+            .context("missing endpoint")?
+            .clone();
+        {
+            let config = self.config.read().await;
+            ensure!(
+                config.enabled && config.endpoints.contains(&endpoint),
+                "history source changed"
+            );
+        }
+        let _slot = store.history_slots.try_acquire().context("history busy")?;
+        let client = self
+            .endpoint(&scope.endpoint)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        ensure!(
+            self.endpoints
+                .lock()
+                .await
+                .get(&scope.endpoint)
+                .is_some_and(
+                    |entry| entry.settings == endpoint && Arc::ptr_eq(&entry.client, &client)
+                ),
+            "history endpoint changed"
+        );
+        if task.pending.is_empty() && !task.end_of_list {
+            let response = client.request("thread/list", serde_json::json!({
+                "cursor":task.cursor,"limit":16,"sortKey":"updated_at","sortDirection":"desc",
+                "modelProviders":[],"sourceKinds":["cli","vscode","exec","appServer","unknown"],
+                "archived":task.archived,"useStateDbOnly":true,
+            })).await.map_err(|e| anyhow::anyhow!(e.code()))?;
+            let rows = response["data"]
+                .as_array()
+                .filter(|v| v.len() <= 16)
+                .context("invalid history list")?;
+            let next: Option<String> = serde_json::from_value(response["nextCursor"].clone())?;
+            ensure!(
+                next.as_ref()
+                    .is_none_or(|s| !s.is_empty() && s.len() <= 4096 && next != task.cursor),
+                "invalid history list cursor"
+            );
+            let mut page = VecDeque::new();
+            for row in rows {
+                let id = row["id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.len() <= 256)
+                    .context("invalid history thread")?;
+                let path = row["cwd"].as_str();
+                if path.is_some_and(super::is_assistant_workdir) {
+                    continue;
+                }
+                let source = polar_station_session::discovery::SessionSource {
+                    owner: self.owner.clone(),
+                    endpoint: scope.endpoint.clone(),
+                    thread: id.into(),
+                };
+                let mut doc = SessionDocument::new(
+                    source,
+                    row["name"]
+                        .as_str()
+                        .unwrap_or(id)
+                        .chars()
+                        .take(200)
+                        .collect(),
+                    scope.host.clone(),
+                );
+                doc.path = path.filter(|p| p.len() <= 4096).map(str::to_owned);
+                page.push_back(doc);
+            }
+            task.pending = page;
+            task.end_of_list = next.is_none();
+            task.cursor = next;
+        }
+        let mut status = "scanning";
+        if let Some(document) = task.pending.front().cloned() {
+            let mode = task.mode.context("missing history mode")?;
+            let permit = ManualHistoryBatch {
+                store,
+                client: &client,
+                document,
+            };
+            match permit
+                .execute(mode, Some((self, &endpoint, expires)))
+                .await?
+            {
+                BatchState::More => {}
+                BatchState::Complete => {
+                    task.scanned += 1;
+                    task.pending.pop_front();
+                }
+                BatchState::Missing => {
+                    task.skipped += 1;
+                    task.pending.pop_front();
+                    status = "baseline_required";
+                }
+            }
+        }
+        if task.pending.is_empty() && task.end_of_list {
+            task.end_of_list = false;
+            if task.archived {
+                task.selected.pop_front();
+                if let Some(entry) = store
+                    .history_tasks
+                    .lock()
+                    .expect("history tasks")
+                    .0
+                    .get_mut(&ticket)
+                {
+                    entry.reserved.retain(|s| s != &scope);
+                }
+            }
+            task.archived = !task.archived;
+        }
+        let done = task.selected.is_empty();
+        if done {
+            status = if task.skipped == 0 {
+                "finished"
+            } else {
+                "baseline_required"
+            };
+        }
+        Ok(task.report(ticket, done, status))
+    }
+}
+
+impl Task {
+    fn report(&mut self, ticket: Uuid, done: bool, status: &str) -> ColumbusResult {
+        self.step += 1;
+        let result = ColumbusResult::HistoryProgress {
+            ticket,
+            step: self.step,
+            scanned: self.scanned,
+            skipped: self.skipped,
+            done,
+            status: status.into(),
+        };
+        self.previous = Some(result.clone());
+        result
+    }
+}
+
+enum BatchState {
+    Complete,
+    More,
+    Missing,
+}
+
+/// A single authorized source and batch. Only the authenticated task can issue it.
+pub(in crate::services) struct ManualHistoryBatch<'a> {
+    store: &'a ColumbusStore,
+    client: &'a CodexEndpoint,
+    document: SessionDocument,
+}
+
+impl<'a> ManualHistoryBatch<'a> {
+    
+
+    
+
+    async fn execute(
+        self,
+        mode: HistoryMode,
+        authority: Option<(&CodexControlService, &CodexEndpointSettingsV1, Instant)>,
+    ) -> Result<BatchState> {
+        let Self {
+            store,
+            client,
+            mut document,
+        } = self;
+        let key = document.source.uuid();
+        let saved = store
             .access(move |_, docs| Ok(docs.metadata(key)?.and_then(|d| d.history_anchor)))
             .await?;
         let mut progress = Progress::load(saved.as_deref())?;
-        let mut catch_up = progress.cursor.is_some();
-        let mut visited = BTreeSet::new();
-        loop {
-            ensure!(client.connected(), "endpoint disconnected");
-            let batch = match client.ssh_forward() {
-                Some(forward) => remote(client, forward, &doc.source.thread, &progress).await?,
-                None => {
-                    scan(
-                        client,
-                        &doc.source.thread,
-                        progress.boundary.as_deref(),
-                        progress.cursor.as_deref(),
-                    )
-                    .await?
-                }
-            };
-            ensure!(client.connected(), "endpoint disconnected");
-            if batch.cursor_rejected {
-                // An opaque cursor may become invalid after an upstream restart.
-                // Discard only the incomplete interval, never its committed boundary.
-                ensure!(
-                    catch_up && progress.cursor.is_some(),
-                    "rejected history cursor"
-                );
-                progress.cursor = None;
-                progress.head = None;
-                catch_up = false;
-                visited.clear();
-                continue;
-            }
-            if let Some(next) = &batch.next {
-                ensure!(
-                    Some(next) != progress.cursor.as_ref() && visited.insert(next.clone()),
-                    "repeated history cursor"
-                );
-            }
-            let after = progress.advance(&batch)?;
-            let mut page = doc.clone();
-            page.history_anchor.clone_from(&after);
-            page.inputs = batch.inputs;
-            self.merge_inputs(page, Some(saved)).await?;
-            saved = after;
-            if progress.cursor.is_none() {
-                if !catch_up {
-                    return Ok(());
-                }
-                // Resume the interrupted interval first, then pick up anything
-                // appended while disconnected without replaying that interval.
-                catch_up = false;
-                visited.clear();
-                progress = Progress::load(saved.as_deref())?;
-            }
+        if mode == HistoryMode::Incremental && progress.boundary.is_none() {
+            return Ok(BatchState::Missing);
         }
+        if mode == HistoryMode::Full && progress.cursor.is_none() {
+            progress.boundary = None;
+        }
+        ensure!(client.connected(), "endpoint disconnected");
+        let batch = match client.ssh_forward() {
+            Some(forward) => remote(client, forward, &document.source.thread, &progress).await?,
+            None => {
+                scan(
+                    client,
+                    &document.source.thread,
+                    progress.boundary.as_deref(),
+                    progress.cursor.as_deref(),
+                )
+                .await?
+            }
+        };
+        ensure!(client.connected(), "endpoint disconnected");
+        ensure!(!batch.cursor_rejected, "rejected history cursor");
+        ensure!(
+            batch.next.is_none() || batch.next != progress.cursor,
+            "repeated history cursor"
+        );
+        document.history_anchor = progress.advance(&batch)?;
+        document.inputs = batch.inputs;
+        if let Some((service, endpoint, expires)) = authority {
+            let config = service.config.read().await;
+            ensure!(
+                expires > Instant::now() && config.enabled && config.endpoints.contains(endpoint),
+                "history authorization expired"
+            );
+        }
+        store.merge_inputs(document, Some(saved)).await?;
+        Ok(if progress.cursor.is_some() {
+            BatchState::More
+        } else {
+            BatchState::Complete
+        })
     }
 }
 

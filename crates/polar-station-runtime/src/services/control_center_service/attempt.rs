@@ -66,7 +66,7 @@ pub(crate) fn checkpoint(
         .unwrap_or(Ok(()))
 }
 
-pub(super) fn deadline() -> Instant {
+pub(in crate::services) fn deadline() -> Instant {
     DEADLINE
         .try_with(|d| *d)
         .unwrap_or_else(|_| Instant::now() + Duration::from_secs(15))
@@ -166,6 +166,8 @@ pub(super) fn recover(
             };
             // The already-created conversation owns its saved model settings.
             codex_options.model_provider = None;
+            codex_options.profile_name = None;
+            codex_options.expected_profile_revision = None;
             codex_options.model = None;
             codex_options.reasoning_effort = None;
             *intent = ControlCenterIntentV1::CreateAgentSession {

@@ -250,7 +250,10 @@ pub fn decide_recovery(
         SessionRecoveryDecision::Conflict
     } else if same_server || record.process_completed {
         SessionRecoveryDecision::End
-    } else if record.permits_restart() && matches!(record.launch.process, ProcessRestoreSpec::Command { auto_restart: true, .. }) {
+    } else if record.status != SessionRecoveryStatus::Manual
+        && record.permits_restart()
+        && matches!(record.launch.process, ProcessRestoreSpec::Command { auto_restart: true, .. })
+    {
         SessionRecoveryDecision::Restore
     } else {
         SessionRecoveryDecision::Manual

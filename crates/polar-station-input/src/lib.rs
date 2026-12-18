@@ -4,6 +4,7 @@
 //! enter here. Specialized domains retain their existing document ownership.
 use polar_station_lgp::{Effect, Engine, Input};
 pub mod actions;
+pub mod bottom_bar;
 mod codex;
 pub mod generic;
 pub mod input;
@@ -25,6 +26,7 @@ pub struct InputEngine {
     learning_inflight:std::collections::BTreeSet<String>,
     content_windows: std::collections::BTreeMap<String, String>,
     pub generic: generic::GenericDrafts,
+    browsers:bottom_bar::Browsers,
 }
 
 impl InputEngine {
@@ -90,10 +92,70 @@ impl InputEngine {
                         target_id,
                         session_id,
                     } => return self.select_terminal(window_id, pane_id, target_id, session_id),
-                    GenericInput::SelectNonInput {window_id,pane_id} => {
+                    GenericInput::SeedFile {
+                        window_id,
+                        pane_id,
+                        lease,
+                    } => {
+                        if let Some(source) = self
+                            .generic
+                            .view(&window_id)
+                            .filter(|v| v.lease.same_context(&lease))
+                        {
+                            self.browsers.seed(pane_id, source.bar);
+                        }
+                        return Ok(Vec::new());
+                    }
+                    GenericInput::FilePaths { draft_key, paths } => {
+                        self.generic.append_paths(&draft_key, paths)?;
+                        let mut out = self
+                            .generic
+                            .active_views()
+                            .into_iter()
+                            .filter(|v| v.lease.draft_key == draft_key)
+                            .map(terminal::present)
+                            .collect();
+                        self.append_input_snapshot(&mut out);
+                        return Ok(out);
+                    }
+                    GenericInput::SubmitFile { lease, route } => {
+                        return self.submit_bound(lease, true, Some(*route));
+                    }
+                    GenericInput::SelectFile {
+                        window_id,
+                        pane_id,
+                        mode,
+                        host,
+                        recipient,
+                        title,
+                        target,
+                        origin,
+                    } => {
+                        let (key, mut bar) = self.browsers.select(
+                            &pane_id,
+                            mode,
+                            target.unwrap_or_else(|| host.clone()),
+                            recipient,
+                            title,
+                        )?;
+                        bar.file_actions(&host, origin.as_deref());
                         self.leave_terminal(&window_id);
                         let effects=self.content.dispatch(polar_station_lgp::Input::Deselect {window_id:window_id.clone()})?;
-                        let key=format!("non-input:{pane_id}");
+                        self.generic.observe(window_id.clone(),pane_id,key,generic::Destination::NonInput)?;
+                        self.generic.set_bar(&window_id,bar);
+                        let mut output=effects.into_iter().map(|effect|Effect::Content(Box::new(effect))).collect::<Vec<_>>();
+                        output.push(terminal::present(self.generic.view(&window_id).ok_or("File input context missing")?));
+                        return Ok(output);
+                    }
+                    GenericInput::SelectNonInput {window_id,pane_id,file_origin} => {
+                        self.leave_terminal(&window_id);
+                        let effects=self.content.dispatch(polar_station_lgp::Input::Deselect {window_id:window_id.clone()})?;
+                        let key = match file_origin {
+                            Some(origin) if origin.len() == 64 && origin.bytes().all(|b|b.is_ascii_hexdigit()) =>
+                                format!("history:{origin}:{pane_id}"),
+                            Some(_) => return Err("Invalid History draft target".into()),
+                            None => format!("non-input:{pane_id}"),
+                        };
                         let view=self.generic.observe(window_id,pane_id,key,generic::Destination::NonInput)?;
                         let mut output=effects.into_iter().map(|effect|Effect::Content(Box::new(effect))).collect::<Vec<_>>();
                         output.push(terminal::present(view));
@@ -106,6 +168,9 @@ impl InputEngine {
                     } => return self.session_completed(request_id, value, error),
                     GenericInput::QuoteSelection { lease, text } => {
                         self.generic.pending_submission(&lease)?; // exact live context and draft revision
+                        if !self.generic.view(&lease.window).is_some_and(|v| v.bar.quote) {
+                            return Err("This Pane does not accept terminal selections".into());
+                        }
                         if text.is_empty() || text.len() > 1024 * 1024 {
                             return Err("Invalid terminal selection".into());
                         }
@@ -193,6 +258,19 @@ impl InputEngine {
                 })?;
                 self.generic = generic;
                 self.submissions.saving.clear();
+                Ok(effects)
+            }
+            Input::Close { pane_id } => {
+                self.browsers.close(&pane_id);
+                let mut effects = Vec::new();
+                for view in self.generic.active_views() {
+                    if view.bar.is_file() && view.lease.pane == pane_id {
+                        let window_id = view.lease.window;
+                        self.leave_terminal(&window_id);
+                        effects.push(Effect::ComposerClosed { window_id });
+                    }
+                }
+                effects.extend(self.content.dispatch(Input::Close { pane_id })?);
                 Ok(effects)
             }
             Input::WindowClosed { window_id } => {

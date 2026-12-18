@@ -297,7 +297,7 @@ impl StationPaneContentV1 {
             Self::IdeaTree { view_id } => validate_stable_identifier(view_id, "Idea Tree view identity")?,
             Self::FileBrowser { location: Some(location) } => {
                 validate_stable_identifier(&location.target_id, "SSH target")?;
-                location.validate().map_err(|_| ProtocolValidationError::InvalidIdentifier("remote directory"))?;
+                location.validate_browser().map_err(|_| ProtocolValidationError::InvalidIdentifier("browser directory"))?;
             }
             Self::FileBrowser { location: None } | Self::LocalDiagnostics {} | Self::RemoteHosts {} | Self::SettingsPane {} | Self::SettingsText { .. } => {},
         }
@@ -877,6 +877,8 @@ pub struct ControlCenterProjectionV1 {
     pub terminal_aliases: Vec<SessionTerminalAliasV1>,
     #[serde(default)]
     pub target_tools_inspection: bool,
+    /// At least one available target can have changes not covered by native events.
+    pub check_session_structure: bool,
     #[serde(default)]
     pub agent_sessions: Vec<AgentSessionCatalogRowV1>,
     pub schema_version: u16,
@@ -929,6 +931,10 @@ pub struct AgentSessionResumeV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionCatalogRowV1 {
+    /// Observed running presentations eligible for direct Columbus focus.
+    /// `terminals` below also includes saved associations awaiting recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_terminals: Vec<SessionIdentityV1>,
     #[serde(default)]
     pub terminals: Vec<SessionIdentityV1>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1407,6 +1413,8 @@ pub enum SessionAttentionSourceV1 {
     PaneTitle,
     AgentHook,
     AiClassification,
+    /// OSC 7501 display hint, never an authorization or notification.
+    ProgramStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

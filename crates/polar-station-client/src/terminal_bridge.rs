@@ -327,7 +327,7 @@ where
                     return Ok(());
                 }
             }
-            _ => bail!("Polar Tmux Host sent a Consumer-only terminal frame"),
+            _ => bail!("Polar Station Host sent a Consumer-only terminal frame"),
         }
     }
     Ok(())

@@ -150,7 +150,17 @@ impl SessionFileContext<'_> {
 }
 
 impl ResourceService {
-    pub async fn open(
+    pub async fn open_with_stores(
+        stores: &super::storage::StationStores,
+        targets: BTreeMap<String, ResourceTargetKind>,
+        target_registry: TargetRegistry,
+        ssh_connections: SshConnectionManager,
+        state_events: ApplicationStatePublisher,
+    ) -> Result<Self, &'static str> {
+        Self::open(stores.resource_database(), targets, target_registry, ssh_connections, state_events).await
+    }
+
+    pub(crate) async fn open(
         database: HostDatabase,
         targets: BTreeMap<String, ResourceTargetKind>,
         target_registry: TargetRegistry,
@@ -219,6 +229,17 @@ impl ResourceService {
     
 
     
+
+    #[cfg(unix)]
+    fn file_worker(&self)->Self {
+        Self {
+            store:self.store.clone(),targets:self.targets.clone(),
+            target_registry:self.target_registry.clone(),candidate_ssh:self.candidate_ssh.clone(),
+            downloads:self.downloads.clone(),directories:self.directories.clone(),
+            catalog:self.catalog.clone(),statuses:self.statuses.clone(),logs:self.logs.clone(),
+            recovery:None,state_events:self.state_events.clone(),
+        }
+    }
 
     pub fn start_background_recovery(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.recovery.as_ref()?.start()

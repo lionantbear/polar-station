@@ -28,6 +28,7 @@ pub enum StationShortcutAction {
     OpenColumbus = 21,
     OpenLocalDiagnostics = 22,
     OpenFileBrowser = 23,
+    NewChat = 24,
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -191,6 +192,7 @@ pub const STATION_SHORTCUTS: &[StationShortcut] = &[
         29,
         b'0' as u32,
     ),
+    key(StationShortcutAction::NewChat, "P", "New Chat", 35, b'P' as u32),
     key(
         StationShortcutAction::OpenFileBrowser,
         "F",
@@ -290,8 +292,7 @@ pub enum FileBrowserToggle {
 pub fn file_browser_toggle(present: bool, focused: bool) -> FileBrowserToggle {
     match (present, focused) {
         (false, _) => FileBrowserToggle::Open,
-        (true, false) => FileBrowserToggle::Focus,
-        (true, true) => FileBrowserToggle::Close,
+        (true, _) => FileBrowserToggle::Close,
     }
 }
 
@@ -430,6 +431,7 @@ pub fn shortcut_hints(context: ShortcutHintContext) -> impl Iterator<Item = Stat
         ResumeCodex,
         OpenLocalDiagnostics,
         OpenFileBrowser,
+        NewChat,
         OpenColumbus,
         NewShell,
         PreviousPane,

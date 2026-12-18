@@ -4,13 +4,27 @@ use crate::{
     SESSION_FORMAT,
 };
 use polar_tmux_types::{TmuxClientInfo, TmuxSession};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Window-local proof for the catalog. Hidden windows retain only identity and exit state.
+#[derive(Debug, Clone)]
+pub struct TmuxObservedPane {
+    pub id: String,
+    pub dead: bool,
+    pub window_id: String,
+    pub window_active: bool,
+    pub active: bool,
+    pub pid: Option<u32>,
+    pub input_generation: String,
+    pub current_path: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct TmuxSessionObservation {
     pub generation: Option<String>,
     pub sessions: Vec<(TmuxSession, Option<String>)>,
     pub clients: Vec<TmuxClientInfo>,
-    pub panes: Vec<(String, String, bool)>,
+    pub panes: BTreeMap<String, Vec<TmuxObservedPane>>,
     /// Active foreground command and exit flag per Session, from the same server queue.
     pub foreground: std::collections::BTreeMap<String, (String, bool)>,
 }
@@ -50,7 +64,7 @@ impl TmuxClient {
         name: &str,
         marker: &str,
     ) -> TmuxResult<()> {
-        self.claim_session_marker(binding, pane, Some(name), marker).await
+        self.claim_session_marker(binding, pane, Some(name), true, marker).await
     }
 
     /// Only the physical session and active pane identify an explicitly selected
@@ -61,14 +75,26 @@ impl TmuxClient {
         pane: &polar_tmux_types::TmuxPane,
         marker: &str,
     ) -> TmuxResult<()> {
-        self.claim_session_marker(binding, pane, None, marker).await
+        self.claim_session_marker(binding, pane, None, false, marker).await
+    }
+
+    /// A rebooted Shell must retain its exact name, independent of its foreground program.
+    pub async fn claim_restored_shell(
+        &self,
+        binding: &crate::TmuxSessionBinding,
+        pane: &polar_tmux_types::TmuxPane,
+        name: &str,
+        marker: &str,
+    ) -> TmuxResult<()> {
+        self.claim_session_marker(binding, pane, Some(name), false, marker).await
     }
 
     async fn claim_session_marker(
         &self,
         binding: &crate::TmuxSessionBinding,
         pane: &polar_tmux_types::TmuxPane,
-        agent_name: Option<&str>,
+        expected_name: Option<&str>,
+        check_program: bool,
         marker: &str,
     ) -> TmuxResult<()> {
         self.ensure_mutation_target()?;
@@ -77,7 +103,8 @@ impl TmuxClient {
             || pane.dead
             || !pane.active
             || !safe(marker)
-            || agent_name.is_some_and(|name| !safe(name) || !safe(&pane.current_command))
+            || expected_name.is_some_and(|name| name.is_empty() || name.contains(['#', ',', '}', '{']) || name.chars().any(char::is_control))
+            || (check_program && !safe(&pane.current_command))
             || !pane
                 .id
                 .strip_prefix('%')
@@ -94,8 +121,10 @@ impl TmuxClient {
             format!("#{{==:#{{pane_pid}},{pid}}}"),
             "#{==:#{pane_dead},0}".into(),
         ];
-        if let Some(name) = agent_name {
+        if let Some(name) = expected_name {
             checks.push(format!("#{{==:#{{session_name}},{name}}}"));
+        }
+        if check_program {
             checks.push(format!("#{{==:#{{pane_current_command}},{}}}", pane.current_command));
         }
         let guard = checks.into_iter()
@@ -174,7 +203,7 @@ impl TmuxClient {
             .map(crate::target::quote_tmux_argument)
             .join(" ");
         let action = format!(
-            "{args} ; set-option -t '{}' {MANAGED_SESSION_MARKER} {marker} ; set-option -w -t '{target}' remain-on-exit on",
+            "{args} ; set-option -t '{}' {MANAGED_SESSION_MARKER} {marker} ; set-option -w -t '{target}' remain-on-exit off",
             binding.session_id
         );
         self.run_checked_owned(vec![
@@ -305,19 +334,59 @@ impl TmuxClient {
     /// One child/channel; -N forbids starting a server while observing it.
     /// The leading/trailing identity delimit the same native command queue.
     pub async fn observe_sessions(&self) -> TmuxResult<TmuxSessionObservation> {
-        let output = self.run_checked_batch(vec![vec![
-            "-N".into(), "display-message".into(), "-p".into(), "G\t#{pid}\t#{start_time}\t#{socket_path}".into(),
-            ], vec![ "list-sessions".into(), "-F".into(), format!("S\t{SESSION_FORMAT}\t#{{{MANAGED_SESSION_MARKER}}}"),
-            ], vec![ "if-shell".into(), "-F".into(), "#{server_sessions}".into(),
-                "list-panes -a -F 'P\t#{session_id}\t#{pane_id}\t#{pane_dead}\t#{?window_active,#{?pane_active,+#{pane_current_command},},}' ; list-clients -F 'C\t#{client_name}\t#{client_tty}\t#{session_id}\t#{client_pid}\t#{client_created}\t#{client_last_session}\t#{client_readonly}\t#{client_control_mode}'".into(),
-            ], vec![ "display-message".into(), "-p".into(), "E\t#{pid}\t#{start_time}\t#{socket_path}".into(),
-        ]]).await;
+        self.observe_scope(None, false).await
+    }
+
+    /// Structural comparison only. Never use these rows as input authorization:
+    /// paths, foreground processes and input generations are deliberately absent.
+    pub async fn observe_session_structure(&self) -> TmuxResult<TmuxSessionObservation> {
+        self.observe_scope(None, true).await
+    }
+
+    /// One command queue for named Session IDs. No list-sessions, list-clients
+    /// or target-wide pane traversal. Reject a missing or redirected target.
+    pub async fn observe_selected_sessions(&self, ids: &BTreeSet<String>) -> TmuxResult<TmuxSessionObservation> {
+        if ids.is_empty() || ids.len() > 64 {
+            return Err(TmuxError::invalid_input("invalid observation scope"));
+        }
+        let observed = self.observe_scope(Some(ids), false).await?;
+        if !observed.panes.keys().eq(ids.iter()) {
+            return Err(TmuxError::target_not_found("Session membership changed"));
+        }
+        Ok(observed)
+    }
+
+    async fn observe_scope(&self, ids: Option<&BTreeSet<String>>, structure: bool) -> TmuxResult<TmuxSessionObservation> {
+        let count = ids.map_or_else(|| "#{server_sessions}".to_owned(), |s| s.len().to_string());
+        let stamp = format!("{count}\t#{{pid}}\t#{{start_time}}\t#{{socket_path}}");
+        let mut queue = vec![vec!["-N".into(), "display-message".into(), "-p".into(), format!("G\t{stamp}")]];
+        let session = format!("S\t#{{window_panes}}\t{SESSION_FORMAT}\t#{{{MANAGED_SESSION_MARKER}}}");
+        let fields = if structure {
+            "\t#{?window_active,#{?pane_active,+,},}\t"
+        } else {
+            "#{?window_active,#{@polar_station_input_generation},}\t#{?window_active,#{?pane_active,+#{pane_current_command},},}\t#{?window_active,#{pane_current_path},}"
+        };
+        let pane = format!("P\t#{{session_id}}\t#{{window_id}}\t#{{pane_id}}\t#{{pane_dead}}\t#{{window_active}}\t#{{?window_active,#{{pane_pid}},}}\t{fields}\t.");
+        if let Some(ids) = ids {
+            for id in ids {
+                crate::validate_stable_session_id(id)?;
+                queue.push(vec!["display-message".into(), "-p".into(), "-t".into(), format!("{id}:"), session.clone()]);
+                queue.push(vec!["list-panes".into(), "-s".into(), "-t".into(), format!("{id}:"), "-F".into(), pane.clone()]);
+            }
+        } else {
+            queue.push(vec!["list-sessions".into(), "-F".into(), session]);
+            let clients = "C\t#{client_name}\t#{client_tty}\t#{session_id}\t#{client_pid}\t#{client_created}\t#{client_last_session}\t#{client_readonly}\t#{client_control_mode}";
+            queue.push(vec!["if-shell".into(), "-F".into(), "#{server_sessions}".into(),
+                format!("list-panes -a -F '{pane}' ; list-clients -F '{clients}'")]);
+        }
+        queue.push(vec!["display-message".into(), "-p".into(), format!("E\t{stamp}")]);
+        let output = self.run_checked_batch(queue).await;
         match output {
             Err(error) if error.kind() == TmuxErrorKind::NoServer => Ok(TmuxSessionObservation {
                 generation: None,
                 sessions: vec![],
                 clients: vec![],
-                panes: vec![],
+                panes: BTreeMap::new(),
                 foreground: Default::default(),
             }),
             Err(error) => Err(error),
@@ -330,10 +399,14 @@ impl TmuxClient {
     fields(component="Tmux", bytes=output.len()))]
 fn parse_observation(output: &str) -> TmuxResult<TmuxSessionObservation> {
     let mut lines = output.lines();
-    let generation = lines
+    let header = lines
         .next()
         .and_then(|line| line.strip_prefix("G\t"))
         .ok_or_else(|| TmuxError::parse_failed("missing observation start"))?;
+    let (count, generation) = header.split_once('\t')
+        .ok_or_else(|| TmuxError::parse_failed("missing Session count"))?;
+    let session_count = count.parse::<usize>()
+        .map_err(|_| TmuxError::parse_failed("invalid Session count"))?;
     let fields: Vec<_> = generation.split('\t').collect();
     if fields.len() != 3
         || fields[0].parse::<u64>().is_err()
@@ -346,46 +419,256 @@ fn parse_observation(output: &str) -> TmuxResult<TmuxSessionObservation> {
         generation: Some(generation.to_owned()),
         sessions: vec![],
         clients: vec![],
-        panes: vec![],
+        panes: BTreeMap::new(),
         foreground: Default::default(),
     };
     let end = lines.next_back().and_then(|line| line.strip_prefix("E\t"));
-    if end != Some(generation) {
+    if end != Some(header) {
         return Err(TmuxError::parse_failed(
             "tmux server changed during observation",
         ));
     }
+    let mut expected = BTreeMap::new();
+    let mut seen = BTreeSet::new();
     for line in lines {
         if let Some(session) = line.strip_prefix("S\t") {
+            let (count, session) = session.split_once('\t')
+                .ok_or_else(|| TmuxError::parse_failed("missing active window size"))?;
+            let count = count.parse::<usize>().ok().filter(|n| *n > 0)
+                .ok_or_else(|| TmuxError::parse_failed("invalid active window size"))?;
             let (row, marker) = session
                 .rsplit_once('\t')
                 .ok_or_else(|| TmuxError::parse_failed("missing Session marker"))?;
             let session = parser::parse_sessions(row)?
                 .pop()
                 .ok_or_else(|| TmuxError::parse_failed("missing Session"))?;
+            if crate::validate_stable_session_id(&session.id).is_err()
+                || expected.insert(session.id.clone(), count).is_some()
+            {
+                return Err(TmuxError::parse_failed("invalid or duplicate Session"));
+            }
+            observation.panes.insert(session.id.clone(), Vec::new());
             observation
                 .sessions
                 .push((session, Some(marker.to_owned()).filter(|v| !v.is_empty())));
         } else if let Some(pane) = line.strip_prefix("P\t") {
-            let fields: Vec<_> = pane.splitn(4, '\t').collect();
-            if fields.len() != 4 || !matches!(fields[2], "0" | "1") {
-                return Err(TmuxError::parse_failed("invalid observed pane"));
+            let invalid = || TmuxError::parse_failed("invalid observed pane");
+            let mut fields = pane.strip_suffix("\t.").ok_or_else(invalid)?.splitn(9, '\t');
+            let session = fields.next().ok_or_else(invalid)?;
+            let window_id = fields.next().filter(|id| id.strip_prefix('@')
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))).ok_or_else(invalid)?;
+            let id = fields.next().ok_or_else(invalid)?;
+            let flag = |v| match v {
+                Some("0") => Ok(false),
+                Some("1") => Ok(true),
+                _ => Err(invalid()),
+            };
+            let dead = flag(fields.next())?;
+            let window_active = flag(fields.next())?;
+            let pid = fields.next().ok_or_else(invalid)?;
+            let generation = fields.next().ok_or_else(invalid)?;
+            let command = fields.next().ok_or_else(invalid)?;
+            let path = fields.next().ok_or_else(invalid)?;
+            let panes = observation.panes.get_mut(session).ok_or_else(invalid)?;
+            if !id.strip_prefix('%').is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+                || !seen.insert((session, id))
+                || (!generation.is_empty() && generation.parse::<u64>().is_err())
+                || (!window_active && !command.is_empty())
+            {
+                return Err(invalid());
             }
-            if let Some(command) = fields[3].strip_prefix('+') {
-                observation
-                    .foreground
-                    .insert(fields[0].into(), (command.into(), fields[2] == "1"));
+            let pid = if pid.is_empty() {
+                None
+            } else {
+                Some(pid.parse::<u32>().map_err(|_| invalid())?)
+            };
+            if window_active && !dead && pid.unwrap_or(0) == 0 {
+                return Err(invalid());
             }
-            observation
-                .panes
-                .push((fields[0].into(), fields[1].into(), fields[2] == "1"));
+            if let Some(name) = command.strip_prefix('+') {
+                if observation.foreground.insert(session.into(), (name.into(), dead)).is_some() {
+                    return Err(TmuxError::parse_failed("ambiguous active pane"));
+                }
+            } else if !command.is_empty() {
+                return Err(invalid());
+            }
+            panes.push(TmuxObservedPane {
+                id: id.into(),
+                window_id: window_id.into(),
+                dead,
+                window_active,
+                active: !command.is_empty(),
+                pid,
+                input_generation: generation.into(),
+                current_path: path.into(),
+            });
         } else if let Some(client) = line.strip_prefix("C\t") {
             observation.clients.extend(parser::parse_clients(client)?);
         } else {
             return Err(TmuxError::parse_failed("unknown observation record"));
         }
     }
+    if expected.len() != session_count {
+        return Err(TmuxError::parse_failed("incomplete Session observation"));
+    }
+    for (id, count) in expected {
+        if !observation.foreground.contains_key(&id)
+            || observation.panes[&id].iter().filter(|p| p.window_active).count() != count
+        {
+            return Err(TmuxError::parse_failed("incomplete active window observation"));
+        }
+    }
     Ok(observation)
+}
+
+/// Snapshot of a unique direct launch within a registered session. Only the
+/// scoped lookup below can issue one. The caller must recheck agent idleness.
+pub struct TmuxLaunchPane {
+    binding: crate::TmuxSessionBinding,
+    pane: String,
+    window: String,
+    pid: u32,
+    program: String,
+    last: bool,
+}
+
+impl TmuxLaunchPane {
+    pub fn is_last(&self) -> bool {
+        self.last
+    }
+}
+
+// tmux renders a single shell-command argument with args_escape. Compare
+// literal data here, never interpolate command lines into tmux format syntax.
+fn launch_matches(rendered: &str, command: &str) -> bool {
+    if rendered == command {
+        return true;
+    }
+    let Some(quoted) = rendered.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    let mut chars = quoted.chars();
+    for c in command.chars() {
+        match chars.next() {
+            Some('\\') if matches!(c, '\\' | '"' | '$') && chars.next() == Some(c) => {}
+            Some(v) if v == c && v != '"' && v != '\\' => {}
+            _ => return false,
+        }
+    }
+    chars.next().is_none()
+}
+
+impl TmuxClient {
+    /// Only the requested session, including its hidden windows. A foreground
+    /// executable alone is insufficient: a shell could be running it by hand.
+    pub async fn unique_launch_pane(
+        &self,
+        binding: &crate::TmuxSessionBinding,
+        program: &str,
+        launches: &[String],
+    ) -> TmuxResult<TmuxLaunchPane> {
+        if binding.managed_marker.is_none()
+            || program.is_empty()
+            || !program
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            || launches
+                .iter()
+                .any(|c| c.is_empty() || c.chars().any(char::is_control))
+        {
+            return Err(TmuxError::invalid_input("invalid registered launch"));
+        }
+        let fields = format!(
+            "{}\t#{{pane_id}}\t#{{window_id}}\t#{{pane_pid}}\t#{{pane_dead}}\t#{{window_linked}}\t#{{pane_current_command}}\t#{{pane_start_command}}",
+            binding.condition()?
+        );
+        let output = self
+            .run_checked([
+                "-N",
+                "list-panes",
+                "-s",
+                "-t",
+                &binding.session_id,
+                "-F",
+                &fields,
+            ])
+            .await?;
+        let changed =
+            || TmuxError::target_not_found("Cannot identify one unshared registered pane");
+        let mut found = None;
+        let number = |v: &str, prefix| {
+            v.strip_prefix(prefix)
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        };
+        for line in output.lines() {
+            let mut parts = line.splitn(8, '\t');
+            let [Some("1"), Some(pane), Some(window), Some(pid), Some(dead), Some(linked), Some(current), Some(command)] =
+                std::array::from_fn(|_| parts.next())
+            else {
+                return Err(changed());
+            };
+            if dead != "0"
+                || !launches
+                    .iter()
+                    .any(|expected| launch_matches(command, expected))
+            {
+                continue;
+            }
+            if found.is_some()
+                || linked != "0"
+                || current != program
+                || !number(pane, '%')
+                || !number(window, '@')
+            {
+                return Err(changed());
+            }
+            found = Some(TmuxLaunchPane {
+                binding: binding.clone(),
+                pane: pane.into(),
+                window: window.into(),
+                pid: pid.parse().ok().filter(|v| *v != 0).ok_or_else(changed)?,
+                program: program.into(),
+                last: output.lines().count() == 1,
+            });
+        }
+        found.ok_or_else(changed)
+    }
+
+    /// Revalidate the process and physical container inside tmux. Never
+    /// escalate a refused pane close into a window or session close.
+    pub async fn kill_bound_launch_pane(&self, proof: &TmuxLaunchPane) -> TmuxResult<bool> {
+        self.ensure_mutation_target()?;
+        let single = "#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}";
+        let clauses = [
+            proof.binding.condition()?,
+            format!("#{{==:#{{pane_id}},{}}}", proof.pane),
+            format!("#{{==:#{{window_id}},{}}}", proof.window),
+            format!("#{{==:#{{pane_pid}},{}}}", proof.pid),
+            format!("#{{==:#{{pane_current_command}},{}}}", proof.program),
+            "#{==:#{window_linked},0}".into(),
+            "#{==:#{pane_dead},0}".into(),
+            format!("#{{==:{single},{}}}", u8::from(proof.last)),
+        ];
+        let guard = clauses
+            .into_iter()
+            .reduce(|a, b| format!("#{{&&:{a},{b}}}"))
+            .unwrap();
+        let gate = self.mutation_gate();
+        let _guard = gate.lock().await;
+        let result = self
+            .run_checked_owned(vec![
+                "-N".into(),
+                "if-shell".into(),
+                "-F".into(),
+                "-t".into(),
+                proof.pane.clone(),
+                guard,
+                format!("kill-pane -t '{}'", proof.pane),
+                "display-message -p POLAR_LAUNCH_CHANGED".into(),
+            ])
+            .await?;
+        Ok(result.trim() != "POLAR_LAUNCH_CHANGED")
+    }
 }
 
 

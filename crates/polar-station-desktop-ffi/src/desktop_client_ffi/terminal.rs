@@ -274,4 +274,31 @@ pub unsafe extern "C" fn polar_station_desktop_terminal_close(handle: *mut Deskt
     }));
 }
 
+/// # Safety
+/// Config is a terminated Station terminal JSON string. The caller owns the
+/// returned view until release and uses its token only on the Surface thread.
+#[no_mangle]
+pub unsafe extern "C" fn polar_station_terminal_view_acquire(
+    config: *const c_char,
+    token: *mut u64,
+) -> *mut polar_station_client::desktop_client::TerminalView {
+    catch_unwind(AssertUnwindSafe(|| {
+        let client = PROCESS_CLIENT.lock().unwrap_or_else(|e| e.into_inner()).upgrade()?;
+        if config.is_null() || token.is_null() { return None; }
+        let config = serde_json::from_slice(unsafe { CStr::from_ptr(config) }.to_bytes()).ok()?;
+        let view = client.lock().unwrap_or_else(|e| e.into_inner()).attach_terminal_view(config).ok()?;
+        unsafe { token.write(view.token()); }
+        Some(Box::into_raw(Box::new(view)))
+    })).ok().flatten().unwrap_or(ptr::null_mut())
+}
+
+/// # Safety
+/// Release exactly once after the Surface has stopped using its terminal.
+#[no_mangle]
+pub unsafe extern "C" fn polar_station_terminal_view_release(
+    view: *mut polar_station_client::desktop_client::TerminalView,
+) {
+    if !view.is_null() { drop(unsafe { Box::from_raw(view) }); }
+}
+
 

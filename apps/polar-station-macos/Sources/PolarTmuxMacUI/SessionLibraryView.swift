@@ -965,12 +965,8 @@ public struct SessionLibraryView: View {
                 ForEach(Array(layout.tabs.enumerated()), id: \.element.tabID) { index, tab in
                     Button("\(index + 1) \(tab.title)") {
                         let live = Set(projection.rows.filter { $0.transportStatus == .online }.map(\.identity))
-                        guard selection.allSatisfy({ identity in
-                            live.contains(identity) && (layout.tabs.contains { tab in
-                                tab.panes.contains { matchesPane($0, identities: [identity]) }
-                            } || (layout.otherOpenSessionLocations[identity] ?? []).isEmpty)
-                        }) else {
-                            codexError = "A selected Session is unavailable or open in another Workspace."
+                        guard selection.allSatisfy(live.contains) else {
+                            codexError = "A selected Session is unavailable."
                             return
                         }
                         submitOperation(.init(controlRevision: controlRevision,
@@ -1129,7 +1125,7 @@ public struct SessionShortcutEditorHost: View {
                     knownSessions: projection.sessions.rows.filter { $0.transportStatus == .online }
                         .map(SessionEditorInteraction.Candidate.init),
                     layout: layout, agents: projection.agentSessions,
-                    attach: { identity, completion in
+                    attach: { identities, completion in
                         guard let target = attachTarget, target.requestID == request.id,
                               let layout, layout.workspaceID == target.workspaceID,
                               layout.tab(target.tabID) != nil else {
@@ -1137,7 +1133,7 @@ public struct SessionShortcutEditorHost: View {
                             return
                         }
                         submit(.init(controlRevision: projection.controlRevision,
-                            operation: .addSessionAssignments(tabID: target.tabID, sessions: [identity]))) { error in
+                            operation: .addSessionAssignments(tabID: target.tabID, sessions: identities))) { error in
                             completion(error)
                             if error == nil { editor = nil }
                         }

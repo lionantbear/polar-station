@@ -89,13 +89,12 @@ final class ControlCenterStore: ObservableObject {
     @Published private(set) var tmuxStatusWarning: String?
     @Published private(set) var settingsProviderTestResult: String?
     @Published private(set) var codexNotifyStatus: CodexNotifyConfigStateV1?
-    @Published private(set) var inboxPage: InboxPageV1 = .init(
-        messages: [],
-        nextBeforeCreatedAtMilliseconds: nil,
-        unreadCount: 0
-    )
+    @Published private(set) var inboxMessages: [InboxMessageProjectionV1] = []
     @Published private(set) var inboxError: String?
-    @Published private(set) var isInboxLoading = false
+    @Published private var pendingNoticeIDs: Set<String> = []
+    @Published private var editingNotice = false
+    var isInboxLoading: Bool { editingNotice || !pendingNoticeIDs.isEmpty }
+    var openNoticeIDs: @MainActor () -> Set<String> = { [] }
     @Published private(set) var isSettingsLoading = false
     @Published private(set) var backendAvailability:
         PolarStationBackendAvailability = .starting
@@ -148,7 +147,6 @@ final class ControlCenterStore: ObservableObject {
     private var projectionLoadInFlight = false
     private var reloadAfterCurrentProjectionLoad = false
     private var reloadAfterCurrentResourcesLoad = false
-    private var reloadAfterCurrentInboxLoad = false
     private var resourcesLoadRequested = false
     private var backendSessionHandlersInstalled = false
     private var lastApplicationStateRevisions:
@@ -189,8 +187,7 @@ final class ControlCenterStore: ObservableObject {
     ) {
         guard nativeLayoutView != view else { return }
         nativeLayoutView = view
-        let update = PolarTmuxSessionFeedUpdate.snapshot(.init(epoch: "native-layout", revision: 0, sessions: Array(sessionRuntime.values)))
-        if shouldSynchronizeInbox(for: update) { loadInbox() }
+        observeInboxAttention()
     }
 
     func setNativeIntentSink(
@@ -220,7 +217,6 @@ final class ControlCenterStore: ObservableObject {
 
     func setInboxPageSink(_ sink: @escaping InboxPageSink) {
         inboxPageSink = sink
-        sink(inboxPage)
     }
 
     func setWorkspaceRelaySink(
@@ -502,32 +498,35 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
-    func loadInbox() {
-        guard hostIsReady else { return }
-        guard !isInboxLoading else {
-            reloadAfterCurrentInboxLoad = true
-            return
-        }
-        isInboxLoading = true
+    func loadInboxMessage(_ id: String) {
+        guard hostIsReady, pendingNoticeIDs.insert(id).inserted else { return }
+        let socket = selectedBackendSocket
+        let open = openNoticeIDs()
+        inboxMessages.removeAll { $0.id.rawValue == id || !open.contains($0.id.rawValue) }
         inboxError = nil
         Task {
-            defer { finishInboxLoad() }
+            defer { pendingNoticeIDs.remove(id) }
             do {
                 let response = try await backendSession.requestInbox(.init(
-                    requestID: requestID(),
-                    command: .getPage(before: nil, limit: 100)
+                    requestID: requestID(), command: .getMessage(messageID: InboxMessageIDV1(id))
                 ))
+                guard selectedBackendSocket == socket, openNoticeIDs().contains(id) else { return }
+                if case .message(let message) = response.result, message.id.rawValue != id { return }
                 acceptInbox(response)
-            } catch { inboxError = error.localizedDescription }
+            } catch {
+                if selectedBackendSocket == socket, openNoticeIDs().contains(id) {
+                    inboxError = error.localizedDescription
+                }
+            }
         }
     }
 
     func replyToInboxMessage(_ message: InboxMessageProjectionV1, reply: String) {
         guard hostIsReady, !isInboxLoading else { return }
-        isInboxLoading = true
+        editingNotice = true
         inboxError = nil
         Task {
-            defer { finishInboxLoad() }
+            defer { editingNotice = false }
             do {
                 acceptInbox(try await backendSession.requestInbox(.init(
                     requestID: requestID(),
@@ -537,20 +536,20 @@ final class ControlCenterStore: ObservableObject {
                         reply: reply
                     )
                 )))
-                loadInbox()
             } catch { inboxError = error.localizedDescription }
         }
     }
 
     func approveInboxMessage(_ message: InboxMessageProjectionV1) {
         guard hostIsReady, !isInboxLoading, message.draftStatus == .ready else { return }
-        isInboxLoading = true
+        editingNotice = true
         inboxError = nil
+        let socket = selectedBackendSocket
         let mode = settingsProjection?.appearance.terminalDeliveryMode ?? .insert
         Task {
-            defer { finishInboxLoad() }
+            defer { editingNotice = false }
             do {
-                acceptInbox(try await backendSession.requestInbox(.init(
+                let response = try await backendSession.requestInbox(.init(
                     requestID: requestID(),
                     command: .approve(
                         messageID: message.id,
@@ -558,17 +557,19 @@ final class ControlCenterStore: ObservableObject {
                         deliveryMode: mode,
                         approvalNonce: "approval-\(UUID().uuidString.lowercased())"
                     )
-                )))
+                ))
+                guard selectedBackendSocket == socket else { return }
+                acceptInbox(response, approval: message)
             } catch { inboxError = error.localizedDescription }
         }
     }
 
     func editInboxDraft(_ message: InboxMessageProjectionV1, draft: String) {
         guard hostIsReady, !isInboxLoading, message.draftStatus == .ready else { return }
-        isInboxLoading = true
+        editingNotice = true
         inboxError = nil
         Task {
-            defer { finishInboxLoad() }
+            defer { editingNotice = false }
             do {
                 acceptInbox(try await backendSession.requestInbox(.init(
                     requestID: requestID(),
@@ -578,7 +579,6 @@ final class ControlCenterStore: ObservableObject {
                         draft: draft
                     )
                 )))
-                loadInbox()
             } catch { inboxError = error.localizedDescription }
         }
     }
@@ -718,10 +718,6 @@ final class ControlCenterStore: ObservableObject {
         requestCodexNotify(.getCodexNotifyStatus(executionTargetID: "local"))
     }
 
-    func configureCodexNotify() {
-        requestCodexNotify(.configureCodexNotify(executionTargetID: "local"))
-    }
-
     private func requestCodexNotify(_ command: SettingsCommandV1) {
         guard hostIsReady, !isSettingsLoading else { return }
         isSettingsLoading = true
@@ -742,7 +738,10 @@ final class ControlCenterStore: ObservableObject {
             requestID: requestID(), expectedRevision: nil, command: .fileBrowser(command)
         ))
         switch response.result {
-        case .fileBrowser(let result): return result
+        case .fileBrowser(let result, let enabled):
+            guard case .object(var fields) = result, fields["kind"] == .string("hosts") else { return result }
+            fields["transfers_enabled"] = .bool(enabled)
+            return .object(fields)
         case .error(let error, _): throw NSError(domain: "PolarStation.FileBrowser", code: 1,
             userInfo: [NSLocalizedDescriptionKey: error.message])
         default: throw NSError(domain: "PolarStation.FileBrowser", code: 2,
@@ -1099,6 +1098,12 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    func sessionsBecameVisible() {
+        // The existing projection subscription delivers any new rows.
+        guard projection?.checkSessionStructure == true else { return }
+        Task { _ = try? await readSessionEditor(.sessionsVisible) }
+    }
+
     func readSessionEditor(_ editor: SessionEditorRequestV1) async throws -> SessionEditorResultV1 {
         guard case .releaseSshKey(let key) = editor else { return try await requestEditor(editor) }
         if let pending = pendingKeyReleases[key] { return try await pending.value }
@@ -1424,7 +1429,7 @@ final class ControlCenterStore: ObservableObject {
             let selected = await backendSession.backendSocket()
             if selectedBackendSocket != selected {
                 projection = nil; resourcesProjection = nil; sessionRuntime = [:]
-                inboxPage = .init(messages:[],nextBeforeCreatedAtMilliseconds:nil,unreadCount:0)
+                inboxMessages.removeAll()
             }
             selectedBackendSocket = selected
             await backendReady?()
@@ -1434,7 +1439,6 @@ final class ControlCenterStore: ObservableObject {
             backendSessionStarted = true
             load()
             loadSettings()
-            loadInbox()
             if resourcesLoadRequested {
                 loadResources()
             }
@@ -1444,8 +1448,10 @@ final class ControlCenterStore: ObservableObject {
     private func sessionFeedChanged(
         _ update: PolarTmuxSessionFeedUpdate
     ) {
+        var observe = false
         switch update {
         case .snapshot(let snapshot):
+            observe = true
             sessionRuntime = Dictionary(
                 uniqueKeysWithValues: snapshot.sessions.map { ($0.key, $0) }
             )
@@ -1454,24 +1460,22 @@ final class ControlCenterStore: ObservableObject {
             for change in event.changes {
                 switch change {
                 case .upsert(let session):
+                    if let prior = next[session.key]?.attention, prior.primarySource != .programStatus { observe = true }
+                    if let current = session.attention, current.primarySource != .programStatus { observe = true }
                     next[session.key] = session
                 case .remove(let key):
-                    next.removeValue(forKey: key)
+                    if let prior = next.removeValue(forKey: key)?.attention, prior.primarySource != .programStatus { observe = true }
                 }
             }
             sessionRuntime = next
         }
         sessionFeedSink(update)
-        if shouldSynchronizeInbox(for: update) {
-            loadInbox()
-        }
+        if observe { observeInboxAttention() }
     }
 
-    private func shouldSynchronizeInbox(
-        for update: PolarTmuxSessionFeedUpdate
-    ) -> Bool {
+    private func observeInboxAttention() {
         let observations = sessionRuntime.values.flatMap { session -> [AttentionInteraction.Observation] in
-            guard let attention = session.attention else { return [] }
+            guard let attention = session.attention, attention.primarySource != .programStatus else { return [] }
             return (inboxOriginSource?(session.key) ?? []).map { .init(origin: $0, attention: attention) }
         }
         let origins = attentionInteraction.observe(observations)
@@ -1483,7 +1487,6 @@ final class ControlCenterStore: ObservableObject {
                 } catch { inboxError = error.localizedDescription }
             }
         }
-        return !origins.isEmpty
     }
 
     private func updateInboxNotifications(_ page: InboxPageV1) {
@@ -1609,6 +1612,7 @@ final class ControlCenterStore: ObservableObject {
         case .controlCenterV1:
             load()
         case .resourcesV1:
+            NotificationCenter.default.post(name: FileBrowserPane.transfersChanged, object: nil)
             guard resourcesProjection != nil
                 || isResourcesLoading
             else {
@@ -1618,7 +1622,6 @@ final class ControlCenterStore: ObservableObject {
         case .codexV1:
             codexStateRevision = change.stateRevision
             load()
-            loadInbox()
         case .notificationV1:
             if messagesSettings != nil { loadMessagesSender() }
         case .settingsV1:
@@ -1627,7 +1630,7 @@ final class ControlCenterStore: ObservableObject {
         case .columbusV1:
             columbusRevision = change.stateRevision
         case .inboxV1:
-            loadInbox()
+            break
         }
     }
 
@@ -1638,15 +1641,6 @@ final class ControlCenterStore: ObservableObject {
         }
         reloadAfterCurrentResourcesLoad = false
         loadResources()
-    }
-
-    private func finishInboxLoad() {
-        isInboxLoading = false
-        guard reloadAfterCurrentInboxLoad else {
-            return
-        }
-        reloadAfterCurrentInboxLoad = false
-        loadInbox()
     }
 
     private func sendResources(
@@ -1765,20 +1759,26 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
-    private func acceptInbox(_ response: InboxResponseEnvelopeV1) {
+    private func acceptInbox(_ response: InboxResponseEnvelopeV1, approval: InboxMessageProjectionV1? = nil) {
         switch response.result {
         case .page(let page):
+            // The ObserveAttention reply is independent of an open detail or draft.
             updateInboxNotifications(page)
-            inboxPage = page
-            inboxPageSink(page)
-            inboxError = nil
-        case .message:
+            if !page.messages.isEmpty { inboxPageSink(page) }
+        case .message(let message):
+            let open = openNoticeIDs()
+            guard open.contains(message.id.rawValue) else { return }
+            if let current = inboxMessages.first(where: { $0.id == message.id }),
+               current.revision > message.revision { return }
+            inboxMessages = inboxMessages.filter { open.contains($0.id.rawValue) && $0.id != message.id } + [message]
             inboxError = nil
         case .deliveryRequested(let messageID, let origin, let text, let mode, _):
+            guard let approval, approval.id == messageID else { return }
+            let approvedRevision = approval.revision + 1
+            let socket = selectedBackendSocket
             inboxDeliverySink(origin, text, mode) { [weak self] error in
-                guard let self else { return }
+                guard let self, self.selectedBackendSocket == socket else { return }
                 self.inboxError = error
-                let approvedRevision = (self.inboxPage.messages.first { $0.id == messageID }?.revision ?? 0) + 1
                 Task {
                     do {
                         _ = try await self.backendSession.requestInbox(.init(
@@ -1789,14 +1789,14 @@ final class ControlCenterStore: ObservableObject {
                                 state: error == nil ? .delivered : .failedBeforeWrite
                             )
                         ))
-                        self.loadInbox()
+                        if self.openNoticeIDs().contains(messageID.rawValue) { self.loadInboxMessage(messageID.rawValue) }
                     } catch {
                         self.inboxError = error.localizedDescription
                     }
                 }
             }
-        case .deliveryReceipt:
-            loadInbox()
+        case .deliveryReceipt(let id, _):
+            if openNoticeIDs().contains(id.rawValue) { loadInboxMessage(id.rawValue) }
         case .error(let error, _):
             inboxError = error.message
         }

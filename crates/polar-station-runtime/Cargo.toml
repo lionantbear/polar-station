@@ -11,9 +11,13 @@ crate-type = ["rlib"]
 [features]
 default = ["codex-control", "telegram-channel"]
 codex-control = ["dep:caseless", "dep:codex-app-server-protocol"]
-telegram-channel = ["codex-control", "dep:polar-telegram", "dep:polar-vault"]
+telegram-channel = ["codex-control", "dep:polar-connector-runtime", "dep:polar-telegram", "dep:polar-vault"]
 
 [dependencies]
+polar-voice-provider-openai-compatible.workspace = true
+polar-voice-profile.workspace = true
+polar-inhouse-model.workspace = true
+polar-connector-runtime = { path = "../polar-connector-runtime", default-features = false, features = ["notify"], optional = true }
 polar-station-codex-inputs.workspace = true
 uuid.workspace = true
 polar-ideacave.workspace = true

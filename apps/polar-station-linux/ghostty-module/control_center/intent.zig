@@ -27,6 +27,8 @@ pub const ConnectionChange = union(enum) {
 };
 pub const ConnectionUpdate = struct { expected_revision: []const u8, change: ConnectionChange };
 pub const CodexRunOptions = struct {
+    profile_name: ?[]const u8 = null,
+    expected_profile_revision: ?[]const u8 = null,
     model_provider: ?[]const u8 = null,
     model: ?[]const u8 = null,
     reasoning_effort: ?[]const u8 = null,
@@ -44,6 +46,9 @@ pub const CodexTemplate = struct {
     options: CodexRunOptions,
 };
 pub const EditorRequest = struct {
+    cwd: ?[]const u8 = null,
+    operation_id: ?[]const u8 = null,
+    selections: ?[]const struct { reference: []const u8, revision: []const u8 } = null,
     host_id: ?[]const u8 = null,
     machine: ?model.MachineConnection = null,
     confirmation: ?std.json.Value = null,
@@ -216,7 +221,6 @@ pub const Action = union(enum) {
     inbox_reply: struct { message_id: []const u8, revision: u64, reply: []const u8 },
     inbox_edit_draft: struct { message_id: []const u8, revision: u64, draft: []const u8 },
     inbox_approve: struct { message_id: []const u8, revision: u64 },
-    inbox_refresh,
     columbus_search: struct { query: []const u8, offset: u32, kind: []const u8 = "search" },
     columbus_chunk: struct {digest:[]const u8,offset:usize},
 };

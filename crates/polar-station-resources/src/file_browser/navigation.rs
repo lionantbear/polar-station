@@ -67,7 +67,7 @@ pub struct Listing {
 
 impl Browse {
     pub fn validate(&self) -> Result<(), &'static str> {
-        self.location.validate()?;
+        self.location.validate_browser()?;
         if self.query.len() > 4096 || self.trail.back.len() + self.trail.forward.len() > 128 {
             return Err("Invalid file browser history.");
         }
@@ -81,7 +81,7 @@ impl Browse {
             .chain(&self.trail.back)
             .chain(&self.trail.forward)
         {
-            visit.location.validate()?;
+            visit.location.validate_browser()?;
             if visit.location.target_id.len() > 255 || visit.query.len() > 4096 {
                 return Err("Invalid file browser location.");
             }

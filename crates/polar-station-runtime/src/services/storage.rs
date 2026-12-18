@@ -1,9 +1,60 @@
 use anyhow::{Context, Result};
 use polar_runtime_paths::{RuntimeArea, RuntimeComponent, RuntimeModule, RuntimeRoot};
-use polar_station_store_sqlite::HostDatabase;
+use polar_station_store_sqlite::{
+    mobile_snapshots::MobileSnapshots, HostDatabase, SettingsRepository, SqliteCodexStore,
+    SqliteInboxStore, SqliteMobileGrants,
+};
+pub use polar_station_store_sqlite::{ActiveMobileGrant, MobileGrantRecord};
 use std::path::PathBuf;
 
-pub fn host_database(root: Option<PathBuf>, host_id: &str) -> Result<HostDatabase> {
+/// One database per host. The composition root can wire dedicated stores
+/// without acquiring a general-purpose SQL execution port.
+pub struct StationStores(HostDatabase);
+
+#[derive(Clone)]
+pub struct MobileStores {
+    pub grants: SqliteMobileGrants,
+    pub snapshots: MobileSnapshots,
+}
+
+impl StationStores {
+    pub fn settings(&self) -> SettingsRepository {
+        SettingsRepository::from_database(self.0.clone())
+    }
+    pub fn sessions(&self) -> super::session_store::SessionStore {
+        super::session_store::SessionStore::from_database(self.0.clone())
+    }
+    pub fn notifications(&self) -> Result<SqliteCodexStore> {
+        let ledger = SqliteCodexStore::from_database(self.0.clone())?;
+        let now = super::imessage_sender::now_ms();
+        ledger.recover_after_restart(now)?;
+        ledger.recover_connectors(now)?;
+        Ok(ledger)
+    }
+    pub fn inbox(&self) -> Result<SqliteInboxStore> {
+        Ok(SqliteInboxStore::from_database(self.0.clone())?)
+    }
+    pub fn mobile(&self) -> MobileStores {
+        MobileStores::new(self.0.clone())
+    }
+    pub fn dictate_path(&self) -> PathBuf {
+        self.0.path().with_file_name("dictate.db")
+    }
+    pub(super) fn resource_database(&self) -> HostDatabase {
+        self.0.clone()
+    }
+}
+impl MobileStores {
+    fn new(db: HostDatabase) -> Self {
+        Self {
+            snapshots: MobileSnapshots::new(db.clone()),
+            grants: SqliteMobileGrants::new(db),
+        }
+    }
+    
+}
+
+pub fn host_database(root: Option<PathBuf>, host_id: &str) -> Result<StationStores> {
     tracing::info!(target: "polar_station_operation", component="Storage", event="storage_prepare_started");
     let root = match root {
         Some(root) => root,
@@ -24,7 +75,7 @@ pub fn host_database(root: Option<PathBuf>, host_id: &str) -> Result<HostDatabas
     let database = HostDatabase::new(data.path().join("host.db"));
     database.runtime()?;
     tracing::info!(target: "polar_station_operation", component="Storage", event="storage_runtime_ready");
-    Ok(database)
+    Ok(StationStores(database))
 }
 
 fn platform_runtime_root() -> Result<PathBuf> {

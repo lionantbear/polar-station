@@ -5,8 +5,8 @@ use super::{
 };
 use polar_station_protocol::{CodexCatalogChoiceV1, CodexModelSelectionV1, CodexRunCatalogV1};
 use polar_station_settings::CodexControlModeV1;
-use reqwest::{Url, redirect::Policy};
-use serde_json::{Value, json};
+use reqwest::{redirect::Policy, Url};
+use serde_json::{json, Value};
 use std::{collections::BTreeSet, time::Duration};
 
 const MAX_MODELS: usize = 1000;
@@ -74,27 +74,48 @@ impl CodexControlService {
                 .await
                 .map_err(|_| "codex_model_catalog_unavailable")?;
         }
-        // An SSH Direct socket is forwarded to another machine. Its advertised
-        // loopback can never be reached through this Host's HTTP client.
-        let local = self
-            .config
-            .read()
-            .await
-            .endpoints
-            .iter()
-            .any(|e| e.id == endpoint && e.control_mode == CodexControlModeV1::Local);
-        if !local || row.pointer("/settings/auth/mode").and_then(Value::as_str) != Some("none") {
+        if row.pointer("/settings/auth/mode").and_then(Value::as_str) != Some("none") {
             return Err("codex_gateway_catalog_unavailable");
         }
         let url = row["baseUrl"]
             .as_str()
             .and_then(loopback_models_url)
-            .ok_or("codex_gateway_catalog_unavailable")?;
-        gateway_models(url).await
+            .ok_or("codex_gateway_address_unsupported")?;
+        let mode = self
+            .config
+            .read()
+            .await
+            .endpoints
+            .iter()
+            .find(|e| e.id == endpoint)
+            .map(|e| e.control_mode);
+        // Never resolve a forwarded App Server's loopback on the desktop.
+        let read = async {
+            match (mode, client.ssh_forward()) {
+                (Some(CodexControlModeV1::Local), None) => gateway_models(url, None).await,
+                (Some(CodexControlModeV1::SshDirect), Some(ssh)) => {
+                    let address =
+                        loopback_address(&url).ok_or("codex_gateway_address_unsupported")?;
+                    let forward = ssh
+                        .loopback_on_same_connection(address)
+                        .await
+                        .map_err(|_| "codex_gateway_ssh_unavailable")?;
+                    let result = gateway_models(url, Some(forward.socket_path())).await;
+                    if !client.connected() {
+                        return Err("codex_gateway_ssh_unavailable");
+                    }
+                    result
+                }
+                _ => Err("codex_gateway_ssh_unavailable"),
+            }
+        };
+        tokio::time::timeout(READ_DEADLINE, read)
+            .await
+            .map_err(|_| "codex_gateway_catalog_timeout")?
     }
 }
 
-async fn read_providers(client: &CodexEndpoint) -> ControlResult<Value> {
+pub(super) async fn read_providers(client: &CodexEndpoint) -> ControlResult<Value> {
     let read = client.request("modelProvider/list", json!({}));
     tokio::time::timeout(READ_DEADLINE, read)
         .await
@@ -102,7 +123,7 @@ async fn read_providers(client: &CodexEndpoint) -> ControlResult<Value> {
         .map_err(RpcFailure::code)
 }
 
-fn provider_row<'a>(
+pub(super) fn provider_row<'a>(
     providers: &'a Value,
     id: Option<&str>,
 ) -> ControlResult<(&'a Value, CodexModelSelectionV1)> {
@@ -199,34 +220,50 @@ fn loopback_models_url(base: &str) -> Option<Url> {
     {
         return None;
     }
-    let host = url.host_str()?;
-    if host != "localhost"
-        && !host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    {
-        return None;
-    }
+    loopback_address(&url)?;
     url.path_segments_mut().ok()?.pop_if_empty().push("models");
     Some(url)
 }
 
-async fn gateway_models(url: Url) -> ControlResult<Vec<CodexCatalogChoiceV1>> {
+fn loopback_address(url: &Url) -> Option<std::net::SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    let address = match url.host_str()? {
+        "localhost" => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        host => host.trim_matches(['[', ']']).parse::<IpAddr>().ok()?,
+    };
+    let port = url.port_or_known_default()?;
+    (address.is_loopback() && port != 0).then_some(SocketAddr::new(address, port))
+}
+
+async fn gateway_models(
+    url: Url,
+    socket: Option<&std::path::Path>,
+) -> ControlResult<Vec<CodexCatalogChoiceV1>> {
     let unavailable = "codex_gateway_catalog_unreachable";
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .timeout(READ_DEADLINE)
         .no_proxy()
         .redirect(Policy::none())
-        .resolve("localhost", ([127, 0, 0, 1], 0).into())
-        .build()
-        .map_err(|_| unavailable)?;
-    let mut response = client.get(url).send().await.map_err(|_| unavailable)?;
+        .resolve("localhost", ([127, 0, 0, 1], 0).into());
+    let client = match socket {
+        Some(path) => builder.unix_socket(path),
+        None => builder,
+    }
+    .build()
+    .map_err(|_| unavailable)?;
+    let transport_error = |err: reqwest::Error| {
+        if err.is_timeout() {
+            "codex_gateway_catalog_timeout"
+        } else {
+            unavailable
+        }
+    };
+    let mut response = client.get(url).send().await.map_err(transport_error)?;
     if !response.status().is_success() {
-        return Err(unavailable);
+        return Err("codex_gateway_http_error");
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable)? {
+    while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
         if body.len() + chunk.len() > MAX_CATALOG_BYTES {
             return Err("invalid_codex_catalog");
         }

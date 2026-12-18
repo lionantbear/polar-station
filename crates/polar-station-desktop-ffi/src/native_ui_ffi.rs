@@ -842,3 +842,66 @@ pub unsafe extern "C" fn polar_station_backend_view(bytes:*const u8,len:usize)->
         CString::new(serde_json::to_vec(&view).ok()?).ok().map(CString::into_raw)
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
 }
+
+use polar_station_settings::host_lifetime::HostLifetime;
+static DESKTOP_LEASE: OnceLock<std::fs::File> = OnceLock::new();
+
+/// Held through process exit, including IPC reconnects and backend changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_desktop_lease() -> bool {
+    if DESKTOP_LEASE.get().is_some() { return true; }
+    match HostLifetime::local().and_then(|service| service.acquire_desktop()) {
+        Ok(lease) => {
+            if DESKTOP_LEASE.set(lease).is_err() { return true; }
+            #[cfg(target_os="linux")]
+            if std::thread::Builder::new().name("station-host-wake".into()).spawn(|| {
+                if let Err(e) = HostLifetime::local().and_then(|s|s.wake()) {
+                    tracing::error!(%e,"Could not start Polar Station Host");
+                }
+            }).is_err() { return false; }
+            true
+        }
+        Err(e) => { tracing::error!(%e,"Could not acquire Station desktop lease"); false }
+    }
+}
+
+/// 0 query, 1 background, 2 follow-app, 3 start, 4 stop, 5 restart. Run service actions off the UI thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_host_lifetime(local:bool, action:u8) -> *mut c_char {
+    let managed = local && DESKTOP_LEASE.get().is_some();
+    let mut running = false;
+    let mut paused = false;
+    let mut pid = None;
+    let result = HostLifetime::local().and_then(|s| {
+        if !managed { return Ok(false); }
+        let operation = match action {
+            1|2 => s.apply(action==2),
+            3 => s.control("start"),
+            4 => s.control("stop"),
+            5 => s.control("restart"),
+            _ => Ok(()),
+        };
+        running = s.managed()?;
+        paused = s.paused()?;
+        pid = s.pid()?;
+        operation?;
+        s.follows_app()
+    });
+    let view=polar_station_workspace::backend_selection::lifetime(managed,running,paused,pid,result);
+    serde_json::to_string(&view).ok().and_then(|s|CString::new(s).ok()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+/// Project a native Tab without retaining its data.
+/// # Safety
+/// Supply len readable bytes. Free the returned string with desktop_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_pane_switcher(bytes: *const u8, len: usize) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        if bytes.is_null() || len == 0 || len > 1024 * 1024 {
+            return None;
+        }
+        let panes = serde_json::from_slice(unsafe {std::slice::from_raw_parts(bytes, len)}).ok()?;
+        let rows = polar_station_workspace::pane_switcher::project(panes)?;
+        CString::new(serde_json::to_vec(&rows).ok()?).ok().map(CString::into_raw)
+    }).ok().flatten().unwrap_or(std::ptr::null_mut())
+}

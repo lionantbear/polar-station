@@ -21,9 +21,12 @@ pub(super) enum ConnectionKey {
     LocalDaemonStart,
     Registration(String),
     Thread(String, String),
+    // Observers and terminal recovery can enter outside the editor's Thread gate.
+    ProfileLoad(String, String),
     Receipt(String),
     Binding(String),
     Starting(String),
+    Observation(String),
 }
 #[derive(Default)]
 pub(super) struct ConnectionAttempts(Mutex<BTreeMap<ConnectionKey, Weak<Mutex<()>>>>);
@@ -103,6 +106,7 @@ impl CodexControlService {
         self.endpoints.lock().await.insert(
             id.into(),
             EndpointConnection {
+                joined: Default::default(),
                 generation,
                 settings: endpoint,
                 client: client.clone(),

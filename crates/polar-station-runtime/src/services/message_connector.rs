@@ -1,6 +1,7 @@
 //! Shared provider stream authority. Observers submit original event identities.
 use super::{application_state::ApplicationStatePublisher, imessage_sender::now_ms};
-use polar_station_settings::{ConnectorProviderKind, MessageConnectorV1, SettingsRepository};
+use polar_station_settings::{ConnectorProviderKind, MessageConnectorV1};
+use polar_station_store_sqlite::SettingsRepository;
 use polar_station_store_sqlite::{ConnectorDeliveryRow, ConnectorStreamRow, SqliteCodexStore};
 use polar_station_protocol::*;
 use sha2::{Digest, Sha256};
@@ -181,7 +182,7 @@ impl ConnectorService {
                     .settings
                     .update_message_connectors(expected_revision, settings)
                     .map_err(|e| match e {
-                        polar_station_settings::UpdateError::RevisionConflict { .. } => {
+                        polar_station_store_sqlite::UpdateError::RevisionConflict { .. } => {
                             "revision_conflict"
                         }
                         _ => "settings_unavailable",

@@ -23,6 +23,11 @@ pub const Draft = struct {
 };
 pub const CatalogChoice = struct { id: []const u8, label: []const u8 };
 pub const RunCatalog = struct {
+    profiles: []const []const u8 = &.{},
+    profile_status: ?[]const u8 = null,
+    profiles_loading: bool = false,
+    saved_profile: ?[]const u8 = null,
+    efforts: []const []const u8 = &.{},
     revision: u64 = 0,
     providers: []const CatalogChoice = &.{},
     models: []const CatalogChoice = &.{},
@@ -34,7 +39,7 @@ pub const RunCatalog = struct {
     @"error": ?[]const u8 = null,
     reset_label: ?[]const u8 = null,
 };
-pub const Thread = struct { thread_id: []const u8, display_name: []const u8, cwd: []const u8, status: []const u8, updated_at: i64, recency_at: ?i64 = null, preview: ?[]const u8 = null };
+pub const Thread = struct { history_mode: ?[]const u8 = null, thread_id: []const u8, display_name: []const u8, cwd: []const u8, status: []const u8, updated_at: i64, recency_at: ?i64 = null, preview: ?[]const u8 = null };
 pub const Detail = struct { thread: Thread, user_text: ?[]const u8 = null, assistant_text: ?[]const u8 = null };
 pub const Candidate = struct {
     identity: control.SessionIdentity,
@@ -64,7 +69,28 @@ pub const RestartPreview = struct {
     can_interrupt: bool,
     server: ?struct { managed_version: []const u8, affected_threads: []const []const u8, tui_workspace: ?bool = null } = null,
 };
+pub const Recovery = struct {
+    items: []const struct {
+        title: []const u8, harness: []const u8, original: []const u8, directory: ?[]const u8 = null,
+        verified_ms: u64, state: []const u8, selectable: bool,
+    } = &.{},
+    selected: []const usize = &.{},
+    next_cursor: ?[]const u8 = null,
+    operation_id: ?[]const u8 = null,
+    ready: []const control.SessionIdentity = &.{},
+    busy: bool = false,
+    message: ?[]const u8 = null,
+};
+pub const UpgradeNotice = struct {
+    title: []const u8,
+    message: []const u8,
+    action: ?[]const u8 = null,
+    check_only: bool,
+    accessibility: []const u8,
+    state: []const u8,
+};
 pub const View = struct {
+    recovery: Recovery = .{},
     can_fork: bool = false,
     diagnostics_section: ?[]const u8 = null,
     context_preserves_form:bool=false,prepare_label:?[]const u8=null,can_prepare:bool=false,endpoints:[]const control.CodexEndpoint=&.{},
@@ -77,6 +103,8 @@ pub const View = struct {
     restart_app_server: bool = false,
     restart_waiting: bool = false,
     draft: Draft, history: []const Thread, selected: []const []const u8, manual: bool,
+    legacy_label: ?[]const u8 = null,
+    history_upgrade: ?UpgradeNotice = null,
     history_terminals: std.json.ArrayHashMap([]const control.SessionIdentity) = .{},
     codex_catalog: RunCatalog = .{},
     codex_templates: []const []const u8 = &.{},
@@ -88,7 +116,7 @@ pub const View = struct {
     history_error: ?[]const u8, detail_error: ?[]const u8, message: ?[]const u8,
     can_more: bool, can_submit: bool, pending: bool, submit_label: []const u8, local_cli_supported: bool,
 };
-pub const Effect = struct { status: ?@import("tool_setup_surface.zig").Status = null, replace_setup_id: ?[]const u8 = null, setup:?@import("tool_setup_surface.zig").Launch=null, setup_id:?[]const u8=null, type: []const u8, token: u64, endpoint_id: ?[]const u8 = null, thread_id: ?[]const u8 = null, owner_host_id: ?[]const u8 = null, title: ?[]const u8 = null, request: ?intent.EditorRequest = null, operation: ?std.json.Value = null, identity: ?control.SessionIdentity = null };
+pub const Effect = struct { sessions: []const control.SessionIdentity = &.{}, status: ?@import("tool_setup_surface.zig").Status = null, replace_setup_id: ?[]const u8 = null, setup:?@import("tool_setup_surface.zig").Launch=null, setup_id:?[]const u8=null, type: []const u8, token: u64, endpoint_id: ?[]const u8 = null, thread_id: ?[]const u8 = null, owner_host_id: ?[]const u8 = null, title: ?[]const u8 = null, request: ?intent.EditorRequest = null, operation: ?std.json.Value = null, identity: ?control.SessionIdentity = null };
 pub const Output = struct { view: View, effects: []const Effect };
 pub const Engine = struct {
     handle: ?*c.SessionEditorHandle = null,

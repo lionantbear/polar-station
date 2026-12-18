@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     env,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -21,9 +21,10 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use polar_station_settings::SettingsRepository;
-use polar_station_store_sqlite::SqliteInboxStore;
-use polar_tmux_core::{TmuxClient, TmuxError, TmuxErrorKind, TmuxResult};
+
+
+
+use polar_station_runtime::target_registry::{protocol_failure, ClientPolicy, DispatchOutcome};
 use polar_station_protocol::{
     derive_production_session_keys, production_pairing_proof_base64,
     verify_production_pairing_proof, ApplicationStateApiV1, ClientApplicationMessage,
@@ -31,8 +32,7 @@ use polar_station_protocol::{
     EncryptedFrameWriter, ExecutionTarget, FrameDirection, FrontendActionName, FrontendCapability,
     FrontendCommand, FrontendCompletion, FrontendCompletionStatus, HostApplicationMessage,
     HostCapabilities, HostDescriptor, HostEnvelope, HostPlatform, HostResult, LocalClientFrame,
-    LocalHostFrame, MobileCommandPolicy, MobileTmuxPane, MobileTmuxSession, MobileTmuxSnapshot,
-    MobileTmuxWindow, PairingClientMessage, PairingHostMessage, PairingProofDirection,
+    LocalHostFrame, MobileCommandPolicy, MobileTmuxSnapshot, PairingClientMessage, PairingHostMessage, PairingProofDirection,
     PairingTranscript, ProtocolError, TerminalBridgeHelloV1, TmuxTopologySnapshot, WorkspaceApiV1,
     WorkspaceCommandV1, WorkspaceRequestEnvelopeV1, WorkspaceResponseEnvelopeV1, WorkspaceResultV1,
     PROTOCOL_VERSION, SESSION_RUNTIME_API_VERSION, WORKSPACE_API_VERSION,
@@ -49,13 +49,13 @@ use crate::{
         inbox_service::InboxService, resource_service::ResourceService,
         session_fact_provider::TargetRegistrySessionFactProvider,
         session_lifecycle::SessionLifecycle, session_monitor::SessionMonitorSupervisor,
-        session_registry::SessionRegistry, session_store::SessionStore,
+        session_registry::SessionRegistry,
         settings_service::SettingsService, storage::host_database,
         terminal_runtime::TerminalConsumerRegistry,
     },
     host_identity::HostIdentity,
-    ssh_connection_manager::{platform_ssh_runtime_root, SshConnectionError, SshConnectionManager},
-    target_registry::{RegisteredTarget, TargetRegistry},
+    ssh_connection_manager::SshConnectionManager,
+    target_registry::RegisteredTarget,
 };
 
 #[cfg(unix)]
@@ -91,7 +91,7 @@ struct AppState {
     host: HostDescriptor,
     identity: Arc<HostIdentity>,
     peer_credentials: Arc<dyn crate::host_identity::CredentialStore + Send + Sync>,
-    targets: TargetRegistry,
+    targets: StationExecutionResources,
     request_cache: Arc<Mutex<RequestCache>>,
     frontends: FrontendHub,
     session_lifecycle: Arc<SessionLifecycle>,
@@ -115,21 +115,6 @@ struct AppState {
     extensions: Arc<crate::local_extensions::LocalExtensionRegistry>,
     #[cfg(unix)]
     mobile_access: Option<Arc<mobile_access::MobileAccess>>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClientPolicy {
-    DesktopFull,
-    DesktopSanitized,
-    Mobile,
-    NotificationSender,
-    ExecutionController,
-}
-
-#[derive(Debug, Clone)]
-struct DispatchOutcome {
-    result: HostResult,
-    revision: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -191,6 +176,7 @@ impl RequestCache {
 
 #[derive(Clone)]
 struct FrontendHub {
+    attached: Arc<tokio::sync::Notify>,
     registrations: Arc<Mutex<HashMap<String, FrontendRegistration>>>,
     pending: Arc<Mutex<HashMap<String, PendingFrontendAck>>>,
     pending_workspace_relays: Arc<Mutex<HashMap<String, PendingWorkspaceRelay>>>,
@@ -223,6 +209,7 @@ struct PendingWorkspaceRelay {
 impl FrontendHub {
     fn new() -> Self {
         Self {
+            attached: Default::default(),
             registrations: Default::default(),
             pending: Default::default(),
             pending_workspace_relays: Default::default(),
@@ -523,12 +510,13 @@ pub enum HostRuntimeComposition {
     EmbeddedPolar,
 }
 
+pub use polar_station_runtime::StationExecutionResources;
+
 #[derive(Debug, Clone)]
 pub struct HostRuntimeConfig {
     pub composition: HostRuntimeComposition,
-    pub local_client: TmuxClient,
+    pub execution: StationExecutionResources,
     pub companion_listen: SocketAddr,
-    pub target_config: Option<PathBuf>,
     pub ipc_socket: Option<PathBuf>,
     pub runtime_data_root: Option<PathBuf>,
     pub advertise: bool,
@@ -542,28 +530,6 @@ impl HostRuntimeConfig {
         }
         Ok(())
     }
-}
-
-pub async fn run(
-    local_client: TmuxClient,
-    listen: SocketAddr,
-    target_config: Option<&Path>,
-    ipc_socket: Option<PathBuf>,
-    runtime_data_root: Option<PathBuf>,
-    advertise: bool,
-    parent_lease_stdin: bool,
-) -> Result<()> {
-    run_config(HostRuntimeConfig {
-        composition: HostRuntimeComposition::StandalonePolarStation,
-        local_client,
-        companion_listen: listen,
-        target_config: target_config.map(Path::to_path_buf),
-        ipc_socket,
-        runtime_data_root,
-        advertise,
-        parent_lease_stdin,
-    })
-    .await
 }
 
 pub async fn run_config(config: HostRuntimeConfig) -> Result<()> {
@@ -605,7 +571,6 @@ where
 
 #[derive(Default)]
 pub struct HostServices {
-    pub execution: Option<polar_station_runtime::StationExecutionResources>,
     pub sessions: Option<Arc<polar_station_session::SessionRuntime>>,
     pub dictate: Option<Arc<polar_dictate::runtime::DictateRuntime>>,
     pub dictate_resources: Option<crate::dictate_host::DictateResources>,
@@ -622,14 +587,21 @@ pub async fn run_config_with_services_until<S>(
     let session_runtime = services.sessions;
     let HostRuntimeConfig {
         composition,
-        local_client,
+        execution: targets,
         companion_listen: listen,
-        target_config,
         ipc_socket,
         runtime_data_root,
         advertise,
         parent_lease_stdin,
     } = config;
+    let managed = composition == HostRuntimeComposition::StandalonePolarStation
+        && !parent_lease_stdin && ipc_socket.is_none()
+        && env::var_os("POLAR_STATION_MANAGED_HOST").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let lifetime = if managed {
+        let service = polar_station_settings::host_lifetime::HostLifetime::local()?;
+        if !crate::desktop_lifetime::admit(&service).await? { return Ok(()); }
+        Some(service)
+    } else { None };
     info!(?composition, "starting Polar Station Host runtime");
     #[cfg(unix)]
     let socket_path = match ipc_socket {
@@ -658,10 +630,12 @@ pub async fn run_config_with_services_until<S>(
     #[cfg(not(unix))]
     let _ = ipc_socket;
 
+    let _managed_owner = lifetime.as_ref().map(|service| service.mark_managed()).transpose()?;
+
     // IPC/data isolation alone does not isolate the SSH masters and their
     // ownership receipts. Reuse the existing private file-lock primitive so
     // another Host cannot unlink this namespace's live control sockets.
-    let ssh_runtime_root = platform_ssh_runtime_root();
+    let ssh_runtime_root = targets.ssh_runtime_root();
     #[cfg(unix)]
     let _ssh_runtime_owner =
         local_ipc::acquire_host_instance_lock(&ssh_runtime_root.join("owner")).context(
@@ -673,37 +647,31 @@ pub async fn run_config_with_services_until<S>(
     }
     let listener = tokio::net::TcpListener::bind(listen)
         .await
-        .with_context(|| format!("failed to bind Polar Tmux Host at {listen}"))?;
+        .with_context(|| format!("failed to bind Polar Station Host at {listen}"))?;
     let bound_address = listener
         .local_addr()
-        .context("failed to read Polar Tmux Host listener address")?;
+        .context("failed to read Polar Station Host listener address")?;
 
     tracing::info!(target: "polar_station_operation", component="Host", event="host_initialization_started");
     let identity = Arc::new(HostIdentity::load_platform_isolated()?);
     tracing::info!(target: "polar_station_operation", component="Host", event="host_identity_loaded");
-    tracing::info!(target: "polar_station_operation", component="Host", event="host_targets_load_begin");
-    let execution = services.execution.unwrap_or_else(|| polar_station_runtime::StationExecutionResources::system(ssh_runtime_root));
-    let targets = match execution.targets() {
-        Some(targets) => targets,
-        None => TargetRegistry::load(local_client, target_config.as_deref())?,
-    };
     tracing::info!(target: "polar_station_operation", component="Host", event="host_targets_loaded");
     let database = host_database(runtime_data_root, identity.host_id())?;
     let dictate = if let Some(runtime) = services.dictate {
         Some(Arc::new(crate::dictate_host::DictateHost::embedded(runtime)))
     } else if let Some(resources) = services.dictate_resources {
-        Some(Arc::new(crate::dictate_host::DictateHost::from_resources(database.path().with_file_name("dictate.db"), polar_station_settings::SettingsRepository::from_database(database.clone()), resources).await?))
+        Some(Arc::new(crate::dictate_host::DictateHost::from_resources(database.dictate_path(), database.settings(), resources).await?))
     } else if composition == HostRuntimeComposition::StandalonePolarStation {
         let home = crate::host::codex_config::default_codex_config_path().map_err(anyhow::Error::msg)?.parent()
             .context("Codex home unavailable")?.to_owned();
-        match crate::dictate_host::DictateHost::standalone(database.path().with_file_name("dictate.db"),polar_station_settings::SettingsRepository::from_database(database.clone()),home,
+        match crate::dictate_host::DictateHost::standalone(database.dictate_path(),database.settings(),home,
             format!("os-user:{}",crate::local_ipc::effective_uid())).await {
             Ok(service) => Some(Arc::new(service)),
             Err(_) => { tracing::error!("Voice initialization failed; other Host services remain available"); None }
         }
     } else { None };
     tracing::info!(target: "polar_station_operation", component="Host", event="host_database_opened");
-    let ssh_connections = SshConnectionManager::from_shared(execution.ssh());
+    let ssh_connections = targets.ssh().clone();
     ensure_configured_ssh_supervisors(&targets, &ssh_connections);
     #[cfg(unix)]
     let mut extensions = extensions;
@@ -719,7 +687,7 @@ pub async fn run_config_with_services_until<S>(
     .context("failed to initialize the Session runtime registry")?;
     tracing::info!(target: "polar_station_operation", component="Host", event="host_sessions_load_begin");
     let session_lifecycle = Arc::new(
-        SessionLifecycle::open(SessionStore::from_database(database.clone()))
+        SessionLifecycle::open(database.sessions())
             .context("failed to load Polar Station Session state")?,
     );
     tracing::info!(target: "polar_station_operation", component="Host", event="host_sessions_loaded");
@@ -738,8 +706,8 @@ pub async fn run_config_with_services_until<S>(
         .collect();
     tracing::info!(target: "polar_station_operation", component="Host", event="host_resources_open_begin");
     let resources = Arc::new(
-        ResourceService::open(
-            database.clone(),
+        ResourceService::open_with_stores(
+            &database,
             resource_targets,
             targets.clone(),
             ssh_connections.clone(),
@@ -764,36 +732,32 @@ pub async fn run_config_with_services_until<S>(
     );
     #[cfg(unix)]
     control_center.configure_tool_setup_socket(&socket_path);
-    control_center.attach_connection_dependencies(resources.clone(), SettingsRepository::from_database(database.clone()), polar_gateway.clone());
+    control_center.attach_connection_dependencies(resources.clone(), database.settings(), polar_gateway.clone());
     let session_monitors =
         SessionMonitorSupervisor::default().with_lifecycle(session_lifecycle.clone());
     tracing::info!(target: "polar_station_operation", component="Host", event="host_settings_open_begin");
     let settings = Arc::new(
         SettingsService::open(
-            SettingsRepository::from_database(database.clone()),
+            database.settings(),
             sessions.clone(),
-            session_monitors.clone(),
             application_state.clone(),
         )
         .await
         .context("failed to load Polar Station Settings")?,
     );
     tracing::info!(target: "polar_station_operation", component="Host", event="host_settings_opened");
-    let codex_ledger =
-        polar_station_store_sqlite::SqliteCodexStore::from_database(database.clone())?;
-    codex_ledger.recover_after_restart(crate::host::imessage_sender::now_ms())?;
-    codex_ledger.recover_connectors(crate::host::imessage_sender::now_ms())?;
+    let codex_ledger = database.notifications()?;
     tracing::info!(target: "polar_station_operation", component="Host", event="host_ledger_recovered");
     let connectors = crate::host::message_connector::ConnectorService::new(
         identity.host_id().to_owned(),
-        SettingsRepository::from_database(database.clone()),
+        database.settings(),
         codex_ledger.clone(),
         application_state.clone(),
     );
     #[cfg(feature = "codex-control")]
     let codex = crate::host::codex_control::CodexControlService::open(
         identity.host_id().to_owned(),
-        SettingsRepository::from_database(database.clone()),
+        database.settings(),
         codex_ledger.clone(),
         application_state.clone(),
         sessions.clone(),
@@ -818,7 +782,7 @@ pub async fn run_config_with_services_until<S>(
     let imessage = Arc::new(
         crate::host::imessage_sender::ImessageSender::new(
             identity.host_id().to_owned(),
-            SettingsRepository::from_database(database.clone()),
+            database.settings(),
             codex_ledger.clone(),
             Arc::new(crate::host::imessage_sender::SystemMessagesPlatform),
             Arc::new(crate::host_identity::PlatformCredentialStore),
@@ -827,7 +791,7 @@ pub async fn run_config_with_services_until<S>(
     );
     let inbox = Arc::new(
         InboxService::open(
-            SqliteInboxStore::from_database(database.clone())
+            database.inbox()
                 .context("failed to open Polar Station Inbox store")?,
             sessions.clone(),
             application_state.clone(),
@@ -849,7 +813,7 @@ pub async fn run_config_with_services_until<S>(
     tracing::info!(target: "polar_station_operation", component="Host", event="host_services_ready");
     #[cfg(unix)]
     let (mobile_access, mobile_listener) = if advertise {
-        match mobile_access::MobileAccess::open(bound_address.ip(), database.clone(), &host).await {
+        match mobile_access::MobileAccess::open(bound_address.ip(), database.mobile(), &host).await {
             Ok((access, listener)) => (Some(access), Some(listener)),
             Err(error) => {
                 warn!(%error, "Station mobile listener unavailable");
@@ -901,15 +865,18 @@ pub async fn run_config_with_services_until<S>(
     let _session_backend = session_management::mount(&state, session_runtime.as_ref())?;
 
     #[cfg(unix)]
+    let ipc_listener = local_ipc::bind(&socket_path)?;
+    let session_runtime = start_session_runtime(state.clone());
+
+    #[cfg(unix)]
     let (ipc_stop, mut ipc_task) = {
-        let listener = local_ipc::bind(&socket_path)?;
         tracing::info!(target: "polar_station_operation", component="Host", event="ipc_listening");
         let ipc_state = state.clone();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let readiness = listener_lifecycle::ListenerReadiness::new(state.ipc_ready.clone());
         let task = tokio::spawn(async move {
             let _readiness = readiness;
-            let result = run_local_listener(listener, ipc_state, stopped).await;
+            let result = run_local_listener(ipc_listener, ipc_state, stopped).await;
             if let Err(error) = &result {
                 tracing::error!(error = %format!("{error:#}"), "Polar Station local IPC listener stopped");
             }
@@ -922,8 +889,14 @@ pub async fn run_config_with_services_until<S>(
     #[cfg(not(unix))]
     let _ = ipc_socket;
 
+    #[cfg(unix)]
+    let transfers = state.resources.start_transfer_recovery({
+        #[cfg(feature="codex-control")]
+        {state.codex.clone()}
+        #[cfg(not(feature="codex-control"))]
+        {None}
+    });
     let resource_recovery = state.resources.start_background_recovery();
-    let session_runtime = start_session_runtime(state.clone());
     let channel_retention = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -956,7 +929,7 @@ pub async fn run_config_with_services_until<S>(
         .route("/v1/host", get(get_host))
         .route("/v1/ws", get(websocket_upgrade))
         .with_state(state.clone());
-    info!(listen = %bound_address, authenticated = true, "Polar Tmux Host listening");
+    info!(listen = %bound_address, authenticated = true, "Polar Station Host listening");
     let serve = async {
         if parent_lease_stdin {
             axum::serve(listener, app)
@@ -965,7 +938,7 @@ pub async fn run_config_with_services_until<S>(
                     if let Err(error) = wait_for_parent_lease_eof(&mut stdin).await {
                         warn!(
                             %error,
-                            "Polar Tmux Host parent lease failed"
+                            "Polar Station Host parent lease failed"
                         );
                     }
                 })
@@ -988,6 +961,7 @@ pub async fn run_config_with_services_until<S>(
                 Err(std::io::Error::other("critical Station IPC task exited"))
             },
             result = wait_for_host_shutdown_signal() => result,
+            result = crate::desktop_lifetime::end(lifetime, &state.frontends.attached) => result,
             _ = &mut shutdown => Ok(()),
         }
     } else {
@@ -1017,6 +991,8 @@ pub async fn run_config_with_services_until<S>(
         .lifetimes
         .drain(Duration::from_secs(5))
         .await;
+    #[cfg(unix)]
+    if let Some(task)=transfers { task.abort(); }
     state.resources.shutdown().await;
     if let Some(resource_recovery) = resource_recovery {
         let _ = resource_recovery.await;
@@ -1069,7 +1045,7 @@ fn start_session_runtime(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
 }
 
 fn ensure_configured_ssh_supervisors(
-    targets: &TargetRegistry,
+    targets: &StationExecutionResources,
     ssh_connections: &SshConnectionManager,
 ) {
     for target in targets.ssh_targets().into_iter().filter(|target| target.auto_connect) {
@@ -1382,8 +1358,7 @@ async fn encrypted_websocket_loop(
             }
             event = domain_events.recv(), if pairing.policy == ClientPolicy::ExecutionController || connector_subscription => {
                 let Ok(event) = event else {
-                    // Reconnect requires a fresh domain snapshot; do not silently
-                    // continue an execution subscription after a broadcast gap.
+                    // The projection publisher shut down.
                     return;
                 };
                 let permitted = match &event {
@@ -1459,7 +1434,7 @@ async fn encrypted_websocket_loop(
         let subscribing = pairing.policy == ClientPolicy::NotificationSender
             && matches!(&request,ClientApplicationMessage::NotificationV1(r) if matches!(&r.command,polar_station_protocol::NotificationCommandV1::Connector{command} if matches!(command.as_ref(),polar_station_protocol::ConnectorCommandV1::Subscribe{..})));
         let response =
-            process_application_request(&state, &pairing.principal, pairing.policy, false, request).await;
+            process_application_request(&state, &pairing.principal, pairing.policy, false, None, request).await;
         if let Some(key) = watch {
             if matches!(&response, HostApplicationMessage::CodexV1(r) if matches!(r.result, polar_station_protocol::CodexResultV1::ThreadPage { .. })) {
                 watched.insert(key);
@@ -1616,6 +1591,7 @@ async fn process_application_request(
     principal: &str,
     policy: ClientPolicy,
     trusted_private_key_client: bool,
+    local_controls: Option<polar_station_protocol::HostControlVersionsV1>,
     request: ClientApplicationMessage,
 ) -> HostApplicationMessage {
     match request {
@@ -1713,7 +1689,7 @@ async fn process_application_request(
                 component="Host", request_id=request.request_id.as_str(), reason, outcome="cancelled");
             let response = state
                 .control_center
-                .dispatch_with_private_key_client(principal, request, trusted_private_key_client)
+                .dispatch_with_private_key_client(principal, *request, trusted_private_key_client)
                 .instrument(span.clone())
                 .await;
             span.record(
@@ -1730,18 +1706,28 @@ async fn process_application_request(
             HostApplicationMessage::ControlCenterV1(Box::new(response))
         }
         ClientApplicationMessage::ColumbusV1(request) => {
-            use polar_station_protocol::columbus::{ColumbusResponse, ColumbusResult};
-            let result = if !matches!(policy, ClientPolicy::DesktopFull | ClientPolicy::DesktopSanitized) {
+            use polar_station_protocol::columbus::{ColumbusCommand, ColumbusResponse, ColumbusResult};
+            let history = matches!(&request.command, ColumbusCommand::HistorySources {}
+                | ColumbusCommand::HistoryStart { .. } | ColumbusCommand::HistoryNext { .. }
+                | ColumbusCommand::HistoryCancel { .. });
+            // Only active, same-user desktop registrations supply negotiated
+            // controls. Sanitized tmux access does not disable an explicit scan.
+            let result = if !matches!(policy, ClientPolicy::DesktopFull | ClientPolicy::DesktopSanitized)
+                || (history && !local_controls.is_some_and(|versions| versions.desktop.is_some()
+                    && versions.permits(ApplicationStateApiV1::CodexV1))) {
                 ColumbusResult::Error { code: "command_not_allowed".into() }
             } else if request.validate().is_err() {
                 ColumbusResult::Error { code: "invalid_request".into() }
             } else {
                 #[cfg(feature = "codex-control")]
                 {
-                    use polar_station_protocol::columbus::ColumbusCommand;
                     match state.codex.as_ref().and_then(|service|service.columbus.get().map(|store|(service,store))) {
                         Some((service,store))=>{
                             let result=match request.command{
+                                command @ (ColumbusCommand::HistorySources{} | ColumbusCommand::HistoryStart{..} |
+                                           ColumbusCommand::HistoryNext{..} | ColumbusCommand::HistoryCancel{..}) => {
+                                    service.manual_history(principal, command).await
+                                }
                                 ColumbusCommand::Search{query,offset,limit}=>store.search(query,offset as usize,usize::from(limit)).await.map(|(total,hits)|ColumbusResult::Page{total,hits}),
                                 ColumbusCommand::Candidates{query}=>store.natural_candidates(&query).await.map(|(total,hits)|ColumbusResult::Page{total,hits}),
                                 ColumbusCommand::PrepareSearch{query,target}=>service.prepare_columbus(query,target).await,
@@ -1993,33 +1979,42 @@ async fn dispatch_cached_mutation(
         };
     }
 
+    // The typed Session path carries an original Pane proof, never a management
+    // snapshot revision. Its guard owns the target gate and the one point read.
+    let outcome = match reference.as_ref() {
+        Some(reference) => session_management::guarded_input(state, &target, request.command.clone(), reference).await,
+        None => dispatch_management_mutation(state, &target, policy, &request).await,
+    };
+    *completed = Some(CachedMutation {
+        expected_revision: request.expected_revision,
+        command: request.command,
+        reference,
+        outcome: outcome.clone(),
+    });
+    drop(completed);
+    drop(entry);
+
+    state.request_cache.lock().await.trim_completed();
+    outcome
+}
+
+async fn dispatch_management_mutation(
+    state: &AppState,
+    target: &RegisteredTarget,
+    policy: ClientPolicy,
+    request: &ClientEnvelope,
+) -> DispatchOutcome {
     let operation_gate = target.operation_gate();
     let mut operation_guard = Some(operation_gate.write().await);
-    let (revision, observed_topology) = match refresh_target_revision(state, &target).await {
+    let (revision, observed_topology) = match refresh_target_revision(state, target).await {
         Ok(observation) => observation,
-        Err(error) => {
-            let outcome = DispatchOutcome {
-                result: HostResult::Error { error },
-                revision: target.revision(),
-            };
-            *completed = Some(CachedMutation {
-                expected_revision: request.expected_revision,
-                command: request.command.clone(),
-                reference: reference.clone(),
-                outcome: outcome.clone(),
-            });
-            drop(completed);
-            drop(entry);
-            drop(operation_guard);
-            state.request_cache.lock().await.trim_completed();
-            return outcome;
-        }
+        Err(error) => return DispatchOutcome {
+            result: HostResult::Error { error },
+            revision: target.revision(),
+        },
     };
-    if request
-        .expected_revision
-        .is_some_and(|expected| expected != revision)
-    {
-        let outcome = DispatchOutcome {
+    if request.expected_revision.is_some_and(|expected| expected != revision) {
+        return DispatchOutcome {
             result: protocol_failure(
                 "stale_snapshot",
                 "the selected execution target changed; refresh before retrying",
@@ -2027,19 +2022,7 @@ async fn dispatch_cached_mutation(
             ),
             revision,
         };
-        *completed = Some(CachedMutation {
-            expected_revision: request.expected_revision,
-            command: request.command.clone(),
-            reference: reference.clone(),
-            outcome: outcome.clone(),
-        });
-        drop(completed);
-        drop(entry);
-        drop(operation_guard);
-        state.request_cache.lock().await.trim_completed();
-        return outcome;
     }
-
     let command = request.command.clone();
     let refresh_snapshot = matches!(
         command,
@@ -2053,38 +2036,16 @@ async fn dispatch_cached_mutation(
         // Native view attachment needs this same target's execution gate.
         drop(operation_guard.take());
     }
-    let mut outcome = if let Some(reference) = reference.as_ref() {
-        session_management::guarded_input(state, &target, command.clone(), reference).await
-    } else {
-        dispatch_command(
-            state,
-            target.clone(),
-            policy,
-            command.clone(),
-            refresh_snapshot,
-        )
-        .await
-    };
+    let mut outcome = dispatch_command(
+        state, target.clone(), policy, command.clone(), refresh_snapshot,
+    ).await;
     if target.revision() == revision_before_dispatch
         && outcome_may_have_mutated(&command, &outcome.result)
     {
-        let topology = match target.managed_client(&state.ssh_connections).await {
-            Ok(client) => client.topology_snapshot().await.ok(),
-            Err(_) => None,
-        };
+        let topology = target.management_topology(&state.ssh_connections).await.ok();
         target.record_mutation(topology);
     }
     outcome.revision = target.revision();
-    *completed = Some(CachedMutation {
-        expected_revision: request.expected_revision,
-        command: request.command,
-        reference,
-        outcome: outcome.clone(),
-    });
-    drop(completed);
-    drop(entry);
-    drop(operation_guard);
-    state.request_cache.lock().await.trim_completed();
     outcome
 }
 
@@ -2140,11 +2101,7 @@ async fn refresh_target_revision(
     state: &AppState,
     target: &RegisteredTarget,
 ) -> Result<(u64, TmuxTopologySnapshot), ProtocolError> {
-    let client = target
-        .managed_client(&state.ssh_connections)
-        .await
-        .map_err(ssh_protocol_error)?;
-    let topology = client.topology_snapshot().await.map_err(protocol_error)?;
+    let topology = target.management_topology(&state.ssh_connections).await?;
     let revision = target.record_topology_observation(topology.clone());
     Ok((revision, topology))
 }
@@ -2152,13 +2109,9 @@ async fn refresh_target_revision(
 fn command_observes_target(command: &ClientCommand) -> bool {
     matches!(
         command,
-        ClientCommand::GetSnapshot
-            | ClientCommand::ListSessions
-            | ClientCommand::ListWindows { .. }
+        ClientCommand::ListWindows { .. }
             | ClientCommand::ListPanes { .. }
             | ClientCommand::ListClients
-            | ClientCommand::CapturePane { .. }
-            | ClientCommand::PrepareAttach { .. }
     )
 }
 
@@ -2207,439 +2160,7 @@ async fn dispatch_command(
             revision: target.revision(),
         };
     }
-    if let ClientCommand::AwaitAttachRecovery {
-        session,
-        after_transport_generation,
-    } = &command
-    {
-        let Some(destination) = target.ssh_destination() else {
-            return DispatchOutcome {
-                result: HostResult::Error {
-                    error: ProtocolError::new(
-                        "ssh_recovery_unavailable",
-                        "Only an SSH target can await transport recovery.",
-                        false,
-                    ),
-                },
-                revision: target.revision(),
-            };
-        };
-        let generation = match target
-            .wait_for_connected_after(
-                &state.ssh_connections,
-                destination,
-                Some(after_transport_generation.clone()),
-            )
-            .await
-        {
-            Ok(generation) => generation,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: HostResult::Error {
-                        error: ssh_protocol_error(error),
-                    },
-                    revision: target.revision(),
-                };
-            }
-        };
-        let attach = match target
-            .managed_client_for_attach(&state.ssh_connections)
-            .await
-        {
-            Ok(client) => client,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: HostResult::Error {
-                        error: ssh_protocol_error(error),
-                    },
-                    revision: target.revision(),
-                };
-            }
-        };
-        let runtime_session = match state
-            .session_lifecycle
-            .resolve(&attach.client, target.id(), session)
-            .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: protocol_failure("session_unavailable", &error.to_string(), true),
-                    revision: target.revision(),
-                }
-            }
-        };
-        let plan = match attach.client.prepare_attach_known_session(&runtime_session) {
-            Ok(plan) => plan,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: HostResult::Error {
-                        error: protocol_error(error),
-                    },
-                    revision: target.revision(),
-                };
-            }
-        };
-        return DispatchOutcome {
-            result: HostResult::AttachPlan {
-                plan,
-                transport_generation: attach.transport_generation.or(Some(generation)),
-            },
-            revision: target.revision(),
-        };
-    }
-    if let ClientCommand::PrepareAttach { session } = &command {
-        let attach = match target
-            .managed_client_for_attach(&state.ssh_connections)
-            .await
-        {
-            Ok(client) => client,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: HostResult::Error {
-                        error: ssh_protocol_error(error),
-                    },
-                    revision: target.revision(),
-                };
-            }
-        };
-        let runtime_session = match state
-            .session_lifecycle
-            .resolve(&attach.client, target.id(), session)
-            .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: protocol_failure("session_unavailable", &error.to_string(), true),
-                    revision: target.revision(),
-                }
-            }
-        };
-        let plan = match attach.client.prepare_attach_known_session(&runtime_session) {
-            Ok(plan) => plan,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: HostResult::Error {
-                        error: protocol_error(error),
-                    },
-                    revision: target.revision(),
-                };
-            }
-        };
-        return DispatchOutcome {
-            result: HostResult::AttachPlan {
-                plan,
-                transport_generation: attach.transport_generation,
-            },
-            revision: target.revision(),
-        };
-    }
-
-    let client = match target.managed_client(&state.ssh_connections).await {
-        Ok(client) => client,
-        Err(error) => {
-            return DispatchOutcome {
-                result: HostResult::Error {
-                    error: ssh_protocol_error(error),
-                },
-                revision: target.revision(),
-            };
-        }
-    };
-
-    if let ClientCommand::CreateSession {
-        name,
-        working_directory,
-        command: process,
-    } = &command
-    {
-        let result: Result<HostResult> = async {
-            let mut launch =
-                polar_station_workspace::SessionLaunchSpec::shell(name, working_directory.as_deref());
-            if let Some(command) = process {
-                launch.process = polar_station_workspace::ProcessRestoreSpec::Command {
-                    command: command.clone(),
-                    auto_restart: false,
-                };
-            }
-            let record = state
-                .session_lifecycle
-                .create(
-                    &client,
-                    polar_station_workspace::ExecutionTargetId::new(target.id())?,
-                    launch,
-                )
-                .await?;
-            let session = client
-                .list_sessions()
-                .await?
-                .into_iter()
-                .find(|s| s.id == record.runtime_tmux_session_id.as_str())
-                .context("created Session disappeared")?;
-            Ok(match policy {
-                ClientPolicy::Mobile => HostResult::MobileSessionCreated {
-                    session: MobileTmuxSession::from(&session),
-                },
-                ClientPolicy::DesktopSanitized => HostResult::SanitizedSessionCreated {
-                    session: MobileTmuxSession::from(&session),
-                },
-                _ => HostResult::SessionCreated { session },
-            })
-        }
-        .await;
-        return DispatchOutcome {
-            result: result.unwrap_or_else(|error| {
-                error.downcast_ref::<TmuxError>().map_or_else(
-                    || {
-                        protocol_failure(
-                            "session_create_failed",
-                            "The tmux Session could not be created.",
-                            false,
-                        )
-                    },
-                    |error| HostResult::Error {
-                        error: protocol_error(error.clone()),
-                    },
-                )
-            }),
-            revision: target.revision(),
-        };
-    }
-    if let ClientCommand::KillSession { target: reference } = &command {
-        let result: Result<()> = async {
-            let target_id = polar_station_workspace::ExecutionTargetId::new(target.id())?;
-            let reference = state
-                .session_lifecycle
-                .managed_reference(&client, target.id(), reference)
-                .await?;
-            state
-                .session_lifecycle
-                .end_session(&client, &target_id, &reference)
-                .await
-        }
-        .await;
-        return DispatchOutcome {
-            result: result
-                .map(|_| HostResult::Accepted)
-                .unwrap_or_else(|error| {
-                    error.downcast_ref::<TmuxError>().map_or_else(
-                        || {
-                            protocol_failure(
-                                "session_end_failed",
-                                "The tmux Session could not be ended.",
-                                false,
-                            )
-                        },
-                        |error| HostResult::Error {
-                            error: protocol_error(error.clone()),
-                        },
-                    )
-                }),
-            revision: target.revision(),
-        };
-    }
-    let registry_command = command.clone();
-    let result: TmuxResult<HostResult> = async {
-        Ok(match command {
-            ClientCommand::Ping => HostResult::Pong,
-            ClientCommand::GetHost => HostResult::Host {
-                host: state.host.clone(),
-            },
-            ClientCommand::GetCompanionPairing => {
-                unreachable!("handled as a local-only system result")
-            }
-            ClientCommand::ListExecutionTargets => HostResult::ExecutionTargets {
-                targets: state.targets.descriptors(),
-            },
-            ClientCommand::GetSnapshot => {
-                if policy == ClientPolicy::DesktopFull {
-                    HostResult::Snapshot {
-                        snapshot: client.snapshot().await?,
-                    }
-                } else {
-                    let snapshot = client.topology_snapshot().await?;
-                    if policy == ClientPolicy::Mobile {
-                        HostResult::MobileSnapshot {
-                            snapshot: MobileTmuxSnapshot::from(&snapshot),
-                        }
-                    } else {
-                        HostResult::SanitizedSnapshot {
-                            snapshot: MobileTmuxSnapshot::from(&snapshot),
-                        }
-                    }
-                }
-            }
-            ClientCommand::ListSessions => {
-                let sessions = client.list_sessions().await?;
-                if policy == ClientPolicy::Mobile {
-                    HostResult::MobileSessions {
-                        sessions: sessions.iter().map(MobileTmuxSession::from).collect(),
-                    }
-                } else if policy == ClientPolicy::DesktopSanitized {
-                    HostResult::SanitizedSessions {
-                        sessions: sessions.iter().map(MobileTmuxSession::from).collect(),
-                    }
-                } else {
-                    HostResult::Sessions { sessions }
-                }
-            }
-            ClientCommand::ListWindows { session } => {
-                let windows = client.list_windows(&session).await?;
-                if policy == ClientPolicy::Mobile {
-                    HostResult::MobileWindows {
-                        windows: windows.iter().map(MobileTmuxWindow::from).collect(),
-                    }
-                } else if policy == ClientPolicy::DesktopSanitized {
-                    HostResult::SanitizedWindows {
-                        windows: windows.iter().map(MobileTmuxWindow::from).collect(),
-                    }
-                } else {
-                    HostResult::Windows { windows }
-                }
-            }
-            ClientCommand::ListPanes { target } => {
-                if policy == ClientPolicy::DesktopFull {
-                    HostResult::Panes {
-                        panes: client.list_panes(&target).await?,
-                    }
-                } else if policy == ClientPolicy::Mobile {
-                    let panes = client.list_topology_panes(&target).await?;
-                    HostResult::MobilePanes {
-                        panes: panes.iter().map(MobileTmuxPane::from).collect(),
-                    }
-                } else {
-                    let panes = client.list_topology_panes(&target).await?;
-                    HostResult::SanitizedPanes {
-                        panes: panes.iter().map(MobileTmuxPane::from).collect(),
-                    }
-                }
-            }
-            ClientCommand::ListClients => HostResult::Clients {
-                clients: client.list_clients().await?,
-            },
-            ClientCommand::CreateSession { .. } | ClientCommand::KillSession { .. } => {
-                unreachable!("Session owner handled mutation")
-            }
-            ClientCommand::CreateWindow {
-                session,
-                name,
-                working_directory,
-                command,
-            } => HostResult::WindowCreated {
-                window: client
-                    .create_window(
-                        &session,
-                        name.as_deref(),
-                        working_directory.as_deref(),
-                        command.as_deref(),
-                    )
-                    .await?,
-            },
-            ClientCommand::KillWindow { target } => {
-                client.kill_window(&target).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::RenameWindow { target, name } => HostResult::WindowRenamed {
-                window: client.rename_window(&target, &name).await?,
-            },
-            ClientCommand::SplitPane {
-                target,
-                horizontal,
-                working_directory,
-                command,
-            } => HostResult::PaneCreated {
-                pane: client
-                    .split_pane(
-                        &target,
-                        horizontal,
-                        working_directory.as_deref(),
-                        command.as_deref(),
-                    )
-                    .await?,
-            },
-            ClientCommand::KillPane { target } => {
-                client.kill_pane(&target).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::SelectPane { target } => {
-                client.select_pane(&target).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::ResizePane {
-                target,
-                direction,
-                amount,
-            } => {
-                client.resize_pane(&target, direction, amount).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::SendKeys { target, keys } => {
-                client.send_keys(&target, &keys).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::SendText {
-                target,
-                text,
-                press_enter,
-            } => {
-                client.send_text(&target, &text, press_enter).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::SwitchClient {
-                client: name,
-                session,
-            } => {
-                client.switch_client(&name, &session).await?;
-                HostResult::Accepted
-            }
-            ClientCommand::CapturePane { .. } => {
-                return Ok(protocol_failure(
-                    "terminal_capture_unavailable",
-                    "terminal capture is available only through the local operator CLI",
-                    false,
-                ));
-            }
-            ClientCommand::PrepareAttach { .. } => {
-                unreachable!("handled before the managed client is acquired")
-            }
-            ClientCommand::AwaitAttachRecovery { .. } => {
-                unreachable!("handled before the managed client is acquired")
-            }
-            ClientCommand::Frontend { .. } => unreachable!("handled above"),
-        })
-    }
-    .await;
-
-    if let Ok(host_result) = &result {
-        sync_session_registry_after_command(state, &target, &registry_command, host_result).await;
-    }
-
-    match result {
-        Ok(result) => DispatchOutcome {
-            result,
-            revision: target.revision(),
-        },
-        Err(error) => DispatchOutcome {
-            result: HostResult::Error {
-                error: protocol_error(error),
-            },
-            revision: target.revision(),
-        },
-    }
-}
-
-async fn sync_session_registry_after_command(
-    state: &AppState,
-    target: &RegisteredTarget,
-    command: &ClientCommand,
-    _result: &HostResult,
-) {
-    if command.is_tmux_mutation() {
-        if let Ok(target) = polar_station_workspace::ExecutionTargetId::new(target.id()) {
-            state.session_lifecycle.request_refresh(target);
-        }
-    }
+    target.dispatch_management(&state.ssh_connections, &state.session_lifecycle, policy, command).await
 }
 
 async fn dispatch_frontend_command(
@@ -2662,63 +2183,15 @@ async fn dispatch_frontend_command(
             revision: target.revision(),
         };
     }
-    let client = match target.managed_client(&state.ssh_connections).await {
-        Ok(client) => client,
-        Err(error) => {
-            return DispatchOutcome {
-                result: HostResult::Error {
-                    error: ssh_protocol_error(error),
-                },
-                revision: target.revision(),
-            };
-        }
+    let (attach_plan, focus_snapshot, revision) = match target
+        .prepare_frontend(&state.ssh_connections, &state.session_lifecycle, &action).await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => return DispatchOutcome {
+            result: HostResult::Error { error },
+            revision: target.revision(),
+        },
     };
-    let attach_plan = if let FrontendCommand::OpenSession { session } = &action {
-        let runtime_session = match state
-            .session_lifecycle
-            .resolve(&client, target.id(), session)
-            .await
-        {
-            Ok(session) => session,
-            Err(error) => {
-                return DispatchOutcome {
-                    result: protocol_failure("session_unavailable", &error.to_string(), true),
-                    revision: target.revision(),
-                }
-            }
-        };
-        match client.prepare_attach(&runtime_session).await {
-            Ok(plan) => Some(plan),
-            Err(error) => {
-                return DispatchOutcome {
-                    result: HostResult::Error {
-                        error: protocol_error(error),
-                    },
-                    revision: target.revision(),
-                };
-            }
-        }
-    } else {
-        None
-    };
-
-    let mut focus_snapshot = None;
-    let revision = if let FrontendCommand::FocusPane { pane } = &action {
-        if let Err(error) = client.select_pane(pane).await {
-            return DispatchOutcome {
-                result: HostResult::Error {
-                    error: protocol_error(error),
-                },
-                revision: target.revision(),
-            };
-        }
-        let topology = client.topology_snapshot().await.ok();
-        focus_snapshot.clone_from(&topology);
-        target.record_mutation(topology)
-    } else {
-        target.revision()
-    };
-
     let tmux_was_applied = matches!(action, FrontendCommand::FocusPane { .. });
     let frontend_result = state
         .frontends
@@ -2736,7 +2209,7 @@ async fn dispatch_frontend_command(
     let snapshot = match (focus_snapshot, refresh_snapshot) {
         (Some(snapshot), None) => MobileTmuxSnapshot::from(&snapshot),
         (None, Some(snapshot)) => snapshot,
-        (None, None) => match client.topology_snapshot().await {
+        (None, None) => match target.management_topology(&state.ssh_connections).await {
             Ok(snapshot) => {
                 if tmux_was_applied {
                     target.align_published_mutation_topology(snapshot.clone());
@@ -2808,70 +2281,7 @@ fn frontend_completion(
     }
 }
 
-fn protocol_error(error: TmuxError) -> ProtocolError {
-    let (code, message, retryable) = match error.kind() {
-        TmuxErrorKind::InvalidInput => (
-            "tmux_invalid_input",
-            "the tmux operation contains invalid input",
-            false,
-        ),
-        TmuxErrorKind::ExecutableMissing => (
-            "tmux_executable_missing",
-            "the configured tmux executable is unavailable",
-            false,
-        ),
-        TmuxErrorKind::NoServer => ("tmux_no_server", "the tmux server is not running", true),
-        TmuxErrorKind::TargetNotFound => (
-            "tmux_target_not_found",
-            "the requested tmux target was not found",
-            false,
-        ),
-        TmuxErrorKind::UnsupportedTarget => (
-            "tmux_unsupported_target",
-            "the tmux operation is not available for this target",
-            false,
-        ),
-        TmuxErrorKind::TargetUnavailable => (
-            "tmux_target_unavailable",
-            "the configured tmux target is unavailable",
-            true,
-        ),
-        TmuxErrorKind::SshMasterUnavailable => (
-            "ssh_master_unavailable",
-            "the shared SSH master is unavailable; retry the operation",
-            true,
-        ),
-        TmuxErrorKind::CommandFailed => ("tmux_command_failed", "the tmux operation failed", false),
-        TmuxErrorKind::SessionAlreadyExists => (
-            "tmux_session_already_exists",
-            "a tmux session with this name already exists",
-            false,
-        ),
-        TmuxErrorKind::ParseFailed => (
-            "tmux_parse_failed",
-            "the tmux response could not be parsed",
-            false,
-        ),
-        TmuxErrorKind::Timeout => ("tmux_timeout", "the tmux operation timed out", true),
-    };
-    ProtocolError::new(code, message, retryable)
-}
-
-fn ssh_protocol_error(error: SshConnectionError) -> ProtocolError {
-    ProtocolError::new(
-        error.code().as_str(),
-        error.sanitized_message(),
-        error.code().retryable(),
-    )
-}
-
-fn protocol_failure(code: &str, message: &str, retryable: bool) -> HostResult {
-    HostResult::Error {
-        error: ProtocolError::new(code, message, retryable),
-    }
-}
-
-fn host_descriptor(identity: &HostIdentity, targets: &TargetRegistry) -> HostDescriptor {
+fn host_descriptor(identity: &HostIdentity, targets: &StationExecutionResources) -> HostDescriptor {
     let host_name = ["HOSTNAME", "COMPUTERNAME"]
         .into_iter()
         .filter_map(|variable| env::var(variable).ok())
@@ -3090,9 +2500,17 @@ async fn serve_local_connection(
     let supports_session_feed = capabilities.contains(&FrontendCapability::SessionFeedV1);
     let supports_workspace_relay = capabilities.contains(&FrontendCapability::WorkspaceRelayV1);
     let negotiated_controls = {
-        let v = host_control_versions.unwrap_or_default();
-        let mut supported = v.negotiated();
-        supported.desktop = Some(polar_station_protocol::DESKTOP_CONTROL_CONTRACT_VERSION);
+        let mut supported = host_control_versions.unwrap_or_default().negotiated();
+        if supported.desktop.is_none() {
+            local_ipc::write_json_frame(&mut stream, &LocalHostFrame::RegistrationRejected {
+                error: polar_station_protocol::ProtocolError::new(
+                    "desktop_version_mismatch",
+                    "Install matching Polar Station desktop and Host versions together.",
+                    false,
+                ),
+            }).await?;
+            return Ok(());
+        }
         #[cfg(feature = "codex-control")]
         if state.codex.is_none() {
             supported.codex = None;
@@ -3129,6 +2547,7 @@ async fn serve_local_connection(
             return Ok(());
         }
     };
+    state.frontends.attached.notify_one();
     let connection_result: Result<()> = async {
         sender
             .try_send(LocalHostFrame::Registered {
@@ -3212,12 +2631,7 @@ async fn serve_local_connection(
                             sender.try_send(frame)
                                 .context("frontend outbound queue is full or closed")?;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            continue;
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            break;
-                        }
+                        Err(_) => break,
                     }
                 }
                 result = &mut writer_task.0 => {
@@ -3283,6 +2697,7 @@ async fn serve_local_connection(
                                         ClientPolicy::DesktopFull
                                     },
                                     trusted_private_key_client,
+                                    Some(negotiated_controls),
                                     request,
                                 )).await;
                                 if let HostApplicationMessage::ControlCenterV1(control) = &mut response {

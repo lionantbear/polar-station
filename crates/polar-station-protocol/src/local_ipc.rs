@@ -14,7 +14,7 @@ use crate::{
     WorkspaceResponseEnvelopeV1, MAX_APPLICATION_PAYLOAD_BYTES,
 };
 
-pub const DESKTOP_CONTROL_CONTRACT_VERSION: u16 = 3;
+pub const DESKTOP_CONTROL_CONTRACT_VERSION: u16 = 4;
 
 /// Transport correlation is independent of a domain operation's idempotency key.
 #[derive(Debug, Serialize, Deserialize)]
@@ -97,6 +97,10 @@ pub struct HostControlVersionsV1 {
     pub notification: Option<u16>,
 }
 impl HostControlVersionsV1 {
+    pub fn desktop_client() -> Self {
+        Self { desktop: Some(DESKTOP_CONTROL_CONTRACT_VERSION), ..Self::default() }
+    }
+
     pub fn negotiated(self) -> Self {
         Self {
             desktop: self.desktop.filter(|v| *v == DESKTOP_CONTROL_CONTRACT_VERSION),

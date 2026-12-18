@@ -3,6 +3,22 @@ import PolarTmuxHostClient
 import SwiftUI
 import UniformTypeIdentifiers
 
+extension StationPaneChoice {
+    @MainActor private static var images: [String: NSImage] = [:]
+    @MainActor public var image: NSImage? {
+        if let image = Self.images[iconPath] { return image }
+        let svg = """
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 20 20">
+        <path d="\(iconPath)" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        """
+        guard let image = NSImage(data: Data(svg.utf8)) else { return nil }
+        image.isTemplate = true
+        Self.images[iconPath] = image
+        return image
+    }
+}
+
 public struct WorkspaceTabDragPayload: Codable, Hashable {
     let workspaceID: String
     let tabID: String
@@ -65,6 +81,7 @@ public struct NativePaneLayoutView: Equatable, Sendable {
     public let executionTargetID: String?
     public let tmuxSessionID: String?
     public let content: StationPaneContentV1?
+    public let originalAgentID: String?
     public let placement: TabPanePlacement
 
     public init(
@@ -72,12 +89,14 @@ public struct NativePaneLayoutView: Equatable, Sendable {
         executionTargetID: String?,
         tmuxSessionID: String?,
         content: StationPaneContentV1? = nil,
+        originalAgentID: String? = nil,
         placement: TabPanePlacement
     ) {
         self.paneID = paneID
         self.executionTargetID = executionTargetID
         self.tmuxSessionID = tmuxSessionID
         self.content = content
+        self.originalAgentID = originalAgentID
         self.placement = placement
     }
 }
@@ -535,6 +554,7 @@ public struct WorkspaceMapView: View {
     public let liveSessions: [PolarTmuxSessionProjection]
     public let emitIntent: @MainActor (ControlCenterIntentV1) -> Void
 
+    private let choices: [String: [String: StationPaneChoice]]
     private let expanded: Bool
     private let readOnly: Bool
     private let draftBindings: [String: String]?
@@ -566,6 +586,7 @@ public struct WorkspaceMapView: View {
         controlRevision: UInt64,
         nativeView: NativeWorkspaceLayoutView? = nil,
         sessions: [SessionRowProjectionV1] = [],
+        agents: [AgentSessionCatalogRowV1] = [],
         liveSessions: [PolarTmuxSessionProjection] = [],
         draftBindings: [String: String]? = nil,
         expanded: Bool = false,
@@ -576,6 +597,15 @@ public struct WorkspaceMapView: View {
         self.controlRevision = controlRevision
         self.nativeView = nativeView
         self.sessions = sessions
+        var choices: [String: [String: StationPaneChoice]] = [:]
+        for tab in nativeView?.tabs ?? [] {
+            let projected = StationPaneChoice.project(tab: tab.tabID, panes: tab.panes.map {
+                .init(id: $0.paneID, target: $0.executionTargetID, session: $0.tmuxSessionID,
+                      thread: $0.originalAgentID, content: $0.content)
+            }, sessions: sessions, agents: agents)
+            choices[tab.tabID] = Dictionary(uniqueKeysWithValues: projected.map { ($0.id, $0) })
+        }
+        self.choices = choices
         self.liveSessions = liveSessions
         self.expanded = expanded
         self.readOnly = readOnly
@@ -1035,38 +1065,26 @@ public struct WorkspaceMapView: View {
         _ pane: WorkspacePaneProjectionV1,
         in tab: WorkspaceTabProjectionV1
     ) -> some View {
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                if pane.content?.kind != .ideaTree {
-                    Circle()
-                        .fill(pane.transportStatus == .online ? Color.green : Color.red)
-                        .frame(width: 8, height: 8)
-                }
-
-                if draftBindings != nil, tab.displayMode == .focus, tab.focusedPaneID == pane.id {
-                    Text("MAIN").font(.caption2.weight(.semibold))
-                }
-                Text(pane.title)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                if pane.sessionPresence == .ended {
-                    Text("Ended")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.red)
-                        .accessibilityLabel("Session ended")
-                }
+        let choice = choices[tab.id]?[pane.id]
+        let details = choice.map { paneDetails($0, pane: pane, tab: tab) } ?? ["Unavailable"]
+        return GeometryReader { proxy in
+            if let choice {
+                paneFace(choice, pane: pane, size: proxy.size)
+            } else {
+                Text("Unavailable").lineLimit(1)
             }
-            Text(draftBindings?[pane.id] ?? pane.sourceLabel)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         }
         .frame(
             maxWidth: .infinity,
             maxHeight: .infinity,
             alignment: .topLeading
         )
-        .padding(8)
+        .background {
+            if hoveredPaneID == pane.id, let choice {
+                PaneHoverAnchor(details: details, choice: choice)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(Rectangle())
         .focusable()
         .focused($focusedPaneID, equals: pane.id)
@@ -1077,10 +1095,7 @@ public struct WorkspaceMapView: View {
                 hoveredPaneID = nil
             }
         }
-        .accessibilityLabel(
-            "\(pane.title), \(pane.sourceLabel), \(pane.runtimeState)"
-        )
-        .help(draftBindings?[pane.id] ?? "\(pane.title) · \(pane.targetLabel)")
+        .accessibilityLabel((details + (choice?.preview.map { ["Thread preview", $0] } ?? [])).joined(separator: ", "))
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(pane.selected ? .isSelected : [])
         .accessibilityAction {
@@ -1190,33 +1205,150 @@ public struct WorkspaceMapView: View {
         }
         .overlay {
             RoundedRectangle(cornerRadius: 8)
-                .stroke(attentionColor(for: pane), lineWidth: 3)
-                .opacity(pane.attention.state == .idle ? 0 : 0.9)
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(
-                    pane.selected
-                        ? StationTheme.shared.accent.opacity(0.55)
-                        : Color.secondary.opacity(0.12)
-                )
+                .stroke(pane.selected ? StationTheme.shared.accent : Color.secondary.opacity(0.12),
+                        lineWidth: pane.selected ? 2 : 1)
         }
-        .overlay {
-            ZStack(alignment: .topTrailing) {
-                if pane.attention.state != .idle {
-                    Text(pane.attention.state.rawValue.replacingOccurrences(
-                        of: "_",
-                        with: " "
-                    ))
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(attentionColor(for: pane))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(.thinMaterial, in: Capsule())
-                    .accessibilityLabel(
-                        "Attention: \(pane.attention.state.rawValue)"
-                    )
+        .overlay(alignment: .leading) {
+            Capsule().fill(attentionColor(for: pane)).frame(width: 3).padding(.vertical, 5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func paneDetails(_ choice: StationPaneChoice, pane: WorkspacePaneProjectionV1,
+                             tab: WorkspaceTabProjectionV1) -> [String] {
+        let shortcut = nativeView?.selectedTabID == tab.id && !readOnly && draftBindings == nil
+            ? "    ⌘⌥\(choice.number)" : ""
+        var lines = ["\(choice.number)  \(choice.kind.capitalized)\(shortcut)", choice.title]
+        if let host = choice.host { lines.append("Host    \(host)") }
+        if let cwd = choice.cwd { lines.append("Directory    \(cwd)") }
+        if let stamp = choice.updatedAt {
+            let date = Date(timeIntervalSince1970: TimeInterval(stamp))
+            lines.append("Updated    " + date.formatted(date: .abbreviated, time: .shortened))
+        }
+        if pane.content == nil {
+            lines.append(pane.sessionPresence == .ended ? "Session ended" : pane.sourceLabel + " · " + pane.runtimeState)
+        }
+        if pane.attention.state != .idle && pane.attention.state != .unknown {
+            lines.append(pane.attention.state.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
+        }
+        if let binding = draftBindings?[pane.id] { lines.append(binding) }
+        return lines
+    }
+
+    private func paneFace(_ choice: StationPaneChoice, pane: WorkspacePaneProjectionV1, size: CGSize) -> some View {
+        let compact = size.width < 79
+        let inline = size.width >= 140
+        let stacked = size.width < 50
+        let identity = stacked ? AnyLayout(VStackLayout(spacing: 1)) : AnyLayout(HStackLayout(spacing: 3))
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                identity {
+                    Text(String(choice.number)).monospacedDigit()
+                    if let image = choice.image {
+                        Image(nsImage: image).resizable().frame(width: 16, height: 16)
+                    }
+                }
+                .fixedSize()
+                if inline {
+                    Text(verbatim: choice.title).lineLimit(1)
+                }
+                if !compact && pane.content == nil {
+                    Spacer(minLength: 0)
+                    if pane.sessionPresence == .ended {
+                        Text("Ended").font(.caption.bold()).foregroundStyle(.red).lineLimit(1)
+                    }
+                    Circle().fill(pane.transportStatus == .online && pane.sessionPresence != .ended ? Color.green : Color.red)
+                        .frame(width: 7, height: 7)
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            if !compact && !inline {
+                Text(verbatim: choice.title).font(.caption.weight(.semibold)).lineLimit(1)
+            }
+            if !compact, let host = choice.host, size.height >= (inline ? 43 : 57) {
+                Text(verbatim: host + (size.width >= 204 ? choice.project.map { "  ·  " + $0 } ?? "" : ""))
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if inline && size.height >= 67 && pane.attention.state != .idle && pane.attention.state != .unknown {
+                Text(pane.attention.state.rawValue.replacingOccurrences(of: "_", with: " ").capitalized)
+                    .font(.caption2.weight(.semibold)).foregroundStyle(attentionColor(for: pane)).lineLimit(1)
+            }
+        }
+        .padding(compact ? 2 : 6)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: compact ? .center : .topLeading)
+    }
+
+    // Present inside the existing window. Leave key status, clicks and drag targets untouched.
+    private struct PaneHoverAnchor: NSViewRepresentable {
+        let details: [String]
+        let choice: StationPaneChoice
+
+        final class Bubble: NSHostingView<AnyView> {
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        }
+
+        final class Anchor: NSView {
+            var bubble: Bubble?
+            var pending: Task<Void, Never>?
+            var monitor: Any?
+            override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+            func dismiss() {
+                pending?.cancel()
+                pending = nil
+                bubble?.removeFromSuperview()
+                bubble = nil
+                if let monitor { NSEvent.removeMonitor(monitor) }
+                monitor = nil
+            }
+
+            func show() {
+                guard let window, let host = window.contentView, let bubble, NSEvent.pressedMouseButtons == 0 else { return }
+                let mouse = host.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                let size = bubble.fittingSize
+                let below = host.isFlipped ? mouse.y + 16 : mouse.y - size.height - 16
+                let above = host.isFlipped ? mouse.y - size.height - 16 : mouse.y + 16
+                let y = below >= 0 && below + size.height <= host.bounds.height ? below : above
+                let x = max(4, min(mouse.x + 8, host.bounds.width - size.width - 4))
+                bubble.frame = NSRect(origin: NSPoint(x: x, y: max(4, y)), size: size)
+                host.addSubview(bubble)
+                monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .leftMouseDragged, .scrollWheel, .keyDown]) { [weak self] event in
+                    self?.dismiss()
+                    return event
                 }
             }
         }
+
+        func makeNSView(context: Context) -> Anchor {
+            let anchor = Anchor()
+            anchor.pending = Task { @MainActor [weak anchor] in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled else { return }
+                anchor?.show()
+            }
+            return anchor
+        }
+
+        func updateNSView(_ anchor: Anchor, context: Context) {
+            let view = AnyView(VStack(alignment: .leading, spacing: 5) {
+                ForEach(details.indices, id: \.self) { index in
+                    HStack {
+                        if index == 0, let image = choice.image { Image(nsImage: image) }
+                        Text(verbatim: details[index]).font(index == 1 ? .headline : .body)
+                    }
+                }
+                if let preview = choice.preview {
+                    Divider()
+                    Text("Thread preview").font(.caption.bold())
+                    Text(verbatim: preview).lineLimit(2).truncationMode(.tail)
+                }
+            }.padding(12).frame(width: 328, alignment: .leading)
+             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10)))
+            if let bubble = anchor.bubble { bubble.rootView = view }
+            else if anchor.pending != nil { anchor.bubble = Bubble(rootView: view) }
+        }
+
+        static func dismantleNSView(_ view: Anchor, coordinator: ()) { view.dismiss() }
     }
 
     private func attentionColor(

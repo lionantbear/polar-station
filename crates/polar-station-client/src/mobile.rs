@@ -48,7 +48,7 @@ pub fn message_blocks(source: &str) -> Vec<serde_json::Value> {
 }
 
 pub mod cache;
-pub mod pairing_frames;
+pub use crate::pairing_frames;
 pub mod routes;
 pub mod runtime;
 pub mod reader;

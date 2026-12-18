@@ -174,7 +174,6 @@ impl RoutingService {
             (1..=3).contains(&request.candidates.len()),
             "recommend one to three real terminal panes"
         );
-        let catalog = self.sessions.list(ListRequest::default()).await?;
         let mut choices = vec![];
         let mut seen = std::collections::BTreeSet::new();
         for (index, candidate) in request.candidates.iter().enumerate() {
@@ -187,25 +186,13 @@ impl RoutingService {
                 seen.insert(serde_json::to_string(&candidate.reference)?),
                 "duplicate candidate"
             );
-            let (session, pane) = catalog
-                .sessions
-                .iter()
-                .find_map(|session| {
-                    session
-                        .panes
-                        .iter()
-                        .find(|p| p.available && p.reference == candidate.reference)
-                        .map(|p| (session, p))
-                })
+            let selected = self.sessions.selected_session(&candidate.reference).await?
                 .ok_or(CandidateReferenceMismatch)?;
-            let target = catalog
-                .targets
-                .iter()
-                .find(|t| t.target_id == session.target_id && t.available)
-                .context("candidate Host is unavailable")?;
+            let session = &selected.session;
+            let pane = &session.panes[0];
             let title = session.display_title();
             choices.push(json!({"choice_id":format!("candidate-{}", index+1), "label":title,
-                "value":candidate.reference, "metadata":{"host":format!("{} · {}",catalog.source_host_name,target.label),"directory":pane.working_directory,"reason":candidate.reason.trim(),"agent_type":session.kind,"summary":session.summary,"session_name":session.name,"preview":session.agent.as_ref().and_then(|a|a.preview.as_deref()),"status":session.agent.as_ref().map(|a|a.status.as_str()),"updated_at":session.agent.as_ref().and_then(|a|a.updated_at)}}));
+                "value":candidate.reference, "metadata":{"host":format!("{} · {}",selected.source_host_name,selected.target_label),"directory":pane.working_directory,"reason":candidate.reason.trim(),"agent_type":session.kind,"summary":session.summary,"session_name":session.name,"preview":session.agent.as_ref().and_then(|a|a.preview.as_deref()),"status":session.agent.as_ref().map(|a|a.status.as_str()),"updated_at":session.agent.as_ref().and_then(|a|a.updated_at)}}));
         }
         let id = digest(&(&context, &request))?;
         let package: InquiryGraphPackage = serde_json::from_value(json!({

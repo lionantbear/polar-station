@@ -33,7 +33,13 @@ pub trait TranscriptCleanup: Send + Sync {
         Ok(())
     }
 }
+/// Host resolves only the version bound at admission. No account material enters recordings.
+pub trait ProfileResolver: Send + Sync {
+    fn voice(&self, binding:&polar_voice_profile::Binding) -> Result<Arc<VoiceRuntime>>;
+    fn editor(&self, binding:&polar_voice_profile::Binding) -> Result<Arc<dyn TranscriptCleanup>>;
+}
 pub struct DictateRuntime {
+    profiles: Option<Arc<dyn ProfileResolver>>,
     pub(crate) store: Arc<dyn DictateStore>,
     pub(crate) input_errors:Arc<Mutex<HashSet<String>>>,
     voice: Arc<VoiceRuntime>,
@@ -116,6 +122,7 @@ impl DictateRuntime {
             store,
             input_errors:Arc::new(Mutex::new(HashSet::new())),
             voice,
+            profiles: None,
             cleanup: None,
             settings: None,
             processing: Mutex::new(Default::default()),
@@ -297,6 +304,19 @@ impl DictateRuntime {
         Ok(item)
     }
 
+    pub fn with_profiles(mut self, resolver:Arc<dyn ProfileResolver>)->Self {
+        self.profiles=Some(resolver);
+        self
+    }
+    fn resolver(&self)->Result<&dyn ProfileResolver>{
+        self.profiles.as_deref().ok_or_else(||anyhow::anyhow!("Voice profiles unavailable"))
+    }
+    fn batch_voice(&self,record:&Recording)->Result<Arc<VoiceRuntime>>{
+        match record.profile_selection.as_ref().and_then(|s|s.asr.as_ref()){
+            Some(binding)=>self.resolver()?.voice(binding),
+            None=>Ok(self.voice.clone())
+        }
+    }
     pub fn with_voice_settings(
         mut self,
         settings: Arc<dyn Fn() -> Result<crate::VoiceSettings> + Send + Sync>,
@@ -313,9 +333,8 @@ impl DictateRuntime {
         {
             *context = settings()?.cleanup_context(context.take())?;
         }
-        self.cleanup
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("dictate.cleanup_not_configured"))?
+        let selection=self.settings.as_ref().map(|load| load()?.profiles.selection()).transpose()?;
+        self.editor(selection.as_ref().and_then(|s|s.editing.as_ref()))?
             .clean_observed(None,request.clone(),Box::new(self.input_recorder(&request.operation_id)))
             .await
     }
@@ -323,7 +342,11 @@ impl DictateRuntime {
         self.cleanup = Some(cleanup);
         self
     }
-    pub(crate) fn cleanup_provider(&self) -> Result<Arc<dyn TranscriptCleanup>> {
+    pub(crate) fn cleanup_provider(&self,record:&Recording) -> Result<Arc<dyn TranscriptCleanup>> {
+        self.editor(record.profile_selection.as_ref().and_then(|s|s.editing.as_ref()))
+    }
+    fn editor(&self, binding:Option<&polar_voice_profile::Binding>)->Result<Arc<dyn TranscriptCleanup>>{
+        if let Some(binding)=binding {return self.resolver()?.editor(binding);}
         self.cleanup
             .clone()
             .ok_or_else(|| anyhow::anyhow!("dictate.cleanup_not_configured"))
@@ -347,7 +370,7 @@ impl DictateRuntime {
             crate::TranscriptionMode::Realtime => polar_voice::pcm::PcmTranscriptionMode::Incremental,
             crate::TranscriptionMode::Segmented => polar_voice::pcm::PcmTranscriptionMode::Buffered,
         };
-        settings.reference_policy(self.voice.transcription_reference_support(mode) != polar_voice::TranscriptionReferenceSupport::Unsupported)
+        settings.reference_policy(settings.profiles.asr.is_none() && self.voice.transcription_reference_support(mode) != polar_voice::TranscriptionReferenceSupport::Unsupported)
     }
 
     pub(crate) fn realtime_instruction(&self) -> Result<Option<String>> {
@@ -361,7 +384,7 @@ impl DictateRuntime {
         }
     }
     pub(crate) fn transcription_reference(&self, record: &Recording, mode: polar_voice::pcm::PcmTranscriptionMode) -> Result<polar_voice::TranscriptionReference> {
-        if self.voice.transcription_reference_support(mode) == polar_voice::TranscriptionReferenceSupport::Unsupported {
+        if record.profile_selection.as_ref().is_some_and(|s|s.asr.is_some()) || self.voice.transcription_reference_support(mode) == polar_voice::TranscriptionReferenceSupport::Unsupported {
             return Ok(polar_voice::TranscriptionReference::default());
         }
         crate::VoiceSettings {
@@ -397,6 +420,9 @@ impl DictateRuntime {
     pub async fn create_configured(&self, mut record: Recording) -> Result<Recording> {
         if let Some(settings) = &self.settings {
             let mut settings = settings()?;
+            let selection=settings.profiles.selection()?;
+            anyhow::ensure!(selection.asr.is_none() || settings.transcription_mode==crate::TranscriptionMode::Segmented,"Direct ASR requires segmented mode");
+            record.profile_selection=(!settings.profiles.is_empty()).then(||Box::new(selection));
             record.transcription_mode = settings.transcription_mode;
             let mode = if record.cleanup_enabled {
                 settings.mode()
@@ -451,7 +477,7 @@ impl DictateRuntime {
             }
         }
         if record.capture == CaptureState::Recording && record.cleanup_enabled {
-            if let Some(cleanup) = self.cleanup.clone() {
+            if let Ok(cleanup) = self.cleanup_provider(&record) {
                 let input = self.capture_input(&record.id)?;
                 let preparing = record.clone();
                 let task = tokio::spawn(async move {
@@ -592,7 +618,7 @@ impl DictateRuntime {
                         return Ok(());
                     }
                     input.voice_pcm = Some(
-                        self.voice
+                        self.batch_voice(&record).map_err(|_|polar_voice::VoiceError::ProviderUnavailable)?
                             .open_pcm_observed(&id, polar_voice::pcm::PcmTranscriptionMode::Buffered, start,
                                 self.transcription_reference(&record, polar_voice::pcm::PcmTranscriptionMode::Buffered)
                                     .map_err(|_| polar_voice::VoiceError::InvalidOperation)?,None,Some(self.input_recorder(&id).voice()))
@@ -924,14 +950,11 @@ impl DictateRuntime {
                 inputs.remove(id);
             }
         }
-        if let Some(cleanup) = &self.cleanup {
-            if self
-                .store
-                .get(id)
-                .await
-                .is_ok_and(|r| r.capture != CaptureState::Recording || !r.processing_enabled)
-            {
-                cleanup.release_recording(id).await;
+        if let Ok(r) = self.store.get(id).await {
+            if r.cleanup_enabled && (r.capture != CaptureState::Recording || !r.processing_enabled) {
+                if let Ok(cleanup) = self.cleanup_provider(&r) {
+                    cleanup.release_recording(id).await;
+                }
             }
         }
         result
@@ -1014,7 +1037,7 @@ impl DictateRuntime {
                         .audio(id, segment.start_sample, segment.sample_count)
                         .await?;
                     let mut voice = self
-                        .voice
+                        .batch_voice(&running)?
                         .open_pcm_observed(
                             &request_id,
                             polar_voice::pcm::PcmTranscriptionMode::Buffered,
@@ -1199,7 +1222,7 @@ impl DictateRuntime {
         *context = record.cleanup_reference_context(context.take())?;
         self.finish_preparation(&record.id).await;
         let response = tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            self.cleanup_provider()?
+            self.cleanup_provider(record)?
                 .clean_observed(Some(&record.id), request,Box::new(self.input_recorder(&record.id)))
                 .await
         });

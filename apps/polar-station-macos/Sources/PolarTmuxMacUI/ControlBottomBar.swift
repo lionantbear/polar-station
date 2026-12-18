@@ -24,7 +24,6 @@ public struct ControlBottomBar: View {
     public let settingsVisible: Bool
     public let layoutVisible: Bool
     public let inboxVisible: Bool
-    public let inboxUnreadCount: Int
     public let emitPresentationAction:
         @MainActor (ControlCenterPresentationAction) -> Void
     public let emitWorkspaceOperation:
@@ -44,7 +43,6 @@ public struct ControlBottomBar: View {
         controlRevision: UInt64,
         layoutVisible: Bool,
         inboxVisible: Bool,
-        inboxUnreadCount: Int = 0,
         applicationShortcuts: ApplicationShortcutCommandState = .init(),
         emitPresentationAction:
         @escaping @MainActor (ControlCenterPresentationAction) -> Void,
@@ -64,7 +62,6 @@ public struct ControlBottomBar: View {
         self.controlRevision = controlRevision
         self.layoutVisible = layoutVisible
         self.inboxVisible = inboxVisible
-        self.inboxUnreadCount = inboxUnreadCount
         self.applicationShortcuts = applicationShortcuts
         self.emitPresentationAction = emitPresentationAction
         self.emitWorkspaceOperation = emitWorkspaceOperation
@@ -154,25 +151,14 @@ public struct ControlBottomBar: View {
                 emitPresentationAction(.pressLayout)
             }
         case "presentation.inbox.toggle":
-            ZStack(alignment: .topTrailing) {
-                bottomButton(
-                    action: action,
-                    systemImage: symbol(for: action.id),
-                    selectedOverride: inboxVisible,
-                    enabledOverride: true
-                ) {
-                    showLayout?()
-                    emitPresentationAction(.selectTab(.inbox))
-                }
-                if inboxUnreadCount > 0 && !inboxVisible {
-                    Text(inboxUnreadCount > 99 ? "99+" : "\(inboxUnreadCount)")
-                        .font(.system(size: 9 * interfaceTextScale, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 5)
-                        .frame(minWidth: 18, minHeight: 18)
-                        .background(Color.red, in: Capsule())
-                        .accessibilityLabel("\(inboxUnreadCount) unread Inbox messages")
-                }
+            bottomButton(
+                action: action,
+                systemImage: symbol(for: action.id),
+                selectedOverride: inboxVisible,
+                enabledOverride: true
+            ) {
+                showLayout?()
+                emitPresentationAction(.selectTab(.inbox))
             }
         case "resources.open":
             bottomButton(

@@ -3,6 +3,7 @@ import AppKit
 import Foundation
 import GhosttyKit
 import PolarTmuxHostClient
+import PolarTmuxMacUI
 import CPolarStationDesktopClient
 
 /// Native shared input shell and its content-specific controls. Business state stays in Rust.
@@ -19,6 +20,11 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     var onIdeaAction: ((String, String) -> Void)?
     private(set) var refineProject:String?
     private(set) var conversationContext:String?
+    private(set) var barPolicy: [String:Any] = [:]
+    private var canChooseAgent: Bool { barPolicy["choose"] as? Bool == true }
+    private var canAttach: Bool { barPolicy["attach"] as? Bool == true }
+    private var recipientID: String { barPolicy["recipient"] as? String ?? "" }
+    private var currentFile: FileHistoryBar? { paneID.flatMap { historyBar?($0) } }
     var genericLease: [String:Any]?
     var dictateInputIdentity: Data? {
         if inquiryActive {
@@ -35,7 +41,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     var onActivity: (() -> Void)?
     var onOlder: (() -> Void)?; var onRetry: (() -> Void)?; var onSearch: ((String) -> Void)?
     var onWindowClosed: (() -> Void)?
-    var onChoose: (() -> Void)?; var onMode: ((ChatSendModeV1) -> Void)?
+    var onChoose: ((String?) -> Void)?; var onMode: ((ChatSendModeV1) -> Void)?
     var onInquiry: ((String,String?,String?) -> Void)?
     var onEnvironment: ((Bool,Bool) -> Void)?
     var onDictated: (([String:Any],[String:Any],String)->Void)?
@@ -120,6 +126,273 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     private let ideaSearch = NSSearchField()
     private let ideaMore = NSPopUpButton(frame: .zero, pullsDown: true)
     private let ideaTheme = NSPopUpButton(frame: .zero, pullsDown: true)
+    var paneChoices: (() -> [StationPaneChoice])?
+    var choosePane: ((StationPaneChoice, Bool) -> Void)?
+    private let paneButton = NSButton(title: "▾", target: nil, action: nil)
+    private let pageSlot = NSStackView()
+    var historyBar: ((String) -> FileHistoryBar?)?
+    var fileInput: (([String:Any]) -> Void)?
+    func clearHistoryPrompt(_ prompt: String) {
+        if text.string == prompt && !text.hasMarkedText() { onDraft?("") }
+    }
+    var attachmentRequest: ((PolarTmuxJSONValue) async throws -> PolarTmuxJSONValue)?
+    private let attachmentButton = NSButton(title: "", target: nil, action: nil)
+    private var attachmentHost = ""
+    private var canSendText = false
+    private var defaultRecipient = ""
+    private var attachmentDrafts: [String: StationAttachments] = [:]
+    private var attachmentKey: String? {
+        guard genericLease != nil, canAttach || canChooseAgent else { return nil }
+        return genericLease?["draft_key"] as? String
+    }
+    private var agentAttachmentDraft: StationAttachments? {
+        guard let key = attachmentKey else { return nil }
+        if let existing = attachmentDrafts[key] { return existing }
+        let draft = StationAttachments()
+        attachmentDrafts[key] = draft
+        return draft
+    }
+
+    private func refreshAttachments() {
+        guard let draft = agentAttachmentDraft else { return }
+        let count = draft.paths.count
+        attachmentButton.title = " \(count)"
+        attachmentButton.isEnabled = !draft.busy && (canAttach || count > 0)
+        attachmentButton.setAccessibilityLabel("Attachments \(count)")
+        targetButton.isEnabled = canChooseAgent && !draft.busy
+        targetButton.title = defaultRecipient
+        targetButton.toolTip = targetButton.title
+        send.isEnabled = !draft.busy && ((count > 0 && !recipientID.isEmpty) || (count == 0 && canSendText))
+        footerLayout.needsLayout = true
+    }
+
+    func fileReferences(_ upload: Bool, _ paths: [String], _ ids: [String], _ source: String) {
+        guard let draft = agentAttachmentDraft, let key = attachmentKey, !draft.busy,
+              let request = attachmentRequest, canAttach, !recipientID.isEmpty, !paths.isEmpty else { return }
+        commitDraft()
+        let target = recipientID, host = attachmentHost, title = defaultRecipient
+        let input = fileInput
+        draft.busy = true
+        refreshAttachments()
+        Task { @MainActor in
+            defer { draft.busy = false; refreshAttachments() }
+            do {
+                var command: [String:PolarTmuxJSONValue] = [
+                    "kind":.string(upload ? "prepare_agent_send" : "quote_files"),
+                    "target_id":.string(host), "recipient":.string(target),
+                    "paths":.array((ids.isEmpty ? paths : []).map(PolarTmuxJSONValue.string)),
+                    "download_ids":.array(ids.map(PolarTmuxJSONValue.string))]
+                if upload { command["directory"] = draft.folder.map(PolarTmuxJSONValue.string) ?? .null }
+                else { command["host"] = .string(source) }
+                var response = try await request(.object(command))
+                if upload {
+                    let rows = try JSONDecoder().decode(StationAttachments.Batch.self, from: JSONEncoder().encode(response)).reviews
+                    guard rows.count == paths.count, attachmentKey == key,
+                          let items = StationAttachments.review(title, paths, rows, "", quoting: true), attachmentKey == key else {
+                        for row in rows { _ = try? await request(.object(["kind":.string("cancel_upload"),"id":.string(row.id)])) }
+                        return
+                    }
+                    response = try await request(.object(["kind":.string("confirm_file_quote"),"items":.array(items)]))
+                }
+                guard case .object(let fields) = response, let values = fields["paths"] else {
+                    throw StationAttachments.error("Missing file paths. Check Transfers.")
+                }
+                let quoted = try JSONDecoder().decode([String].self, from: JSONEncoder().encode(values))
+                if attachmentKey == key { commitDraft() }
+                input?(["type":"file_paths", "draft_key":key, "paths":quoted])
+            } catch { NSAlert(error: error).runModal() }
+        }
+    }
+
+    private func acceptLocalFiles(_ draft: StationAttachments) {
+        if currentFile != nil {
+            let paths = draft.paths
+            draft.paths = []
+            fileReferences(attachmentHost != "local", paths, [], "local")
+        }
+        refreshAttachments()
+    }
+
+    private func sendFileDraft() -> Bool {
+        guard canSendText, let request = attachmentRequest, let draft = agentAttachmentDraft, !draft.busy else { return false }
+        commitDraft()
+        guard let lease = genericLease else { return false }
+        let target = recipientID, host = attachmentHost
+        draft.busy = true
+        refreshAttachments()
+        Task { @MainActor in
+            defer { draft.busy = false; refreshAttachments() }
+            do {
+                let result = try await request(.object(["kind":.string("file_target"), "recipient":.string(target), "target_id":.string(host)]))
+                guard case .object(let fields) = result, let value = fields["route"],
+                      let current = genericLease, NSDictionary(dictionary: current).isEqual(to: lease) else { return }
+                let route = try JSONSerialization.jsonObject(with: JSONEncoder().encode(value))
+                fileInput?(["type":"submit_file","lease":lease,"route":route])
+            } catch { NSAlert(error: error).runModal() }
+        }
+        return true
+    }
+
+    @objc private func attachmentsPressed() {
+        guard let draft = agentAttachmentDraft else { return }
+        let menu = NSMenu()
+        func add(_ title: String, _ tag: Int) {
+            let item = menu.addItem(withTitle: title, action: #selector(editAttachment(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = tag
+            item.representedObject = draft
+        }
+        if canAttach { add("Add files…", -1) }
+        for (i, path) in draft.paths.enumerated() { add("Remove · " + path, -3 - i) }
+        if canAttach {
+            menu.addItem(.separator())
+            add("Upload to · " + (draft.folder ?? "Session attachments") + "  …", -2)
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: attachmentButton.bounds.height), in: attachmentButton)
+    }
+
+    @objc private func editAttachment(_ item: NSMenuItem) {
+        guard let draft = agentAttachmentDraft, draft === item.representedObject as? StationAttachments, !draft.busy else { return }
+        switch item.tag {
+        case -1:
+            let open = NSOpenPanel()
+            open.canChooseDirectories = false
+            open.allowsMultipleSelection = true
+            if open.runModal() == .OK, agentAttachmentDraft === draft, canAttach { draft.add(open.urls); acceptLocalFiles(draft) }
+        case -2:
+            let alert = NSAlert()
+            alert.messageText = "Upload folder on the receiving Host"
+            alert.informativeText = "Enter an existing absolute directory or leave blank for the default."
+            let field = NSTextField(string: draft.folder ?? "")
+            field.frame.size = NSSize(width: 420, height: 24)
+            alert.accessoryView = field
+            alert.addButton(withTitle: "Use folder")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn {
+                draft.folder = field.stringValue.isEmpty ? nil : field.stringValue
+            }
+        default: draft.remove(-3 - item.tag)
+        }
+        refreshAttachments()
+    }
+
+    private func chooseRecipient(_ sending: Bool = false) {
+        guard let draft = agentAttachmentDraft, !draft.busy, let request = attachmentRequest, attachmentKey != nil else { return }
+        let prompt = text.string
+        let paths = draft.paths
+        let host = attachmentHost
+        let bound = recipientID
+        guard sending ? (canAttach && !bound.isEmpty) : canChooseAgent else { return }
+        draft.busy = true
+        refreshAttachments()
+        Task { @MainActor in
+            defer { draft.busy = false; refreshAttachments() }
+            do {
+                let result = try await request(.object(["kind": .string("agent_recipients")]))
+                let catalog = try JSONDecoder().decode(StationAttachments.Catalog.self, from: JSONEncoder().encode(result))
+                guard agentAttachmentDraft === draft, text.string == prompt else { return }
+                let rows = catalog.recipients.filter { $0.available && (!sending || $0.target_id == host) }
+                if !sending {
+                    let picker = StationRecipientPicker(rows, original: nil, current: nil)
+                    guard picker.choose(), let selected = picker.selected, agentAttachmentDraft === draft,
+                          host == attachmentHost, canChooseAgent else { return }
+                    currentFile?.pick?(selected.key, selected.title, selected.target_id)
+                    return
+                }
+                let matches = rows.filter { $0.key == bound }
+                guard matches.count == 1, let recipient = matches.first, recipientID == bound else {
+                    throw StationAttachments.error("The bound session is unavailable or ambiguous. Attachments retained.")
+                }
+                let response = try await request(.object(["kind":.string("prepare_agent_send"), "recipient":.string(recipient.key), "target_id":.string(host),
+                    "paths":.array(draft.paths.map(PolarTmuxJSONValue.string)), "download_ids":.array([]),
+                    "directory":draft.folder.map(PolarTmuxJSONValue.string) ?? .null]))
+                let reviews = try JSONDecoder().decode(StationAttachments.Batch.self, from: JSONEncoder().encode(response)).reviews
+                guard reviews.count == paths.count, !reviews.isEmpty, agentAttachmentDraft === draft,
+                      text.string == prompt,
+                      let items = StationAttachments.review(recipient.title, paths, reviews, prompt),
+                      agentAttachmentDraft === draft, recipientID == bound, text.string == prompt else {
+                    for row in reviews { _ = try? await request(.object(["kind":.string("cancel_upload"),"id":.string(row.id)])) }
+                    return
+                }
+                let receipt = try await request(.object(["kind":.string("confirm_history_send"),"items":.array(items),"prompt":.string(prompt)]))
+                guard case .object(let fields) = receipt, case .object(let upload)? = fields["upload"], upload["phase"] == .string("published") else {
+                    throw StationAttachments.error("No publication receipt. Check Transfers before retrying.")
+                }
+                draft.clear()
+                if agentAttachmentDraft === draft {
+                    clearHistoryPrompt(prompt)
+                }
+                if upload["notification"] != .string("accepted") {
+                    throw StationAttachments.error("Files published. The message was not confirmed. Check History before sending again.")
+                }
+            } catch {
+                let alert = NSAlert()
+                alert.messageText = "Attachments"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+            }
+        }
+    }
+    private let pageTitle = NSTextField(labelWithString: "")
+    private var restoreEditor = false
+    private var targetDetails: [String] = []
+    // Catalog updates repaint the same selection without touching the editor or lease.
+    func refreshPaneLabel() {
+        guard let paneID, let item = paneChoices?().first(where: { $0.id == paneID }) else { return }
+        paintPaneLabel(item)
+    }
+
+    private func paintPaneLabel(_ item: StationPaneChoice?) {
+        paneButton.title = item.map { " \($0.number) ▾" } ?? " ▾"
+        paneButton.image = item?.image ?? NSImage(systemSymbolName: "square.split.2x1", accessibilityDescription: nil)
+        paneButton.toolTip = item?.label ?? "Switch Pane"
+        paneButton.setAccessibilityLabel("Switch Pane · " + (item?.label ?? ""))
+        // The Pane projection already knows the original thread while the
+        // input engine is still verifying whether this destination can send.
+        guard let item, item.kind == "codex", item.id == paneID, genericLease != nil else { return }
+        if item.title != "Codex" || targetButton.title == "Shell" {
+            defaultRecipient = attachmentHost.isEmpty ? item.title : attachmentHost + " · " + item.title
+            targetButton.title = defaultRecipient
+            targetButton.toolTip = ([item.title] + targetDetails).joined(separator: " · ")
+        }
+        pageTitle.stringValue = item.title
+    }
+
+    private func updatePaneButton(page: Bool) {
+        guard let paneID else { return }
+        let item = paneChoices?().first(where: { $0.id == paneID })
+        paintPaneLabel(item)
+        footerLayout.isHidden = page
+        pageSlot.isHidden = !page
+        if page {
+            pageTitle.stringValue = item?.title ?? ""
+            let child = pageTitle
+            if pageSlot.arrangedSubviews.first !== child {
+                pageSlot.arrangedSubviews.forEach { $0.removeFromSuperview() }
+                child.removeFromSuperview()
+                pageSlot.addArrangedSubview(child)
+            }
+        }
+        resizeEditor()
+    }
+    @objc private func openPanes() {
+        guard !activeTextEditor.hasMarkedText(), let rows = paneChoices?(), !rows.isEmpty else { return }
+        restoreEditor = editorHasFocus
+        let menu = NSMenu()
+        for row in rows {
+            let entry = menu.addItem(withTitle: row.label, action: #selector(pickPane(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.image = row.image
+            entry.representedObject = row
+            entry.state = row.id == paneID ? .on : .off
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: paneButton.bounds.maxY + 2), in: paneButton)
+    }
+    @objc private func pickPane(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? StationPaneChoice else { return }
+        commitDraft()
+        choosePane?(item, restoreEditor)
+    }
     private let tools = NSPopUpButton(frame: .zero, pullsDown: true)
     private var ideaItems: [String: NSMenuItem] = [:]
     private var isIdea = false
@@ -171,6 +444,19 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         targetButton.target = self; targetButton.action = #selector(choosePressed)
         targetButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         targetButton.lineBreakMode = .byTruncatingMiddle
+        attachmentButton.target = self
+        attachmentButton.action = #selector(attachmentsPressed)
+        attachmentButton.isHidden = true
+        attachmentButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: "Attachments")
+        attachmentButton.widthAnchor.constraint(equalToConstant: 58).isActive = true
+        attachmentButton.imagePosition = .imageLeading
+        attachmentButton.toolTip = "Add files, remove attachments or change the destination"
+        draftEditor.text.registerForDraggedTypes([.fileURL, .png, .tiff, .string])
+        draftEditor.text.receive = { [weak self] board in
+            guard let self, self.canAttach, let draft = self.agentAttachmentDraft, !draft.busy, draft.receive(board) else { return false }
+            self.acceptLocalFiles(draft)
+            return true
+        }
         quote.target = self; quote.action = #selector(quotePressed); quote.isHidden = true
         quote.toolTip = "Quote selection · ⌘⌥G"
         quote.setAccessibilityLabel("Quote selection")
@@ -199,11 +485,26 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         ideaAttach.setAccessibilityLabel("Insert node")
         ideaReferenceMenu.addItem(withTitle:"References")
         ideaAttach.isHidden = true; ideaReferenceMenu.isHidden = true
-        footerLayout = StationFooterLayout(leading: [ideaMenu, targetButton], trailing: [ideaAttach, quote, tools, dictateControls], primary: send, history: sendHistory, viewport: editorScroll, target: targetButton)
+        footerLayout = StationFooterLayout(leading: [ideaMenu, targetButton], trailing: [ideaAttach, attachmentButton, quote, tools, dictateControls], primary: send, history: sendHistory, viewport: editorScroll, target: targetButton)
         footerLayout.onDensityChanged = { [weak self] compact in self?.renderDensity(compact) }
-        addSubview(footerLayout)
-        footerLayout.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([footerLayout.leadingAnchor.constraint(equalTo: leadingAnchor), footerLayout.trailingAnchor.constraint(equalTo: trailingAnchor), footerLayout.topAnchor.constraint(equalTo: topAnchor), footerLayout.bottomAnchor.constraint(equalTo: bottomAnchor)])
+        paneButton.target = self
+        paneButton.action = #selector(openPanes)
+        paneButton.imagePosition = .imageLeading
+        paneButton.bezelStyle = .rounded
+        pageSlot.orientation = .horizontal
+        pageSlot.isHidden = true
+        for part in [paneButton as NSView, footerLayout as NSView, pageSlot as NSView] {
+            addSubview(part)
+            part.translatesAutoresizingMaskIntoConstraints = false
+        }
+        NSLayoutConstraint.activate([
+            paneButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            paneButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -6),
+            paneButton.widthAnchor.constraint(equalToConstant: 68),
+            pageSlot.leadingAnchor.constraint(equalTo: paneButton.trailingAnchor, constant: 6),
+            pageSlot.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            pageSlot.centerYAnchor.constraint(equalTo: centerYAnchor),
+            footerLayout.leadingAnchor.constraint(equalTo: paneButton.trailingAnchor), footerLayout.trailingAnchor.constraint(equalTo: trailingAnchor), footerLayout.topAnchor.constraint(equalTo: topAnchor), footerLayout.bottomAnchor.constraint(equalTo: bottomAnchor)])
         ideaRow.orientation = .horizontal; ideaRow.spacing = 6; ideaRow.isHidden = true
         ideaSearch.placeholderString = "Search nodes…"
         ideaSearch.target = self; ideaSearch.action = #selector(ideaSearchChanged)
@@ -265,12 +566,15 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     func clearSelection() {
         sendHistory.isHidden = true
         sendHistoryRows = []
-        genericLease = nil; refineProject = nil; conversationContext = nil; targetButton.isEnabled = true; quote.isHidden = true; retry.title = "Reconnect"
+        genericLease = nil; barPolicy = [:]; text.isEditable = true; attachmentButton.isHidden = true; refineProject = nil; conversationContext = nil; targetButton.isEnabled = true; quote.isHidden = true; retry.title = "Reconnect"
         focusWork?.cancel(); focusWork=nil
         hideInquiry()
         dictateRevision = 0
         setIdeaMode(false)
         paneID = nil; currentScope = [:]; channelID = ""
+        paintPaneLabel(nil)
+        targetButton.toolTip = "Choose a conversation"
+        send.title = "Send"
         changing = true; text.string = ""; changing = false
         targetButton.title = "Choose Channel / Thread…"
         send.isEnabled = false; older.isEnabled = false; retry.isHidden = true
@@ -504,7 +808,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         document.measure(minimumHeight:content.contentSize.height)
     }
     func commitDraft() {
-        guard paneID != nil else { return }
+        guard paneID != nil, barPolicy["mode"] as? String != "transfers" else { return }
         let editor = inquiryActive ? inquiryText : text
         editor.unmarkText()
         if !editor.hasMarkedText() { onDraft?(editor.string) }
@@ -518,6 +822,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         guard let lease = view["lease"] as? [String:Any] else { return }
         update(view)
         genericLease = lease
+        barPolicy = view["bar"] as? [String:Any] ?? [:]
         refineProject = view["project"] as? String
         conversationContext = view["conversation_context"] as? String
         let sendLabel=view["send_label"] as? String ?? "Send"
@@ -528,18 +833,52 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         retry.title = "↻"
         retry.toolTip = "Refresh sending status"
         retry.setAccessibilityLabel("Refresh sending status")
-        targetButton.title = view["target_status"] as? String ?? view["target_label"] as? String ?? "Terminal input"
-        targetButton.toolTip = view["unavailable"] as? String ?? targetButton.title
+        targetButton.title = view["target_label"] as? String ?? "Shell"
+        targetDetails = ["target_host", "target_status", "unavailable"].compactMap { view[$0] as? String }.filter { !$0.isEmpty }
+        targetButton.toolTip = ([targetButton.title] + targetDetails).joined(separator: " · ")
         targetButton.isEnabled = false
         toggle.isHidden = true
         expanded = true
         editorRow.isHidden = false
         text.setAccessibilityLabel("Pane input")
-        renderFooterControls(); resizeEditor()
+        let page = view["target_kind"] as? String == "page"
+        quote.title = "❞"
+        quote.action = #selector(quotePressed)
+        quote.image = nil
+        quote.imagePosition = .noImage
+        quote.toolTip = "Quote selection · ⌘⌥G"
+        quote.setAccessibilityLabel("Quote selection")
+        let file = paneID.flatMap { historyBar?($0) } != nil
+        canSendText = send.isEnabled
+        attachmentHost = barPolicy["host"] as? String ?? ""
+        let title = barPolicy["title"] as? String ?? ""
+        defaultRecipient = file ? (title.isEmpty ? "Choose recipient…" : title) : (attachmentHost.isEmpty ? "" : attachmentHost + " · ") + targetButton.title
+        attachmentButton.isHidden = false
+        attachmentButton.isEnabled = false
+        attachmentButton.title = " 0"
+        quote.isEnabled = barPolicy["quote"] as? Bool == true
+        text.isEditable = barPolicy["edit"] as? Bool == true
+        sendHistory.isHidden = false
+        if file { sendHistory.isEnabled = false }
+        if let source = currentFile, source.mode == "transfers" {
+            targetButton.title = "Transfers"
+            text.string = source.taskStatus
+            send.title = source.taskLabel.isEmpty ? "Send" : source.taskLabel
+            send.isEnabled = source.taskAction != nil
+        }
+        if let source = currentFile {
+            let reason = barPolicy["file_quote_reason"] as? String ?? "Choose a recipient first."
+            let upload = barPolicy["file_upload"] as? Bool == true
+            if source.quoteReason != reason { source.quoteReason = reason }
+            if source.canUpload != upload { source.canUpload = upload }
+        }
+        renderFooterControls()
+        updatePaneButton(page: page && !file)
+        refreshAttachments()
     }
     func update(_ effect: [String: Any]) {
         updateSendHistory(effect)
-        genericLease = nil; refineProject = nil; conversationContext = nil; targetButton.isEnabled = true; quote.isHidden = true; retry.title = "Reconnect"
+        genericLease = nil; barPolicy = [:]; text.isEditable = true; attachmentButton.isHidden = true; refineProject = nil; conversationContext = nil; targetButton.isEnabled = true; quote.isHidden = true; retry.title = "Reconnect"
         dictateRevision = (effect["draft_revision"] as? NSNumber)?.uint64Value ?? 0
         setIdeaMode(false)
         send.title = "Send"
@@ -550,6 +889,8 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         let channelTitle = effect["channel_title"] as? String ?? ""
         targetButton.title = "\(effect["target_title"] as? String ?? "Polar") › \(channelTitle.isEmpty ? "Channel" : channelTitle) › \(effect["thread_title"] as? String ?? "Thread") ▾"
         targetButton.toolTip = targetButton.title
+        targetButton.title = (effect["thread_title"] as? String ?? "Untitled conversation") + " ▾"
+        if effect["kind"] as? String == "chat" { updatePaneButton(page: false) }
         text.setAccessibilityLabel("Message \(effect["thread_title"] as? String ?? "Thread") · Chat target")
         if inquiryActive, let incoming = effect["text"] as? String { setInquiryText(incoming) }
         if !inquiryActive, let incoming = effect["text"] as? String, incoming != text.string, !text.hasMarkedText() {
@@ -607,7 +948,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     }
     func updateIdea(_ effect: [String: Any]) {
         updateSendHistory(effect)
-        genericLease = nil; refineProject = nil; conversationContext = nil; targetButton.isEnabled = true; quote.isHidden = true; retry.title = "Reconnect"
+        genericLease = nil; barPolicy = [:]; text.isEditable = true; attachmentButton.isHidden = true; refineProject = nil; conversationContext = nil; targetButton.isEnabled = true; quote.isHidden = true; retry.title = "Reconnect"
         dictateRevision = (effect["draft_revision"] as? NSNumber)?.uint64Value ?? 0
         hideInquiry()
         let changed = paneID != effect["pane_id"] as? String
@@ -626,6 +967,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         hasIdeaBinding = effect["binding_id"] as? String != nil
         ideaReferences = effect["references"] as? [[String:Any]] ?? []
         ideaSessionTitle = (effect["target_label"] as? String ?? "Bind Codex…") + " ▾"
+        updatePaneButton(page: false)
         targetButton.title = ideaSessionTitle
         targetButton.toolTip = ideaSessionTitle + " · " + (effect["status"] as? String ?? "Codex session for this Idea Pane")
         rebuildIdeaReferences()
@@ -714,7 +1056,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         ideaCompact = compact
         ideaMenu.title = compact ? "☰" : "Idea"
         ideaAttach.title = compact ? "+" : "Insert node"
-        if isIdea { targetButton.title = compact ? "Codex ▾" : ideaSessionTitle }
+        if isIdea { targetButton.title = ideaSessionTitle }
     }
     private func renderFooterControls() {
         let key = isIdea ? "idea" : genericLease == nil ? "chat" : "generic"
@@ -758,7 +1100,6 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     @objc private func ideaSearchChanged() { onIdeaAction?("search", ideaSearch.stringValue) }
     func showStatus(_ message: String) {
         status.stringValue = message; statusButton.toolTip = message
-        targetButton.toolTip = message.isEmpty ? targetButton.title : message
         statusButton.title = "●"
         statusButton.setAccessibilityLabel(message.isEmpty ? "Not connected" : message)
         statusButton.lineBreakMode = .byTruncatingTail
@@ -773,7 +1114,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         if !isIdea && !inquiryActive { text.toolTip = value == .enter ? "Enter sends; Shift+Enter inserts newline" : "Cmd+Enter sends; Enter inserts newline" }
     }
     private func resizeEditor() {
-        let height = draftEditor.preferredHeight()
+        let height = pageSlot.isHidden ? draftEditor.preferredHeight() : 30
         footerLayout.setDraftPreferredHeight(height)
         if abs(lastIdeaComposerHeight - height - 10) > 0.5 {
             lastIdeaComposerHeight = height + 10
@@ -815,7 +1156,8 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
     }
     @objc private func modePressed() { onMode?(mode.indexOfSelectedItem == 1 ? .enter : .modifiedEnter) }
     @objc private func choosePressed() {
-        if isIdea { onChooseIdea?() } else { onChoose?() }
+        if genericLease != nil { if canChooseAgent { chooseRecipient() }; return }
+        if isIdea { onChooseIdea?() } else { onChoose?(paneID) }
     }
     @objc private func bindIdeaSession(_ item:NSMenuItem) {
         onIdeaInput?(["type":"idea_bind","binding_id":item.representedObject ?? NSNull()])
@@ -849,7 +1191,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
             }
         }
         if editor === text {
-            target?.submit = {[weak self] _ in self?.submitEditorDraft() ?? false}
+            target?.submit = {[weak self] _ in (self?.submitEditorDraft() ?? false)}
         }
         return target
     }
@@ -1034,6 +1376,20 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
               !ideaBlockEditors.values.contains(where: { $0.editor.hasMarkedText() }),
               ideaDetailEditor?.editor.hasMarkedText() != true,
               let onSend else{return false}
+        if let file = currentFile, file.mode == "transfers" {
+            guard let run = file.taskAction else { return false }
+            run()
+            return true
+        }
+        if let draft = agentAttachmentDraft {
+            guard !draft.busy else { return false }
+            if currentFile != nil { return sendFileDraft() }
+            if !draft.paths.isEmpty {
+                chooseRecipient(true)
+                return true
+            }
+            guard canSendText else { return false }
+        }
         onSend(activeTextEditor.string)
         return true
     }
@@ -1041,7 +1397,7 @@ final class StationInputBarView: NSView, NSTextViewDelegate, NSPopoverDelegate {
         quoteSelection()
     }
     func quoteSelection() {
-        guard genericLease != nil, !text.hasMarkedText() else { return }
+        guard genericLease != nil, quote.isEnabled, !text.hasMarkedText() else { return }
         onQuote?()
     }
     func insertQuotedText(_ selection: String, lease: [String:Any]) {
@@ -1147,8 +1503,151 @@ final class StationFooterLayout: NSView {
 }
 
 @MainActor
+final class StationAttachmentText: NSTextView {
+    var receive: ((NSPasteboard) -> Bool)?
+    override func paste(_ sender: Any?) {
+        if receive?(.general) != true { super.paste(sender) }
+    }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        receive?(sender.draggingPasteboard) == true || super.performDragOperation(sender)
+    }
+}
+
+@MainActor
+final class StationAttachments {
+    struct Recipient: Decodable {
+        let key, target_id, host_name, session_name, kind: String
+        let terminals: [String]
+        let available: Bool
+        var title: String { host_name + " · " + session_name }
+    }
+    struct Catalog: Decodable { let recipients: [Recipient] }
+    struct Review: Decodable {
+        struct Location: Decodable { let path: String }
+        let directory: Location
+        let id, filename: String
+    }
+    struct Batch: Decodable { let reviews: [Review] }
+
+    var paths: [String] = []
+    var busy = false
+    var folder: String?
+    private var captures = Set<String>()
+    deinit { for path in captures { try? FileManager.default.removeItem(atPath: path) } }
+    func add(_ urls: [URL]) {
+        for url in urls where url.isFileURL && !paths.contains(url.path) { paths.append(url.path) }
+    }
+    func receive(_ board: NSPasteboard) -> Bool {
+        if let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly:true]) as? [URL], !files.isEmpty {
+            add(files)
+            return true
+        }
+        guard let data = board.data(forType: .png) ?? board.data(forType: .tiff).flatMap({ NSBitmapImageRep(data:$0)?.representation(using:.png, properties:[:]) }) else { return false }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("Screenshot-\(UUID().uuidString).png")
+        do {
+            try data.write(to: url, options: .withoutOverwriting)
+            captures.insert(url.path)
+            add([url])
+            return true
+        } catch { return false }
+    }
+    func remove(_ index: Int) {
+        guard paths.indices.contains(index) else { return }
+        let path = paths.remove(at: index)
+        if captures.remove(path) != nil { try? FileManager.default.removeItem(atPath: path) }
+    }
+    func clear() {
+        while !paths.isEmpty { remove(0) }
+        folder = nil
+    }
+    static func error(_ detail: String) -> NSError {
+        NSError(domain: "Station.Attachments", code: 1, userInfo: [NSLocalizedDescriptionKey:detail])
+    }
+    static func review(_ title: String, _ paths: [String], _ rows: [Review], _ prompt: String, quoting: Bool = false) -> [PolarTmuxJSONValue]? {
+        let alert = NSAlert()
+        alert.messageText = (quoting ? "Upload & Quote · " : "Upload and send to ") + title
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        func label(_ text: String) {
+            let field = NSTextField(wrappingLabelWithString: text)
+            field.isSelectable = true
+            field.widthAnchor.constraint(equalToConstant: 450).isActive = true
+            stack.addArrangedSubview(field)
+        }
+        var names: [NSTextField] = []
+        for (path, row) in zip(paths, rows) {
+            label(path + "\n→ " + row.directory.path)
+            let name = NSTextField(string: row.filename)
+            name.isEditable = !quoting
+            names.append(name)
+            name.widthAnchor.constraint(equalToConstant: 450).isActive = true
+            stack.addArrangedSubview(name)
+        }
+        label(prompt)
+        stack.frame.size = stack.fittingSize
+        let scroll = NSScrollView(frame:NSRect(x:0,y:0,width:480,height:min(360,stack.frame.height + 12)))
+        scroll.hasVerticalScroller = true
+        scroll.documentView = stack
+        alert.accessoryView = scroll
+        alert.addButton(withTitle:quoting ? "Upload & Quote" : "Upload and Send")
+        alert.addButton(withTitle:"Cancel").keyEquivalent = "\u{1b}"
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return zip(rows,names).map { .object(["id":.string($0.0.id),"filename":.string($0.1.stringValue)]) }
+    }
+}
+
+@MainActor
+final class StationRecipientPicker: NSObject, NSSearchFieldDelegate {
+    let search = NSSearchField()
+    let picker = NSPopUpButton()
+    let rows: [StationAttachments.Recipient]
+    let original: String?
+    let current: StationAttachments.Recipient?
+    var selected: StationAttachments.Recipient?
+    init(_ rows: [StationAttachments.Recipient], original: String?, current: StationAttachments.Recipient?) {
+        self.rows = rows
+        self.original = original
+        self.current = current
+        super.init()
+        search.delegate = self
+        search.placeholderString = "Search by Host or session name"
+        refresh()
+    }
+    func controlTextDidChange(_ obj: Notification) { refresh() }
+    private func refresh() {
+        picker.removeAllItems()
+        if let original { picker.addItem(withTitle: original + " · Original folders") }
+        else if let current { picker.addItem(withTitle: current.title + " · Current session") }
+        for row in rows where search.stringValue.isEmpty || row.title.localizedCaseInsensitiveContains(search.stringValue) {
+            picker.addItem(withTitle: row.title + " · " + row.kind + " · " + row.key.prefix(8))
+            picker.lastItem?.representedObject = row
+        }
+        if !search.stringValue.isEmpty, picker.numberOfItems > 0 { picker.selectItem(at: (original != nil || current != nil) ? 1 : 0) }
+    }
+    func choose() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Attachment recipient"
+        alert.informativeText = rows.isEmpty ? "No connected Agent sessions." : "Other sessions receive copies in their own attachment folder."
+        let stack = NSStackView(views:[search,picker])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        search.widthAnchor.constraint(equalToConstant: 440).isActive = true
+        picker.widthAnchor.constraint(equalToConstant: 440).isActive = true
+        stack.frame.size = NSSize(width: 440,height: 64)
+        alert.accessoryView = stack
+        alert.window.initialFirstResponder = search
+        alert.addButton(withTitle:"Choose")
+        alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn, let item = picker.selectedItem else { return false }
+        selected = item.representedObject as? StationAttachments.Recipient
+        return true
+    }
+}
+
+@MainActor
 final class StationDraftEditor {
-    let text = NSTextView(), scroll = NSScrollView(), document = NSStackView()
+    let text = StationAttachmentText(), scroll = NSScrollView(), document = NSStackView()
     var generalHeight: NSLayoutConstraint?
     var blocks: [String: IdeaNodeInstructionEditor] = [:]
     var mounted = false
@@ -1261,7 +1760,7 @@ final class ToolActivityPanel: NSObject, NSWindowDelegate {
 @MainActor
 final class ConversationPicker: NSObject, NSSearchFieldDelegate {
     var onInput: (([String: Any]) -> Void)?
-    var onOpen: ((StationPaneContentV1, Bool) -> Void)?
+    var onOpen: ((StationPaneContentV1, String?) -> Void)?
     var onManageConnections: (() -> Void)?
     private let windowID: String
     private let popover = NSPopover()
@@ -1275,7 +1774,7 @@ final class ConversationPicker: NSObject, NSSearchFieldDelegate {
     private let channelSearch = NSSearchField()
     private let threadSearch = NSSearchField()
     private let status = NSTextField(labelWithString: "Choose a channel, then a thread")
-    private let newPane = NSButton(checkboxWithTitle: "Open in new Pane", target: nil, action: nil)
+    private var replacement: String?
     private let back = NSButton(title: "‹ Channels", target: nil, action: nil)
     private var generation: UInt64 = 0
     private var targetID = "", nodeID = "", channelID = ""
@@ -1309,24 +1808,27 @@ final class ConversationPicker: NSObject, NSSearchFieldDelegate {
             columns.addArrangedSubview(column)
         }
         let manage = NSButton(title: "Add Polar / Manage Connections…", target: self, action: #selector(managePressed))
-        for view in [targets,status,back,columns,newPane,manage] as [NSView] { root.addArrangedSubview(view) }
+        for view in [targets,status,back,columns,manage] as [NSView] { root.addArrangedSubview(view) }
         columns.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
         status.lineBreakMode = .byTruncatingTail
     }
     @objc private func managePressed() { close(); onManageConnections?() }
     private var context: [String: Any] { ["window_id":windowID,"generation":generation] }
-    func present(from button: NSButton, scope: [String: Any], channel: String) {
+    func present(from button: NSButton, scope: [String: Any], replacement: String?) {
         generation += 1; self.scope = scope; requestedThreads = false
-        targetID = scope["target_id"] as? String ?? ""; nodeID = scope["node_id"] as? String ?? ""; channelID = channel
-        newPane.state = .off; channelSearch.stringValue = ""; threadSearch.stringValue = ""
+        self.replacement = replacement
+        targetID = ""; nodeID = ""; channelID = ""; targetRows = []; targets.removeAllItems()
+        status.stringValue = "Loading Polar instances…"
+        channelSearch.stringValue = ""; threadSearch.stringValue = ""
         narrow = (button.window?.frame.width ?? 900) < 700
         channelColumn.isHidden = false; threadColumn.isHidden = narrow; back.isHidden = true
         popover.contentSize = NSSize(width: narrow ? 320 : 660, height: 380)
         channelRows = []; threadRows = []; renderRows()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .maxY)
         popover.contentViewController?.view.window?.makeFirstResponder(narrow ? channelSearch : threadSearch)
-        onInput?(["type":"list_targets"])
-        if !targetID.isEmpty { browse() }
+        var request: [String: Any] = ["type":"open_chat_picker", "context":context]
+        if let replacement { request["replace_pane"] = replacement }
+        onInput?(request)
     }
     func close() { popover.performClose(nil) }
     private func browse() {
@@ -1339,16 +1841,19 @@ final class ConversationPicker: NSObject, NSSearchFieldDelegate {
     }
     func consume(_ effect: [String: Any]) {
         guard popover.isShown, let kind = effect["type"] as? String else { return }
-        if kind == "targets" {
-            let rows = effect["items"] as? [[String: Any]] ?? []
-            guard rows.isEmpty || rows[0]["origin"] != nil else { return }
-            targetRows = rows; targets.removeAllItems()
-            targets.addItems(withTitles: rows.map { $0["display_name"] as? String ?? $0["target_id"] as? String ?? "Polar" })
-            if let index = rows.firstIndex(where: { $0["target_id"] as? String == targetID }) { targets.selectItem(at: index) }
-            return
-        }
         guard let ctx = effect["context"] as? [String: Any], ctx["window_id"] as? String == windowID,
               (ctx["generation"] as? NSNumber)?.uint64Value == generation else { return }
+        if kind == "chat_picker_ready" {
+            targetID = effect["target_id"] as? String ?? ""
+            channelID = effect["channel_id"] as? String ?? ""
+            targetRows = effect["items"] as? [[String: Any]] ?? []
+            targets.removeAllItems()
+            targets.addItems(withTitles: targetRows.map { $0["display_name"] as? String ?? $0["target_id"] as? String ?? "Polar" })
+            targets.selectItem(at: targetRows.firstIndex(where: { $0["target_id"] as? String == targetID }) ?? -1)
+            if targetID.isEmpty { status.stringValue = targetRows.isEmpty ? "No Polar instances configured" : "Select a Polar instance" }
+            else { browse() }
+            return
+        }
         if kind == "browse_error" { status.stringValue = effect["message"] as? String ?? "Cannot load conversations"; return }
         guard effect["target_id"] as? String == targetID else { return }
         if kind == "channels" {
@@ -1357,7 +1862,7 @@ final class ConversationPicker: NSObject, NSSearchFieldDelegate {
             renderRows(); if !channelID.isEmpty && !requestedThreads { loadThreads() }
         } else if kind == "threads", effect["node_id"] as? String == nodeID, effect["channel_id"] as? String == channelID {
             threadRows = effect["items"] as? [[String: Any]] ?? []
-            status.stringValue = threadRows.isEmpty ? "No threads in this channel" : "Select a thread to switch this chat Pane"
+            status.stringValue = threadRows.isEmpty ? "No threads in this channel" : "Select a conversation"
             renderRows()
         }
     }
@@ -1395,10 +1900,12 @@ final class ConversationPicker: NSObject, NSSearchFieldDelegate {
     }
     private func selectThread(_ id: String) {
         let content = StationPaneContentV1(targetID: targetID, nodeID: nodeID, owner: nodeID, thread: id, actor: nodeID)
-        close(); onOpen?(content,newPane.state == .on)
+        close(); onOpen?(content,replacement)
     }
     @objc private func targetChanged() {
         guard targetRows.indices.contains(targets.indexOfSelectedItem), let id = targetRows[targets.indexOfSelectedItem]["target_id"] as? String else { return }
+        channelSearch.stringValue = ""; threadSearch.stringValue = ""
+        channelColumn.isHidden = false; threadColumn.isHidden = narrow; back.isHidden = true
         generation += 1; requestedThreads = false; targetID = id; nodeID = ""; channelID = ""; channelRows = []; threadRows = []; renderRows(); browse()
     }
     @objc private func showChannels() { channelColumn.isHidden = false; threadColumn.isHidden = true; back.isHidden = true }

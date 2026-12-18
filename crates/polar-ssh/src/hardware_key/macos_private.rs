@@ -1,4 +1,5 @@
 //! Station-owned Secure Enclave keys and their bounded system authorization.
+pub(crate) mod fido;
 use super::{macos_peer::keychain_group, HardwareKeyRequest, HardwareKeyType};
 use crate::{AgentKey, AgentSource, DeviceKey, PrivateKeyBinding};
 use block2::RcBlock;
@@ -272,11 +273,15 @@ fn check_enclave() -> io::Result<()> {
 pub(crate) async fn list() -> io::Result<Vec<AgentKey>> {
     tokio::task::spawn_blocking(|| {
         let group = keychain_group()?;
-        check_enclave()?;
-        Ok(read_keys(&group, &context())?
-            .into_iter()
-            .map(|(_, entry)| entry)
-            .collect())
+        let mut entries = fido::list(&group)?;
+        match check_enclave() {
+            Ok(()) => entries.extend(read_keys(&group, &context())?
+                .into_iter()
+                .map(|(_, entry)| entry)),
+            Err(error) if entries.is_empty() => return Err(error),
+            Err(_) => {}
+        }
+        Ok(entries)
     })
     .await?
 }

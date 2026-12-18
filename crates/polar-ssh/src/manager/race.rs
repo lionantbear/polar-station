@@ -1,4 +1,5 @@
 use super::*;
+use crate::SetupProbeFailure;
 
 #[derive(Clone, Copy)]
 pub(super) struct RouteScope {
@@ -45,7 +46,15 @@ pub(super) async fn first_ready<K: Clone + Eq + std::hash::Hash, T>(
                         changed_key = Some(error.clone());
                     }
                 }
-                last = error;
+                // A route which reached authentication has a more actionable
+                // outcome than a losing route or a subsequent network timeout.
+                let authenticated_route = matches!(last.setup_failure(), Some(
+                    SetupProbeFailure::SelectedKeyRejected | SetupProbeFailure::SigningFailed
+                    | SetupProbeFailure::AuthenticationRejected | SetupProbeFailure::PasswordEnrollmentUnavailable
+                ));
+                if !authenticated_route {
+                    last = error;
+                }
             }
         }
     }
@@ -144,7 +153,7 @@ impl SshConnectionManager {
         directory: PathBuf,
         scope: RouteScope,
     ) -> MasterRace {
-        let manager = self.clone();
+        let manager = self.for_route_race();
         let target = target.to_owned();
         let destination = destination.to_owned();
         let config = profile.cloned();

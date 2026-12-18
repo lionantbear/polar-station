@@ -514,7 +514,6 @@ impl CodexControlService {
             expansion, store.filing_snapshot(target)
         )?;
         let parallel_ms = prepared_at.elapsed().as_millis();
-        let snapshot=Arc::new(snapshot);
         let query = SessionQuery::expanded(&question, &terms);
         let retrieval_started = std::time::Instant::now();
         let mut keywords=terms;

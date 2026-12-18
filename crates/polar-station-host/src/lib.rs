@@ -23,13 +23,7 @@ pub use polar_station_runtime::pane_host;
 #[cfg(unix)]
 pub use polar_station_runtime::terminal_io;
 pub mod ssh_connection_manager;
-pub use polar_station_runtime::target_registry;
-
-/// Private adapter used by Codex's `notify` configuration. It intentionally
-/// returns only whether a bounded tmux event was recorded.
-pub fn record_codex_notify(payload: &str) -> Result<bool, String> {
-    host::codex_monitor::record_codex_notify(payload)
-}
+use polar_station_runtime::target_registry;
 
 pub use polar_station_runtime::local_extensions;
 pub use polar_station_runtime::dictate_host;
@@ -52,3 +46,5 @@ use polar_station_runtime::polar_gateway;
 
 pub use polar_local_access_runtime::operation_trace;
 
+
+mod desktop_lifetime;

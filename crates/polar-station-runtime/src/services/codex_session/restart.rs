@@ -296,6 +296,8 @@ impl CodexControlService {
             self.await_terminal_idle(principal, interrupt.then_some(intent_id), &state)
                 .await?;
         }
+        let claim=super::super::session_lifecycle::shared_recovery::ClaimedRecovery::for_record(&client,&terminal.record)
+            .await.map_err(|e|error("recovery_unavailable",e.to_string()))?;
         let workspace = options.tui_workspace.take();
         let gate = target.operation_gate();
         let restarted_server = if let Some(confirmation) = expected.server {
@@ -397,6 +399,9 @@ impl CodexControlService {
             .map_err(|e| error("codex_restart_failed", e.to_string()))?;
         verified.record.launch.working_directory = Some(directory.clone());
         verified.record.process_completed = false;
+        if let Some(claim)=claim {
+            claim.finish(&current,&verified.record).await.map_err(|e|error("recovery_unknown",e.to_string()))?;
+        }
         let saved = lifecycle.save_session(verified.record).await;
         drop(mutation);
         lifecycle.request_refresh(session.execution_target_id.clone());

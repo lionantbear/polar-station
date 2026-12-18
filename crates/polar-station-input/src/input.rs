@@ -23,7 +23,26 @@ pub enum GenericInput {
         target_id: String,
         session_id: String,
     },
-    SelectNonInput { window_id:String, pane_id:String },
+    SeedFile {
+        window_id: String,
+        pane_id: String,
+        lease: Lease,
+    },
+    FilePaths {
+        draft_key: String,
+        paths: Vec<String>,
+    },
+    SubmitFile {
+        lease: Lease,
+        route: Box<polar_station_protocol::FileRoute>,
+    },
+    SelectFile {
+        window_id:String, pane_id:String, mode:crate::bottom_bar::Mode,
+        #[serde(default)] host:String, #[serde(default)] recipient:Option<String>,
+        #[serde(default)] target:Option<String>, #[serde(default)] origin:Option<String>,
+        #[serde(default)] title:String,
+    },
+    SelectNonInput { window_id:String, pane_id:String, #[serde(default)] file_origin:Option<String> },
     SessionCompleted {
         request_id: String,
         #[serde(default)]
@@ -79,7 +98,7 @@ pub enum GenericEffect {
         text: String,
     },
     SessionRequest {
-        request: Box<crate::terminal::SessionJob>,
+        request: Box<polar_station_session::InputJob>,
     },
     InputBar {
         view: Box<GenericView>,

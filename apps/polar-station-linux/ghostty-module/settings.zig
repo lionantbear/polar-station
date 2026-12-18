@@ -171,9 +171,6 @@ pub fn encodeTestSessionSummary(allocator: std.mem.Allocator, request_id: []cons
 pub fn encodeGetCodexNotifyStatus(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
     return encodeRead(allocator, request_id, .{ .kind = "get_codex_notify_status", .execution_target_id = "local" });
 }
-pub fn encodeConfigureCodexNotify(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
-    return encodeRead(allocator, request_id, .{ .kind = "configure_codex_notify", .execution_target_id = "local" });
-}
 pub fn encodeRead(allocator: std.mem.Allocator, request_id: []const u8, command: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{ .type = "application_request", .request = .{
         .protocol_version = 1,

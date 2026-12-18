@@ -1,9 +1,8 @@
 //! Resolve a canonical remote choice through existing local execution routes.
 //! The remote result contains resource facts, never a command to execute.
 use super::*;
-use anyhow::Context;
-use sha2::{Digest, Sha256};
-fn digest(value: &str) -> String { format!("{:x}",Sha256::digest(value.as_bytes())) }
+use polar_station_session::SessionReference;
+
 fn execution_target<'a>(route:Option<&'a PolarTargetConfig>, provider:&'a str) -> AccessResult<&'a str> {
     let Some(route)=route else {return Ok(provider);};
     route.terminal_targets.get(provider).map(String::as_str)
@@ -16,7 +15,7 @@ impl PolarGateway {
     #[tracing::instrument(target="polar_station_operation", name="session_view_prepare", skip_all, fields(component="Session", failure=tracing::field::Empty))]
     pub(super) async fn prepare_terminal_view(&self, route: Option<&PolarTargetConfig>, mut value: Value, activate: bool) -> AccessResult<Value> {
         if route.is_some_and(|route|!self.targets.polar_targets().iter().any(|current|current==route)) { return Err(failure("view_route_changed","The Polar connection changed. Task not sent.")); }
-        let reference: polar_station_session::SessionReference = serde_json::from_value(value["reference"].clone())
+        let reference: SessionReference = serde_json::from_value(value["reference"].clone())
             .map_err(|_|failure("view_invalid_reference","The selected target has no valid terminal reference."))?;
         reference.validate().map_err(|_|failure("view_invalid_reference","The terminal reference is invalid."))?;
         let target_id = execution_target(route,&reference.target_id)?;
@@ -24,19 +23,18 @@ impl PolarGateway {
         let gate = target.operation_gate(); let _guard = gate.write().await;
         let checked = async {
             let client = target.managed_client(&self.ssh).await.map_err(|e|anyhow::anyhow!(e.to_string()))?;
-            let observed = client.observe_sessions().await?;
-            anyhow::ensure!(observed.generation.as_deref().is_some_and(|s|digest(s)==reference.server_generation),"server changed");
-            let session = observed.sessions.iter().find(|(s,_)|s.id==reference.session_id && s.created_unix_seconds==Some(reference.session_created)).context("session changed")?;
-            let panes = client.list_panes(&session.0.id).await?;
-            let pane = panes.iter().find(|p|p.id==reference.pane_id && !p.dead && p.pid.is_some_and(|p|p>0)).context("pane changed")?;
-            let generations = client.pane_input_generations().await?;
-            let generation = generations.get(&pane.id).map(String::as_str).unwrap_or("");
-            anyhow::ensure!(digest(&format!("{}:{}:{}",pane.id,pane.pid.unwrap_or(0),generation))==reference.pane_incarnation,"pane input changed");
-            anyhow::ensure!(self.targets.get(target_id).is_some_and(|current|current.configuration_revision()==target.configuration_revision()),"target configuration changed");
+            let (binding, pane, generation) = client
+                .observe_session_pane(&reference.session_id, Some(&reference.pane_id)).await?;
+            anyhow::ensure!(SessionReference::server_fingerprint(&binding.server_generation)
+                == reference.server_generation, "server changed");
+            anyhow::ensure!(binding.created_unix_seconds == reference.session_created, "session changed");
+            anyhow::ensure!(!pane.dead && pane.pid.is_some_and(|p| p > 0), "pane changed");
+            anyhow::ensure!(SessionReference::input_fingerprint(&pane.id, pane.pid, &generation, pane.active, binding.managed_marker.as_deref())
+                == reference.pane_incarnation, "pane input changed");
+            anyhow::ensure!(self.targets.get(target_id).is_some_and(|current|
+                current.configuration_revision() == target.configuration_revision()), "target configuration changed");
             if activate {
-                let binding = polar_tmux_core::TmuxSessionBinding {session_id:reference.session_id.clone(),
-                    server_generation:observed.generation.clone().context("server missing")?,created_unix_seconds:reference.session_created,managed_marker:session.1.clone()};
-                anyhow::ensure!(client.show_bound_pane(&binding,pane).await?,"target changed during display activation");
+                anyhow::ensure!(client.show_bound_pane(&binding, &pane).await?, "target changed during display activation");
             }
             Ok::<_,anyhow::Error>(json!({"execution_target_id":target_id,"tmux_session_id":reference.session_id,"tmux_pane_id":reference.pane_id,
                 "configuration_revision":target.configuration_revision(),"server_generation":reference.server_generation,

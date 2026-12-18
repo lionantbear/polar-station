@@ -67,6 +67,8 @@ pub struct ReferencePolicy {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VoiceSettings {
+    #[serde(default,skip_serializing_if="polar_voice_profile::Configuration::is_empty")]
+    pub profiles: Box<polar_voice_profile::Configuration>,
     pub revision: u64,
     #[serde(default)]
     pub prompts: polar_transcreation::PromptOverrides,
@@ -94,6 +96,7 @@ pub struct VoiceSettings {
 impl Default for VoiceSettings {
     fn default() -> Self {
         Self {
+            profiles: Default::default(),
             revision: 0,
             prompts: Default::default(),
             transcription_mode: TranscriptionMode::Realtime,
@@ -132,6 +135,8 @@ impl VoiceSettings {
         self.cleanup = mode.refines();
     }
     pub fn validate(&self) -> anyhow::Result<()> {
+        self.profiles.validate()?;
+        anyhow::ensure!(self.profiles.asr.is_none() || self.transcription_mode==TranscriptionMode::Segmented,"Direct audio transcription requires segmented mode");
         self.retention.validate()?;
         self.prompts.validate()?;
         anyhow::ensure!(self.realtime_instruction.as_ref().is_none_or(|s| !s.trim().is_empty() && s.len() <= 8192 && !s.contains('\0')), "voice.invalid_realtime_instruction");
@@ -302,6 +307,8 @@ impl ShortcutMode {
         vec![ShortcutModeChoice {mode:Self::Auto,label:"Tap to keep recording; hold and release to stop; press again to stop".into()}]
     }
 }
+
+
 
 
 

@@ -30,7 +30,7 @@ use crate::services::session_lifecycle::pane_recovery::{Choice,Recheck};
 enum AttachCause {
     Observe,
     CheckAgain,
-    Repair(Box<crate::services::session_lifecycle::thread_repair::ThreadRepair>),
+    Repair(Box<crate::services::session_lifecycle::thread_repair::BindingRepair>),
     Recover(Action),
 }
 
@@ -304,6 +304,7 @@ async fn serve_bridge_mode(
     );
     runtime.control.trace_consumer_id = consumer_id.clone();
     let mut selection = registration.selected.clone();
+    let mut program: Option<program_status::View> = None;
     let result: Result<()> = async {
         let (mut reader, mut writer) = stream.into_split();
         runtime.start(&state, &consumer);
@@ -324,6 +325,9 @@ async fn serve_bridge_mode(
         let mut focus_ordinal: u64 = 0;
         let mut reading = Box::pin(local_ipc::read_terminal_bridge_frame(&mut reader));
         loop {
+        if program.is_some() && runtime.backend.is_none() {
+            if let Some(view) = program.take() { view.detach(&state.sessions).await; }
+        }
         if consumer.project_recovery(&runtime.retry, runtime.pending_attach.is_some() || (runtime.backend.is_some() && consumer.status().lifecycle != TerminalConsumerLifecycleV1::Ready), runtime.last_probe_unix_ms, runtime.recovered_until.is_some_and(|until| tokio::time::Instant::now() < until)) {
             local_ipc::write_terminal_bridge_frame(&mut writer, &consumer.status_frame()).await?;
         }
@@ -345,7 +349,7 @@ async fn serve_bridge_mode(
             }
             event = async { match runtime.control.events.as_mut() { Some(events) => events.recv().await, None => std::future::pending().await } } => {
                 match event {
-                    Ok(polar_tmux_core::TmuxControlEvent::WindowGeometry { window_id, columns, rows }) => {
+                    Ok(polar_tmux_core::TmuxControlEvent::WindowGeometry { window_id, columns, rows, .. }) => {
                         let changed = runtime.control.geometry(&window_id, columns, rows, consumer.terminal_size());
                         if changed && control_v2 { local_ipc::write_terminal_bridge_frame(&mut writer, &TerminalBridgeFrameV1::ControlStatus(runtime.control.status.clone())).await?; }
                     }
@@ -699,6 +703,18 @@ async fn serve_bridge_mode(
                             }
                             local_ipc::write_terminal_bridge_frame(&mut writer, &consumer.status_frame()).await?;
                             state.ssh_connections.record_consumer_recovery_stage("pane_first_byte");
+                            if let (Some(backend), Some(binding)) = (&runtime.backend, consumer.binding()) {
+                                if backend.reports_program {
+                                    program = Some(program_status::View::new(
+                                        binding.clone().into(), backend.identity_nonce, runtime.attaching_transport.clone(),
+                                    ));
+                                }
+                            }
+                        }
+                        if let Some(view) = &mut program {
+                            if registration.current.load(Ordering::Acquire) {
+                                view.observe(&state.sessions, &bytes).await;
+                            }
                         }
                         let span = tracing::info_span!(target: "polar_station_operation", "terminal_bridge_output_write", component="Host",
                             consumer_id=consumer_id.as_str(), sequence=runtime.control.status.sequence,
@@ -819,6 +835,7 @@ async fn serve_bridge_mode(
     }
     .await;
     runtime.cancel();
+    if let Some(view) = program { view.detach(&state.sessions).await; }
     state
         .terminal_consumers
         .unregister(&consumer_id, consumer_generation)

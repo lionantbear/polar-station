@@ -19,6 +19,9 @@ pub mod dictate_speech;
 pub mod station_input_client;
 #[cfg(feature = "desktop")]
 pub mod native_state_file;
+#[cfg(feature = "pairing-frames")]
+#[path = "mobile/pairing_frames.rs"]
+pub mod pairing_frames;
 #[cfg(feature = "station-mobile")]
 pub mod mobile;
 #[cfg(feature = "desktop")]

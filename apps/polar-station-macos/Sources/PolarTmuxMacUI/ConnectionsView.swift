@@ -533,7 +533,7 @@ public struct ConnectionsView: View {
                             HStack(spacing: 8) { hostKeyActions }
                             VStack(alignment: .leading, spacing: 8) { hostKeyActions }
                         }.buttonStyle(.bordered).disabled(!add.can_edit_key)
-                        if sidebarAction != "edit_ssh" && !newMachine && add.selected_key?.source != "station_private" {
+                        if sidebarAction != "edit_ssh" && !newMachine && add.selected_key?.source != "station_private" && add.selected_key?.source != "password_fido2" {
                             Toggle("Wait for unlock at startup", isOn: Binding(get: { add.selected_key?.wait_for_unlock == true }, set: { enabled in
                                 guard var key = add.selected_key else { return }
                                 key.wait_for_unlock = enabled
@@ -688,6 +688,12 @@ public struct ConnectionsView: View {
                 Text("OpenSSH selects the key for this host.").font(.caption).foregroundStyle(.secondary)
             }
             if let status = add.picker_status { Text(status).font(.caption).foregroundStyle(.secondary) }
+            if add.can_restore_handle {
+                Button("Restore encrypted handle…") { consume(interaction.action("restore_fido_handle")) }.buttonStyle(.bordered)
+            }
+            if add.can_save_handle {
+                Button("Save encrypted copy…") { consume(interaction.action("save_fido_handle")) }.buttonStyle(.bordered)
+            }
             if add.picker_can_recheck {
                 Button("Recheck") { consume(interaction.action("recheck_key_source")) }.buttonStyle(.bordered)
             }
@@ -1011,10 +1017,20 @@ public struct ConnectionsView: View {
                     } catch { consume(interaction.keysResult(token, keys: [], error: error.localizedDescription)) }
                 }
             }
-            if effect.type == "list_keys", let token = effect.token, let source = effect.source, let destination = effect.destination {
+            if ["list_keys", "save_fido_handle", "restore_fido_handle"].contains(effect.type), let token = effect.token {
+                let request: SessionEditorRequestV1
+                switch effect.type {
+                case "save_fido_handle":
+                    guard let identity = effect.identity else { continue }
+                    request = .saveFidoHandle(identity)
+                case "restore_fido_handle": request = .restoreFidoHandle
+                default:
+                    guard let source = effect.source, let destination = effect.destination else { continue }
+                    request = .listKeys(destination, source)
+                }
                 Task { @MainActor in
                     do {
-                        guard let readSSH, case .sshKeys(let keys) = try await readSSH(.listKeys(destination,source)) else {
+                        guard let readSSH, case .sshKeys(let keys) = try await readSSH(request) else {
                             consume(interaction.keysResult(token, keys:[], error:"The Host could not list keys.")); return
                         }
                         consume(interaction.keysResult(token,keys:keys,error:nil))

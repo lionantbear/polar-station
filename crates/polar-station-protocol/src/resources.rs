@@ -4,12 +4,20 @@
 //! module only freezes their request/response wire composition.
 
 use polar_station_resources::{
-    Browse, Listing, BrowserEntry, DirectoryOrder, DirectoryOrderChoice, DownloadCursor, DownloadHistoryEntry, FileBrowserHost, RemoteFileLocation, UploadReview, UploadStatus,
+    Browse, Listing, BrowserEntry, DirectoryOrder, DirectoryOrderChoice, DownloadCursor, DownloadHistoryEntry, HistoryUpload, FileBrowserHost, RemoteFileLocation, UploadReview, UploadStatus,
     ResourceCatalog, ResourcesControlProjection, RESOURCE_CATALOG_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::{validate_stable_identifier, ProtocolError, ProtocolValidationError, PROTOCOL_VERSION};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRoute {
+    pub target_id: String,
+    pub recipient: String,
+    pub codex: Option<polar_station_session::discovery::SessionSource>,
+    pub terminal: Option<polar_station_session::SessionReference>,
+}
 
 pub const RESOURCES_API_VERSION: u16 = 1;
 pub const RESOURCE_LOG_MAX_EVENTS: usize = 200;
@@ -107,13 +115,43 @@ pub enum FileBrowserRequestV1 {
     SetDownloadDirectory { path: String },
     ResetDownloadDirectory,
     Download {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
         location: RemoteFileLocation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         transfer_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         save_to: Option<String>,
     },
+    Transfers,
+    PauseTransfer { id: String },
+    ResumeTransfer { id: String },
+    CheckTransfer { id: String },
     CancelTransfer { id: String },
+    AgentRecipients,
+    FileTarget {
+        target_id: String,
+        recipient: String,
+    },
+    QuoteFiles {
+        target_id: String,
+        recipient: String,
+        host: String,
+        paths: Vec<String>,
+        download_ids: Vec<String>,
+    },
+    ConfirmFileQuote {
+        items: Vec<HistoryUpload>,
+    },
+    PrepareAgentSend {
+        target_id: String,
+        recipient: String,
+        paths: Vec<String>,
+        download_ids: Vec<String>,
+        directory: Option<String>,
+    },
+    PrepareHistorySend { download_ids: Vec<String>, origin: String },
+    ConfirmHistorySend { items: Vec<HistoryUpload>, prompt: String },
     PrepareUpload { download_id: String },
     PrepareLocalUpload { path: String, directory: RemoteFileLocation },
     ConfirmUpload {
@@ -157,7 +195,10 @@ impl FileBrowserRequestV1 {
                 Ok(())
             }
             Self::ResetDownloadDirectory => Ok(()),
-            Self::Download { location, transfer_id, save_to } => {
+            Self::Download { location, transfer_id, save_to, background } => {
+                if *background && save_to.is_none() {
+                    return Err(ProtocolValidationError::InvalidResourcesCommand);
+                }
                 if let Some(id) = transfer_id {
                     validate_stable_identifier(id, "transfer ID")?;
                 }
@@ -170,11 +211,77 @@ impl FileBrowserRequestV1 {
                 validate_stable_identifier(&location.target_id, "SSH target")?;
                 location.validate().map_err(|_| ProtocolValidationError::InvalidResourcesCommand)
             }
-            Self::CancelTransfer { id } => validate_stable_identifier(id, "transfer ID"),
+            Self::PauseTransfer { id } | Self::ResumeTransfer { id } | Self::CheckTransfer { id } | Self::CancelTransfer { id } => validate_stable_identifier(id, "transfer ID"),
             Self::ContinueDirectory { cursor } | Self::CloseDirectory { cursor } => {
                 validate_stable_identifier(cursor, "directory cursor")
             }
             Self::History { before: Some(cursor) } => validate_stable_identifier(&cursor.download_id, "download ID"),
+            Self::AgentRecipients => Ok(()),
+            Self::FileTarget {
+                target_id,
+                recipient,
+            } => {
+                validate_stable_identifier(target_id, "recipient Host")?;
+                validate_stable_identifier(recipient, "recipient")
+            }
+            Self::QuoteFiles {
+                target_id,
+                recipient,
+                host,
+                paths,
+                download_ids,
+            } => {
+                if download_ids.is_empty() && host != target_id {
+                    return Err(ProtocolValidationError::InvalidResourcesCommand);
+                }
+                Self::PrepareAgentSend {
+                    target_id: target_id.clone(),
+                    recipient: recipient.clone(),
+                    paths: paths.clone(),
+                    download_ids: download_ids.clone(),
+                    directory: None,
+                }
+                .validate()
+            }
+            Self::ConfirmFileQuote { items }=>Self::ConfirmHistorySend{items:items.clone(),prompt:String::new()}.validate(),
+            Self::PrepareAgentSend { target_id, recipient, paths, download_ids, directory } => {
+                validate_stable_identifier(target_id, "attachment Host")?;
+                validate_stable_identifier(recipient, "attachment recipient")?;
+                let invalid = ProtocolValidationError::InvalidResourcesCommand;
+                let absolute = |s: &str| s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control);
+                let mut seen = std::collections::HashSet::new();
+                if directory.as_deref().is_some_and(|d| !absolute(d))
+                    || paths.is_empty() == download_ids.is_empty()
+                    || paths.iter().any(|p| !absolute(p) || !seen.insert(p)) {
+                    return Err(invalid);
+                }
+                for id in download_ids {
+                    validate_stable_identifier(id, "download ID")?;
+                    if !seen.insert(id) { return Err(invalid); }
+                }
+                Ok(())
+            }
+            Self::PrepareHistorySend { download_ids, origin } => {
+                validate_stable_identifier(origin, "original session")?;
+                let mut seen = std::collections::HashSet::new();
+                for id in download_ids {
+                    validate_stable_identifier(id, "download ID")?;
+                    if !seen.insert(id) { return Err(ProtocolValidationError::InvalidResourcesCommand); }
+                }
+                if seen.is_empty() { return Err(ProtocolValidationError::InvalidResourcesCommand); }
+                Ok(())
+            }
+            Self::ConfirmHistorySend { items, prompt } => {
+                if items.is_empty() || prompt.len() > 16_384 { return Err(ProtocolValidationError::InvalidResourcesCommand); }
+                let mut seen = std::collections::HashSet::new();
+                for item in items {
+                    validate_stable_identifier(&item.id, "upload ID")?;
+                    if !seen.insert(&item.id) { return Err(ProtocolValidationError::InvalidResourcesCommand); }
+                    polar_station_resources::validate_file_name(&item.filename)
+                        .map_err(|_| ProtocolValidationError::InvalidResourcesCommand)?;
+                }
+                Ok(())
+            }
             Self::PrepareUpload { download_id } => validate_stable_identifier(download_id, "download ID"),
             Self::PrepareLocalUpload { path, directory } => {
                 validate_stable_identifier(&directory.target_id, "SSH target")?;
@@ -202,7 +309,7 @@ impl FileBrowserRequestV1 {
             Self::UploadStatus { id } | Self::CancelUpload { id } => {
                 validate_stable_identifier(id, "upload ID")
             }
-            Self::Hosts | Self::History { before: None } => Ok(()),
+            Self::Transfers | Self::Hosts | Self::History { before: None } => Ok(()),
         }
     }
 }
@@ -237,7 +344,13 @@ pub enum FileBrowserResultV1 {
         #[serde(default)]
         order: Vec<DownloadCursor>,
     },
+    Transfers { rows: Vec<polar_station_resources::TransferView> },
+    DownloadStarted { id: String },
     Downloaded { download: DownloadHistoryEntry },
+    FileTarget { route: Box<FileRoute> },
+    FilePaths { paths: Vec<String> },
+    AgentRecipients { recipients: Vec<polar_station_resources::AgentRecipient> },
+    HistoryReview { reviews: Vec<UploadReview> },
     UploadReview { review: UploadReview },
     UploadStatus { upload: UploadStatus },
     Closed,
@@ -396,7 +509,11 @@ impl ResourcesResponseEnvelopeV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResourcesResultV1 {
-    FileBrowser { result: FileBrowserResultV1 },
+    FileBrowser {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        transfers_enabled: bool,
+        result: FileBrowserResultV1,
+    },
     FileOpen {
         resolution: polar_station_resources::FileOpenResolution,
     },

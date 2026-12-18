@@ -813,12 +813,6 @@ pub const Executor = struct {
         if (!std.mem.eql(u8, before.workspace_id, workspace_id)) return error.WorkspaceChanged;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const catalog = self.nativeWorkspaceCatalog() orelse return error.NativeWorkspaceUnavailable;
-        for (sessions) |session| {
-            if (before.sessionPane(session.execution_target_id, session.tmux_session_id) == null and
-                catalog.hasOpenSession(session.execution_target_id, session.tmux_session_id))
-                return error.SessionAlreadyOpen;
-        }
         const candidate = try workspace_state.State.planAddSessions(arena.allocator(), before, tab_id, sessions);
         if (candidate.workspace_revision == before.workspace_revision) return;
         try self.workspace.begin();
@@ -1233,6 +1227,20 @@ pub const Executor = struct {
         const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         const observed = if (self.current) |*current| current.activeNativeTabId() else null;
         var candidate = try self.workspace.planAction(arena.allocator(), action, observed);
+        const return_pane = restore_file: {
+            if (action != .remove_pane) break :restore_file null;
+            const window = self.managed_window orelse break :restore_file null;
+            const browser = @import("main.zig").filePane(window, action.remove_pane.pane_id) orelse break :restore_file null;
+            const origin = browser.file_origin orelse break :restore_file null;
+            const tab = candidate.tab(candidate.selected_tab_id) orelse break :restore_file null;
+            const old = before.tab(tab.id) orelse break :restore_file null;
+            if (old.pane(action.remove_pane.pane_id) == null) break :restore_file null;
+            const id = origin.restore(tab.id, tab.visual_pane_ids) orelse break :restore_file null;
+            // A Monitor selection must not promote the Pane into Focus mode.
+            if (tab.display_mode == .focus and !std.mem.eql(u8, tab.focused_pane_id orelse "", id))
+                candidate = try workspace_state.State.planSnapshotAction(arena.allocator(), candidate, .{ .activate_pane = .{ .pane_id = id } }, null);
+            break :restore_file id;
+        };
         var background_setup=false;
         if (action == .remove_pane) if (self.current) |*current| {
             if (current.findPane(action.remove_pane.pane_id)) |binding| if (binding.content_state == .setup) {
@@ -1261,7 +1269,9 @@ pub const Executor = struct {
         }
         var previous = try self.commitNativeWorkspace(candidate, workspace_state.selectionPolicyForAction(action));
         defer if (previous) |*old| old.deinit();
-        const focus_action: control_intent.Action = if (action == .tab_group and
+        const focus_action: control_intent.Action = if (return_pane) |id|
+            .{ .select_pane = .{ .pane_id = id } }
+        else if (action == .tab_group and
             !std.mem.eql(u8, before.selected_tab_id, candidate.selected_tab_id))
             .{ .select_tab = .{ .tab_id = candidate.selected_tab_id } }
         else action;
@@ -1431,9 +1441,25 @@ pub const Executor = struct {
         const workspace = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         var previous: ?native_workspace_store.OwnedCatalog = null;
         defer if (previous) |*value| value.deinit();
+        var file_origin: ?native_surface_transition.FileOrigin = null;
+        defer if (file_origin) |origin| origin.deinit();
+        if (content.kind == .file_browser and replace_pane == null) {
+            const tab = workspace.tab(plan.tab_id) orelse return error.UnknownTab;
+            const source = if (tab.display_mode == .focus) tab.focused_pane_id else self.observedNativePaneId(tab.id) orelse self.nativeSelectedPaneId(tab.id);
+            if (source) |id| file_origin = try native_surface_transition.FileOrigin.init(self.allocator, tab.id, id);
+            if (self.managed_window) |window| {
+                self.content_hooks.seedFile(window, plan.pane_id);
+            }
+        }
         if (content.kind != .settings_pane or workspace.workspace_revision != plan.snapshot.workspace_revision) {
             previous = try self.commitNativeWorkspace(plan.snapshot, .force);
         }
+        if (file_origin != null) if (self.managed_window) |window| {
+            if (@import("main.zig").filePane(window, plan.pane_id)) |browser| {
+                browser.file_origin = file_origin;
+                file_origin = null;
+            }
+        };
         if (self.current) |*current| try current.focusTab(plan.tab_id, plan.pane_id);
         if (content.kind == .file_browser or content.kind == .local_diagnostics or content.kind == .remote_hosts or content.kind == .settings_text or content.kind == .settings_pane or content.kind == .tool_setup or content.kind == .unavailable) {
             if (self.managed_window) |window| self.content_hooks.nonInput(window, plan.pane_id);
@@ -1651,12 +1677,6 @@ pub const Executor = struct {
                 } };
             }
         }
-        const catalog = self.nativeWorkspaceCatalog() orelse return .no_managed_tab;
-        if (workspace.sessionPane(execution_target_id, tmux_session_id) == null and
-            catalog.hasOpenSession(execution_target_id, tmux_session_id))
-        {
-            return .{ .assigned_elsewhere = .{ .tab_id = selected_tab.id } };
-        }
         if (selected_tab.panes.len >= 9) {
             return .{ .tab_full = .{ .tab_id = selected_tab.id } };
         }
@@ -1795,6 +1815,17 @@ pub const Executor = struct {
     pub fn activateSelectedConversation(self: *Executor) void {
         const current = if (self.current) |*value| value else return;
         if (!current.windowExists()) return;
+        if (self.nativeSelectedTabId()) |tab| {
+            if (self.nativeSelectedPaneId(tab)) |id| {
+                for (current.panes.items) |pane| {
+                    if (!pane.active or !std.mem.eql(u8, pane.pane_id, id)) continue;
+                    if (pane.content_state == .display and pane.content_state.display.identity.kind == .file_browser) {
+                        self.content_hooks.nonInput(current.window, pane.pane_id);
+                        return;
+                    }
+                }
+            }
+        }
         const surface = current.window.getActiveSurface() orelse return;
         for (current.panes.items) |pane| {
             if (pane.active and pane.surface == surface) {
@@ -1844,6 +1875,8 @@ pub const Executor = struct {
                     const was_ready = pane.content_state.terminal.view_ready;
                     pane.content_state.terminal.view_ready = std.mem.eql(u8,phase,"hidden");
                     if (pane.content_state.terminal.source != null and was_ready != pane.content_state.terminal.view_ready) self.activateSelectedConversation();
+                    if (pane.content_state.terminal.source == null and !was_ready and pane.content_state.terminal.view_ready)
+                        @import("main.zig").refreshRestoredInput(current.window, pane.pane_id);
                     if (std.mem.eql(u8, phase, "hidden") or std.mem.eql(u8, phase, "recovered")) pane.content_state.terminal.focus_listener.ready(revision);
                     const child = pane.surface.as(adw.Bin).getChild() orelse continue;
                     const overlay = gobject.ext.cast(gtk.Overlay, child) orelse continue;

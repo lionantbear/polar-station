@@ -3,6 +3,7 @@ import AppKit
 import Foundation
 import GhosttyKit
 import PolarTmuxHostClient
+import PolarTmuxMacUI
 import CPolarStationDesktopClient
 
 /// Native adapter for the shared Rust conversation state. Ghostty displays
@@ -17,10 +18,13 @@ final class PolarStationLgpWorkspace: NSObject {
     var focusInputSource: ((NSWindow,String) -> Void)?
     var terminalSelection: ((NSWindow, String) -> String?)?
     var retryHost: (() -> Void)?
+    var attachmentRequest: ((PolarTmuxJSONValue) async throws -> PolarTmuxJSONValue)?
     var sendSession: ((Data) async throws -> Void)?
     var sendFrame: ((Data) async throws -> Void)?
     var ensureTerminalVisible: ((String, String, [String:Any]) async throws -> Void)?
     var openPane: ((String, StationPaneContentV1, String?) async throws -> Void)?
+    var paneChoices: ((NSWindow) -> [StationPaneChoice])?
+    var selectChoice: ((NSWindow, StationPaneChoice, @escaping @MainActor (Error?) -> Void) -> Void)?
     var workspaceIDForWindow: ((NSWindow) -> String?)?
     var saveSendMode: ((ChatSendModeV1) -> Void)?
     private var sendMode: ChatSendModeV1 = .enter
@@ -37,6 +41,7 @@ final class PolarStationLgpWorkspace: NSObject {
         bar.dictateControls.openHistory()
         return true
     }
+    private var historyBars: [String: FileHistoryBar] = [:]
     private var composers: [String: StationInputBarView] = [:]
     private var browser: BrowserPanel?
     private var activityPanel: ToolActivityPanel?
@@ -210,6 +215,17 @@ final class PolarStationLgpWorkspace: NSObject {
         }
         if composers[windowID] == nil {
             let panel = StationInputBarView(dictate: dictate)
+            panel.paneChoices = { [weak self, weak panel] in
+                guard let window = panel?.window else {return []}
+                return self?.paneChoices?(window) ?? []
+            }
+            panel.choosePane = { [weak self, weak panel] item, restore in
+                guard let window = panel?.window else {return}
+                self?.selectChoice?(window, item) { [weak panel] error in
+                    if let error { panel?.showStatus(error.localizedDescription); return }
+                    if restore, panel?.paneID == item.id, !item.file { panel?.activate() }
+                }
+            }
             panel.dictateControls.targets = { [weak self, weak panel] in
                 guard let self, let panel else { return [] }
                 if let editor = panel.window?.firstResponder as? NSTextView {
@@ -260,6 +276,9 @@ final class PolarStationLgpWorkspace: NSObject {
             panel.onIdeaAction = { [weak self] action, query in
                 self?.input(["type": "idea_action", "window_id": windowID, "action": action, "query": query])
             }
+            panel.attachmentRequest = attachmentRequest
+            panel.fileInput = { [weak self] in self?.input($0) }
+            panel.historyBar = { [weak self] pane in self?.historyBars[pane] }
             panel.onSend = { [weak self, weak panel] text in
                 guard let pane = panel?.paneID else { return }
                 self?.input(["type":"input_action", "window_id":windowID, "pane_id":pane,
@@ -297,23 +316,22 @@ final class PolarStationLgpWorkspace: NSObject {
             panel.onSearch = { [weak self, weak panel] query in
                 guard let id = panel?.paneID else { return }; self?.input(["type": "search", "pane_id": id, "query": query])
             }
-            panel.onChoose = { [weak self, weak panel] in
+            panel.onChoose = { [weak self, weak panel] replacement in
                 guard let self, let panel else { return }
                 if panel.picker == nil {
                     panel.picker = ConversationPicker(windowID: windowID)
                     panel.picker?.onManageConnections = { [weak self] in self?.manageConnections?() }
                     panel.picker?.onInput = { [weak self] in self?.input($0) }
-                    panel.picker?.onOpen = { [weak self, weak panel] content, newPane in
+                    panel.picker?.onOpen = { [weak self, weak panel] content, replacement in
                         guard let self, let panel else { return }
                         panel.commitDraft()
-                        let replacement = newPane ? nil : panel.paneID
                         Task { @MainActor [weak self] in
                             do { try await self?.openPane?(windowID, content, replacement) }
                             catch { self?.showError(error.localizedDescription) }
                         }
                     }
                 }
-                panel.picker?.present(from: panel.targetButton, scope: panel.currentScope, channel: panel.channelID)
+                panel.picker?.present(from: panel.targetButton, scope: replacement == nil ? [:] : panel.currentScope, replacement: replacement)
             }
             panel.onWindowClosed = { [weak self] in
                 guard let self else { return }
@@ -332,11 +350,60 @@ final class PolarStationLgpWorkspace: NSObject {
         return windowID
     }
     /// A native setup PTY has no managed tmux Session binding.
+    func refreshPaneLabels() {
+        for panel in composers.values where panel.window != nil {
+            panel.refreshPaneLabel()
+        }
+    }
+
+    func registerHistory(_ bar: FileHistoryBar, pane: String) {
+        historyBars[pane] = bar
+        bar.changed = { [weak self, weak bar] in
+            guard let self, self.historyBars[pane] === bar,
+                  let panel = self.composers.values.first(where: { $0.paneID == pane }),
+                  let window = panel.window else { return }
+            self.setupSelected(pane, in: window)
+        }
+    }
+
+    func browserSeed(_ id: String?) -> @MainActor (String) -> Void {
+        guard let id, let lease = composers[id]?.genericLease else { return { _ in } }
+        return { [weak self] pane in
+            self?.input(["type":"seed_file", "window_id":id, "pane_id":pane, "lease":lease])
+        }
+    }
+
+    func browserLocation(_ id: String?) -> StationPaneContentV1.FileBrowserLocation? {
+        guard let id, let policy = composers[id]?.barPolicy,
+              let host = policy["host"] as? String, !host.isEmpty,
+              let path = policy["directory"] as? String, !path.isEmpty else { return nil }
+        return .init(targetID: host, path: path)
+    }
+
     func setupSelected(_ paneID:String,in window:NSWindow) {
         guard let id=attachWindow(window) else {return}
         composers[id]?.commitDraft()
         composers[id]?.attach(to:window)
-        input(["type":"select_non_input","window_id":id,"pane_id":paneID])
+        var action: [String:Any] = ["type":"select_non_input","window_id":id,"pane_id":paneID]
+        if let bar = historyBars[paneID] {
+            action["type"] = "select_file"
+            action["mode"] = bar.mode
+            action["host"] = bar.host
+            action["origin"] = bar.origin
+            bar.perform = { [weak self, weak bar] upload, paths, ids in
+                guard let panel = self?.composers[id], panel.paneID == paneID, let bar else { return }
+                panel.fileReferences(upload, paths, ids, bar.host)
+            }
+            bar.pick = { [weak self, weak bar] key, title, target in
+                guard let self, let bar, self.composers[id]?.paneID == paneID else { return }
+                self.composers[id]?.commitDraft()
+                var pick: [String:Any] = ["type":"select_file", "window_id":id, "pane_id":paneID, "mode":bar.mode,
+                    "host":bar.host, "target":target, "recipient":key, "title":title]
+                pick["origin"] = bar.origin
+                self.input(pick)
+            }
+        }
+        input(action)
     }
     func terminalSelected(_ paneID: String, in window: NSWindow, targetID:String, sessionID:String) {
         guard let id = attachWindow(window) else { return }
@@ -344,6 +411,9 @@ final class PolarStationLgpWorkspace: NSObject {
         input(["type":"select_terminal", "window_id":id, "pane_id":paneID, "target_id":targetID, "session_id":sessionID])
     }
     func retired(_ paneID: String) {
+        if historyBars.removeValue(forKey: paneID) != nil {
+            input(["type": "close", "pane_id": paneID])
+        }
         pendingSelection.remove(paneID)
         guard let pane = panes.removeValue(forKey: paneID) else { return }
         if pane.content.kind == .localDiagnostics || pane.content.kind == .remoteHosts || pane.content.kind == .settingsText || pane.content.kind == .settingsPane { return }
@@ -399,7 +469,7 @@ final class PolarStationLgpWorkspace: NSObject {
     func showBrowser(relativeTo window: NSWindow?) {
         guard let window else { return }
         guard let id = attachWindow(window) else { return }
-        composers[id]?.onChoose?()
+        composers[id]?.onChoose?(nil)
     }
     private func scope(_ content: StationPaneContentV1) -> [String: Any] {
         ["target_id": content.targetID, "node_id": content.nodeID, "owner": content.owner,
@@ -606,7 +676,7 @@ final class PolarStationLgpWorkspace: NSObject {
             if let id = value["pane_id"] as? String, let pane = panes[id] {
                 if composers[pane.windowID]?.paneID == id { composers[pane.windowID]?.showStatus(value["message"] as? String ?? "") }
             }
-        case "targets", "channels", "threads", "browse_error":
+        case "chat_picker_ready", "targets", "channels", "threads", "browse_error":
             browser?.consume(value)
             for panel in composers.values { panel.picker?.consume(value) }
         case "attachments":

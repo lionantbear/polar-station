@@ -10,9 +10,25 @@ pub enum ColumbusApi {
     ColumbusV1,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryScope {
+    pub host: String,
+    pub endpoint: String,
+    pub harness: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryMode { Incremental, Full }
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ColumbusCommand {
+    HistorySources {},
+    HistoryStart { ticket: uuid::Uuid, selections: Vec<HistoryScope>, mode: HistoryMode },
+    HistoryNext { ticket: uuid::Uuid, step: u64 },
+    HistoryCancel { ticket: uuid::Uuid },
     Candidates { query: String },
     PrepareSearch { query: String, #[serde(default)] target: Option<uuid::Uuid> },
     Ask {
@@ -71,6 +87,15 @@ impl ColumbusRequest {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         validate_stable_identifier(&self.request_id, "Columbus request")?;
         let valid = match &self.command {
+            ColumbusCommand::HistorySources {} => true,
+            ColumbusCommand::HistoryStart { ticket, selections, .. } => {
+                !ticket.is_nil() && (1..=16).contains(&selections.len())
+                    && selections.iter().collect::<std::collections::BTreeSet<_>>().len() == selections.len()
+                    && selections.iter().all(|s| s.harness == "codex" &&
+                        [&s.host, &s.endpoint].iter().all(|v| !v.is_empty() && v.len() <= 256))
+            }
+            ColumbusCommand::HistoryNext { ticket, step } => !ticket.is_nil() && *step > 0,
+            ColumbusCommand::HistoryCancel { ticket } => !ticket.is_nil(),
             ColumbusCommand::Search { query, limit, .. } => {
                 query.len() <= 4096 && (1..=100).contains(limit)
             }
@@ -233,6 +258,8 @@ pub struct ReviewDisplay {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ColumbusResult {
+    HistorySources { ticket: uuid::Uuid, scopes: Vec<HistoryScope>, gaps: Vec<HistoryScope> },
+    HistoryProgress { ticket: uuid::Uuid, step: u64, scanned: usize, skipped: usize, done: bool, status: String },
     Preview { content: String, before: Option<ConversationCursor> },
     Opened { sessions: Vec<OpenedSession> },
     Prepared { search_id: String, total: usize },

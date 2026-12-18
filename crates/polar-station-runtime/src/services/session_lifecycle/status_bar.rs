@@ -48,6 +48,39 @@ pub(super) async fn read_startup_git(
     })
 }
 
+struct BoundStatus {
+    facts: TmuxStatusFacts,
+    #[cfg(feature = "codex-control")]
+    observed: Option<ObservedStatus>,
+}
+
+/// Compare title and permission using the identity bound at PTY attachment.
+/// The existing client guard still decides whether a write is valid.
+#[cfg(feature = "codex-control")]
+pub(crate) struct ObservedStatus {
+    name: String,
+    launch: Option<SessionLaunchSpec>,
+    metadata: Option<(Option<String>, Option<String>)>,
+}
+
+#[cfg(feature = "codex-control")]
+impl ObservedStatus {
+    pub(crate) async fn changed(
+        &self,
+        codex: &crate::services::codex_control::CodexControlService,
+        pane: &PaneContentBindingV1,
+    ) -> bool {
+        let current = codex.status_terminal_metadata(
+            pane.execution_target.as_str(), &pane.tmux_session_id, &self.name, self.launch.as_ref(),
+        ).await;
+        // A temporarily missing catalog is not a rename.
+        current.is_some() && current != self.metadata
+    }
+}
+
+#[cfg(not(feature = "codex-control"))]
+pub(crate) struct ObservedStatus;
+
 impl SessionLifecycle {
     /// Attachment and Save use the same facts and field renderer as preview.
     /// A delayed attachment cannot overwrite a newer Save.
@@ -58,12 +91,15 @@ impl SessionLifecycle {
         client: &TmuxClient,
         view: &polar_tmux_core::TmuxStatusClient,
         workspace: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<Option<ObservedStatus>> {
         let _edit = self.status_edits.read().await;
         let fields = self.settings.load()?.unwrap_or_default().tmux_status_bar;
-        let facts = self.bound_status_facts(access, client, pane, view.session(), &fields, workspace).await?;
-        client.set_client_status(view, &fields.render_facts(&facts), None).await?;
-        Ok(())
+        let status = self.bound_status_facts(access, client, pane, view.session(), &fields, workspace).await?;
+        client.set_client_status(view, &fields.render_facts(&status.facts), None).await?;
+        #[cfg(feature = "codex-control")]
+        return Ok(status.observed);
+        #[cfg(not(feature = "codex-control"))]
+        Ok(None)
     }
 
     pub(in crate::services) async fn refresh_workspace_status_bar(
@@ -115,7 +151,7 @@ impl SessionLifecycle {
                             updated.insert(identity.session_id);
                             return Ok(());
                         }
-                        let mut facts = self.bound_status_facts(access, &client, &pane, &identity, selected, workspace).await?;
+                        let mut facts = self.bound_status_facts(access, &client, &pane, &identity, selected, workspace).await?.facts;
                         if let Some(purpose) = purpose {
                             facts.insert(TmuxStatusField::Purpose, purpose.to_owned());
                         }
@@ -180,7 +216,7 @@ impl SessionLifecycle {
             let identity = self
                 .status_binding(access, pane, transport.as_ref())
                 .await?;
-            let facts = self
+            let status = self
                 .bound_status_facts(
                     access,
                     &client,
@@ -198,7 +234,7 @@ impl SessionLifecycle {
                         == registered.configuration_revision()),
                 "Execution target changed"
             );
-            Ok(facts)
+            Ok(status.facts)
         })
         .await?
     }
@@ -229,7 +265,7 @@ impl SessionLifecycle {
         identity: &TmuxSessionBinding,
         selected: &TmuxStatusBarSettings,
         workspace: Option<&str>,
-    ) -> Result<TmuxStatusFacts> {
+    ) -> Result<BoundStatus> {
         let id = pane.execution_target.as_str();
         let record = self.record_for(id, &pane.tmux_session_id).await;
         let name = self
@@ -249,27 +285,21 @@ impl SessionLifecycle {
             .context("Session display name is unavailable")?;
         let launch = record.as_ref().map(|record| &record.launch);
         #[cfg(feature = "codex-control")]
-        let metadata = if selected.0.contains(&TmuxStatusField::SessionName)
-            || selected.0.contains(&TmuxStatusField::PermissionMode)
-        {
-            match access.codex {
-                Some(codex) => {
-                    codex
-                        .status_terminal_metadata(id, &pane.tmux_session_id, &name, launch)
-                        .await
-                }
-                None => None,
-            }
-        } else {
-            None
+        let metadata = match access.codex {
+            Some(codex) => codex
+                .status_terminal_metadata(id, &pane.tmux_session_id, &name, launch)
+                .await,
+            None => None,
         };
         #[cfg(not(feature = "codex-control"))]
         let metadata: Option<(Option<String>, Option<String>)> = {
             let _ = access;
             None
         };
-        let (title, observed_permission) = metadata.unwrap_or_default();
-        Ok(collect_facts(
+        let (title, observed_permission) = metadata.as_ref()
+            .map(|(title, permission)| (title.as_deref(), permission.as_deref()))
+            .unwrap_or_default();
+        let facts = collect_facts(
             client,
             selected,
             &identity.session_id,
@@ -278,11 +308,22 @@ impl SessionLifecycle {
             launch,
             StatusContext {
                 workspace,
-                title: title.as_deref(),
-                observed_permission: observed_permission.as_deref(),
+                title,
+                observed_permission,
             },
         )
-        .await)
+        .await;
+        #[cfg(feature = "codex-control")]
+        let observed = match launch {
+            Some(spec) => matches!(spec.process, ProcessRestoreSpec::CodexAppServer { .. }
+                | ProcessRestoreSpec::CodexForwardedCli { .. }),
+            None => matches!(SessionKind::from_terminal_name(&name), Some((SessionKind::CodexPlane, _))),
+        }.then(|| ObservedStatus { name, launch: record.map(|r| r.launch), metadata });
+        Ok(BoundStatus {
+            facts,
+            #[cfg(feature = "codex-control")]
+            observed,
+        })
     }
 }
 

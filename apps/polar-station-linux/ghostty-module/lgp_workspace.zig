@@ -306,6 +306,11 @@ pub const Workspace = struct {
         var composers = self.composers.valueIterator();
         while (composers.next()) |composer| composer.*.refreshDictate();
     }
+    pub fn refreshPaneLabels(self: *Workspace) void {
+        var panels = self.composers.valueIterator();
+        while (panels.next()) |panel| panel.*.refreshPaneLabel();
+    }
+
     pub fn windowRemoved(self: *Workspace, window: *NativeWindow) void {
         // Executor retires Pane observers first; only then unmount its editor.
         while (true) {
@@ -334,7 +339,7 @@ pub const Workspace = struct {
         while (it.next()) |composer| composer.*.setSendMode(modified);
     }
     pub fn hooks(self: *Workspace) Hooks {
-        return .{ .context = self, .on_created = paneCreated, .on_retired = paneRetired, .on_selected = paneSelected, .on_activated = paneActivated, .on_deselected = paneDeselected, .on_non_input = nonInputSelected };
+        return .{ .context = self, .on_created = paneCreated, .on_retired = paneRetired, .on_selected = paneSelected, .on_activated = paneActivated, .on_deselected = paneDeselected, .on_seed_file = seedFile, .on_non_input = nonInputSelected };
     }
     pub fn disconnected(self: *Workspace, generation: u64) void {
         if (generation < self.generation) return;
@@ -421,7 +426,7 @@ pub const Workspace = struct {
         const window = self.app.as(gtk.Application).getActiveWindow() orelse return;
         const host = gobject.ext.cast(NativeWindow, window.as(gobject.Object)) orelse return;
         const composer = self.ensureWindow(host) catch return;
-        Composer.chooseClicked(composer.target, composer);
+        composer.presentChat(null);
     }
     fn paneDeselected(context: ?*anyopaque, host: *NativeWindow, pane: []const u8, target: []const u8, session: []const u8) void {
         const self: *Workspace = @ptrCast(@alignCast(context orelse return));
@@ -429,11 +434,20 @@ pub const Workspace = struct {
         composer.commitDraft();
         self.input(.{ .type="select_terminal", .window_id=composer.id, .pane_id=pane, .target_id=target, .session_id=session });
     }
+    fn seedFile(context: ?*anyopaque, host: *NativeWindow, pane: []const u8) void {
+        const self: *Workspace = @ptrCast(@alignCast(context orelse return));
+        const bar = self.ensureWindow(host) catch return;
+        const lease = field((bar.metadata orelse return).value, "generic_lease") orelse return;
+        self.input(.{ .type = "seed_file", .window_id = bar.id, .pane_id = pane, .lease = lease });
+    }
     fn nonInputSelected(context: ?*anyopaque, host: *NativeWindow, pane: []const u8) void {
         const self: *Workspace = @ptrCast(@alignCast(context orelse return));
         const composer = self.ensureWindow(host) catch return;
         composer.commitDraft();
-        self.input(.{ .type="select_non_input", .window_id=composer.id, .pane_id=pane });
+        if (@import("main.zig").filePane(host,pane)) |file| {
+            self.input(.{ .type="select_file", .window_id=composer.id, .pane_id=pane,
+                .mode=file.barMode(), .host=file.hostID(), .origin=if(file.historyActive()) file.origin() else null });
+        } else self.input(.{ .type="select_non_input", .window_id=composer.id, .pane_id=pane });
     }
     fn paneCreated(context: ?*anyopaque, pane: []const u8, window: []const u8, host: *NativeWindow, content: Content, display: *DisplaySurface) void {
         if (content.kind == .local_diagnostics or content.kind == .remote_hosts or content.kind == .settings_text or content.kind == .settings_pane) return;
@@ -669,7 +683,7 @@ pub const Workspace = struct {
             const id=string(effect,"window_id") orelse return;
             self.markComposerTarget(id,null);
             if (self.composers.get(id)) |composer| composer.clearSelection();
-        } else if (std.mem.eql(u8, kind, "targets") or std.mem.eql(u8, kind, "channels") or std.mem.eql(u8, kind, "threads")) {
+        } else if (std.mem.eql(u8, kind, "chat_picker_ready") or std.mem.eql(u8, kind, "targets") or std.mem.eql(u8, kind, "channels") or std.mem.eql(u8, kind, "threads")) {
             if (self.browser) |browser| browser.consume(effect);
             var it = self.composers.valueIterator();
             while (it.next()) |composer| if (composer.*.picker) |picker| picker.consume(effect);

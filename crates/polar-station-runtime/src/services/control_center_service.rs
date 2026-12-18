@@ -52,7 +52,7 @@ impl SessionFactCache {
 
 struct ConnectionDependencies {
     resources: Arc<super::resource_service::ResourceService>,
-    settings: polar_station_settings::SettingsRepository,
+    settings: polar_station_store_sqlite::SettingsRepository,
     gateway: Option<Arc<crate::polar_gateway::PolarGateway>>,
 }
 
@@ -127,7 +127,7 @@ impl ControlCenterService {
         self.remote_setups.serve(stream, setup_id, size, term, &self.targets, &self.ssh_connections).await
     }
 
-    pub fn attach_connection_dependencies(&self, resources: Arc<super::resource_service::ResourceService>, settings: polar_station_settings::SettingsRepository, gateway: Option<Arc<crate::polar_gateway::PolarGateway>>) {
+    pub fn attach_connection_dependencies(&self, resources: Arc<super::resource_service::ResourceService>, settings: polar_station_store_sqlite::SettingsRepository, gateway: Option<Arc<crate::polar_gateway::PolarGateway>>) {
         assert!(self.connection_dependencies.set(ConnectionDependencies { resources, settings, gateway }).is_ok());
     }
 
@@ -257,6 +257,21 @@ impl ControlCenterService {
                 let revision = *self.revisions.lock().await.get(&key).unwrap_or(&0);
                 return error_response(&request, revision, "ssh_private_client_required",
                     "Open Settings in the trusted Polar Station app to manage this private key.", None);
+            }
+            // Editor requests never use the durable SubmitIntent receipt path.
+            // Dispatch after validation and private-key authorization, without
+            // nesting both general dispatchers under the editor's own future.
+            if let ControlCenterCommandV1::SessionEditor { request: editor } = &request.command {
+                let key = (principal.to_owned(), request.frontend_session_id.clone());
+                let revision = *self.revisions.lock().await.entry(key).or_insert(0);
+                return match Box::pin(self.session_editor_as(principal, editor.clone())).await {
+                    Ok(result) => ControlCenterResponseEnvelopeV1 {
+                        protocol_version: PROTOCOL_VERSION, api: ControlCenterApiV1::ControlCenterV1,
+                        request_id: request.request_id, control_revision: revision,
+                        result: ControlCenterResultV1::SessionEditor { result },
+                    },
+                    Err(error) => error_response(&request, revision, &error.code, error.message, None),
+                };
             }
             if let ControlCenterCommandV1::SubmitIntent { intent: ControlCenterIntentV1::CreateAgentSession { session_ids, .. } } = &request.command {
                 if !session_ids.is_empty() {
@@ -537,13 +552,6 @@ impl ControlCenterService {
                 Err(_) => error_response(&request, revision, "host_transfer_failed", "Host transfer did not complete.", None),
             };
         }
-        if let ControlCenterCommandV1::SessionEditor { request: editor } = request.command.clone() {
-            return match self.session_editor(editor).await {
-                Ok(result) => ControlCenterResponseEnvelopeV1 { protocol_version: PROTOCOL_VERSION, api: ControlCenterApiV1::ControlCenterV1,
-                    request_id: request.request_id, control_revision: revision, result: ControlCenterResultV1::SessionEditor { result } },
-                Err(error) => error_response(&request, revision, &error.code, error.message, None),
-            };
-        }
         if let ControlCenterCommandV1::SubmitIntent { intent } = request.command.clone() {
             if request.expected_control_revision != Some(revision) && !(is_codex_resume(&request.command) && request.expected_control_revision.is_some_and(|value|value <= revision)) {
                 return error_response(
@@ -621,8 +629,7 @@ impl ControlCenterService {
                 _ => None,
             };
             if let (Some((endpoint,thread)),Some(service)) = (thread,self.codex.get()) {
-                let gate=service.connection_attempts.gate(super::codex_connections::ConnectionKey::Thread(endpoint.clone(),thread.clone())).await;
-                Some(tokio::time::timeout_at(attempt::deadline(),gate.lock_owned()).await.map_err(|_|control_error("session_attempt_timeout","Timed out waiting for another operation on this conversation."))?)
+                Some(service.thread_operation(endpoint, thread).await?)
             } else {None}
         };
         let codex_args=match &intent {
@@ -637,6 +644,15 @@ impl ControlCenterService {
             #[cfg(feature = "codex-control")]
             {
                 let service = self.codex.get().ok_or_else(||control_error("codex_unavailable","Codex control is unavailable."))?;
+                let remember = || {
+                    if *mode == AgentStartModeV1::New && !codex_options.fork {
+                        if let Some(provider)=codex_options.model_provider.as_deref() {
+                            if service.ledger.remember_profile(execution_target_id,provider,codex_options.profile_name.as_deref()).is_err() {
+                                tracing::warn!("Could not remember the Profile of the newly created Codex session");
+                            }
+                        }
+                    }
+                };
                 let start = super::codex_session::CodexTerminalStart {
                     thread_id: if *mode == AgentStartModeV1::Resume { session_id.clone() } else { None },
                     yolo: *yolo,
@@ -646,7 +662,7 @@ impl ControlCenterService {
                     let fact = service.create_terminal(execution_target_id.clone(), Some(endpoint_id.clone()),
                         if *mode == polar_station_protocol::AgentStartModeV1::New { Some(name.clone()) } else { None },
                         working_directory.clone(), None, start).await?;
-                    return self.commit_created(Some(fact)).await;
+                    let committed=self.commit_created(Some(fact)).await?; remember(); return Ok(committed);
                 }
                 if *open_local_cli { service.preflight_local_cli_plane(execution_target_id, endpoint_id).await?; }
                 let binding = service.open_agent_thread(execution_target_id, endpoint_id, name.clone(), working_directory.clone(),
@@ -655,8 +671,9 @@ impl ControlCenterService {
                     let plane = service.create_local_cli_plane(execution_target_id, endpoint_id, &binding).await.map_err(|mut failure| {
                         failure.resume = Some(AgentSessionResumeV1 { execution_target_id: execution_target_id.clone(), endpoint_id: endpoint_id.clone(), thread_id: binding.thread_id.clone() }); failure
                     })?;
-                    return self.commit_created(Some(plane)).await;
+                    let committed=self.commit_created(Some(plane)).await?; remember(); return Ok(committed);
                 }
+                remember();
                 self.schedule_projection_refresh("agent_thread_changed");
                 return Ok(None);
             }
@@ -670,8 +687,14 @@ impl ControlCenterService {
             #[cfg(feature = "codex-control")]
             {
                 let service=self.codex.get().ok_or_else(||control_error("codex_unavailable","Codex control is unavailable."))?;
-                let fact=service.create_terminal(target,endpoint,name,directory,source,super::codex_session::CodexTerminalStart { yolo, options, ..Default::default() }).await?;
-                return self.commit_created(Some(fact)).await;
+                let fact=service.create_terminal(target.clone(),endpoint,name,directory,source,super::codex_session::CodexTerminalStart { yolo, options:options.clone(), ..Default::default() }).await?;
+                let committed=self.commit_created(Some(fact)).await?;
+                if let Some(provider)=options.model_provider.as_deref() {
+                    if service.ledger.remember_profile(&target,provider,options.profile_name.as_deref()).is_err() {
+                        tracing::warn!("Could not remember Codex Profile");
+                    }
+                }
+                return Ok(committed);
             }
             #[cfg(not(feature = "codex-control"))]
             {
@@ -945,21 +968,21 @@ impl ControlCenterService {
             remote_session_discovery: snapshot.remote_discovery,
         });
         let mut session_groups = Vec::new();
+        let mut check_structure = false;
         for target in self.targets.descriptors() {
             let id = target.id.as_str();
             let count = library.rows.iter().filter(|row| row.identity.execution_target_id.as_str() == id).count();
-            let observed = self.lifecycle.observation_status(id).await;
+            let observed = self.lifecycle.target_presentation(id, count > 0).await;
             let ssh = self.ssh_connections.current_status_change(id);
             use crate::ssh_connection_manager::SshConnectionStatus;
-            let state = match (ssh.map(|s| s.status), observed) {
-                (Some(SshConnectionStatus::Offline), _) => SessionTargetStateV1::Offline,
-                (Some(SshConnectionStatus::Connecting | SshConnectionStatus::Recovering), _) => SessionTargetStateV1::Loading,
-                (_, Some((false, Some(polar_tmux_core::TmuxErrorKind::ExecutableMissing)))) => SessionTargetStateV1::MissingTmux,
-                (_, Some((false, _))) => SessionTargetStateV1::Failed,
-                (_, Some((true, _))) if count == 0 => SessionTargetStateV1::Empty,
-                (_, Some((true, _))) => SessionTargetStateV1::Ready,
-                (_, None) => SessionTargetStateV1::Loading,
+            let state = match ssh.map(|s| s.status) {
+                Some(SshConnectionStatus::Offline) => SessionTargetStateV1::Offline,
+                Some(SshConnectionStatus::Connecting | SshConnectionStatus::Recovering) => SessionTargetStateV1::Loading,
+                _ if target.id.is_local() && count == 0 && observed == SessionTargetStateV1::Empty
+                    && snapshot.local_discovery == SessionDiscoveryStatus::Loading => SessionTargetStateV1::Loading,
+                _ => observed,
             };
+            check_structure |= matches!(state, SessionTargetStateV1::Empty | SessionTargetStateV1::Ready);
             let stale = count > 0 && !matches!(state, SessionTargetStateV1::Ready | SessionTargetStateV1::Empty);
             let message = match state {
                 SessionTargetStateV1::Loading => Some("Loading Sessions…"),
@@ -1139,6 +1162,7 @@ impl ControlCenterService {
         ControlCenterProjectionV1 {
             terminal_aliases: Vec::new(),
             target_tools_inspection: true,
+            check_session_structure: check_structure,
             codex_endpoint_states,
             agent_sessions,
             schema_version: 1,

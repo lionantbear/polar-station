@@ -288,19 +288,17 @@ impl ConnectorService {
                 {
                     continue;
                 }
-                let sent = client
-                    .send_text_in_thread(
+                let sent = polar_connector_runtime::notify::deliver(client,&row.id,
                         TelegramOutboundMessage {
                             bot_name: name.into(),
                             chat_id: destination.chat_id,
                             text,
                         },
-                        topic,
-                        None,
+                        polar_connector_runtime::notify::TelegramTarget::Topic(topic),
                     )
                     .await;
                 let (status, id, error) = match sent {
-                    Ok(sent) => ("sent", Some(sent.message_id.to_string()), None),
+                    Ok(sent) => ("sent", sent.provider_message_id, None),
                     Err(e) => (definite_failure(&e), None, Some("topic_send_failed".into())),
                 };
                 self.ledger

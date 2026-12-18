@@ -1,7 +1,14 @@
 //! Resolve a stable terminal locally before a desktop starts using it.
 //! Catalog discovery alone never registers an external terminal.
-use super::pane_recovery::{check, running, shell};
+use super::pane_recovery::{check, running};
 use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Registration {
+    Observe,
+    StartCodex,
+    ResumeBoundShell,
+}
 
 impl SessionLifecycle {
     pub(super) async fn register_reference(
@@ -10,7 +17,7 @@ impl SessionLifecycle {
         target: &str,
         reference: &str,
         snapshot: &TargetObservation,
-        allow_start: bool,
+        mode: Registration,
     ) -> Result<Option<ManagedSessionRecord>> {
         if let Some(record) = self.record_for(target, reference).await {
             return Ok(Some(record));
@@ -46,6 +53,12 @@ impl SessionLifecycle {
         let prior = self.store.pending_codex(target, marker)?;
         #[cfg(not(feature = "codex-control"))]
         let prior: Option<(String, String, String)> = None;
+        // A name on a marked Shell alone does not authorize New / Resume
+        // to launch an agent there. Require the exact persisted association.
+        if mode == Registration::ResumeBoundShell && prior.is_none() {
+            return Err(check("Another Session uses this name").into());
+        }
+        let allow_start = mode == Registration::StartCodex;
         let launch = if let Some(session) = live {
             let expected = Self::binding_from_snapshot(snapshot, None, reference)?
                 .ok_or_else(|| check("The terminal identity changed"))?;
@@ -73,7 +86,8 @@ impl SessionLifecycle {
                         .verify_original(client, target, thread, prior.as_ref(), allow_start)
                         .await?;
                 }
-                None if prior.is_none() && !pane.dead && shell(&pane.current_command) => {}
+                // The unique marker and live binding identify a Shell even while it runs a program.
+                None if prior.is_none() && !pane.dead => {}
                 _ if prior.is_some() => {
                     return Err(check(
                         "The terminal no longer identifies its original Codex thread",
@@ -108,7 +122,7 @@ impl SessionLifecycle {
             process_completed: false,
         };
         let mut state = self.state.lock().await;
-        if let Some(existing) = state.sessions.iter().find(|r| r.id == id) {
+        if let Some(existing) = state.runtime.sessions.iter().find(|r| r.id == id) {
             anyhow::ensure!(
                 existing.execution_target_id == record.execution_target_id
                     && existing.launch.process == record.launch.process,
@@ -116,14 +130,14 @@ impl SessionLifecycle {
             );
             return Ok(Some(existing.clone()));
         }
-        let mut next = state.clone();
+        let mut next = state.runtime.clone();
         next.sessions.push(record.clone());
         self.commit_runtime(&mut state, next)?;
         Ok(Some(record))
     }
 
     #[cfg(feature = "codex-control")]
-    async fn verify_original(
+    pub(super) async fn verify_original(
         &self,
         client: &TmuxClient,
         target: &str,
@@ -188,7 +202,7 @@ impl SessionLifecycle {
     }
 
     #[cfg(not(feature = "codex-control"))]
-    async fn verify_original(
+    pub(super) async fn verify_original(
         &self,
         _: &TmuxClient,
         _: &str,
@@ -211,6 +225,7 @@ impl SessionLifecycle {
             .state
             .lock()
             .await
+            .runtime
             .sessions
             .iter()
             .map(|record| (record.execution_target_id.to_string(), record.reference()))
@@ -266,7 +281,7 @@ impl SessionLifecycle {
         );
         if reference.starts_with("station-session-") {
             return self
-                .register_reference(client, target, reference, snapshot, false)
+                .register_reference(client, target, reference, snapshot, Registration::Observe)
                 .await?
                 .context("The original Session could not be verified.");
         }
@@ -320,7 +335,7 @@ impl SessionLifecycle {
             .claim_shell_session(&binding, &pane, &record.id.to_string())
             .await?;
         self.save_session(record.clone()).await?;
-        self.publish_registered_terminal(&record, terminal.clone())
+        self.publish_registered_terminal(&record, terminal.clone(), None)
             .await;
         self.request_refresh(record.execution_target_id.clone());
         Ok(record)

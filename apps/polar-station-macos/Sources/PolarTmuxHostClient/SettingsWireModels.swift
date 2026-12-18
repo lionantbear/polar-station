@@ -218,7 +218,6 @@ public enum SettingsCommandV1: Encodable, Equatable, Sendable {
     case updateTmuxStatusBar([String], workspaceSessions: [PolarTmuxPaneContentBinding], workspaceName: String?, purpose: TmuxStatusPurposeEditV1?)
     case testSessionSummaryProvider(SessionSummarySettingsV1)
     case getCodexNotifyStatus(executionTargetID: String)
-    case configureCodexNotify(executionTargetID: String)
     enum CodingKeys: String, CodingKey {
         case kind, value, instruction
         case executionTargetID = "execution_target_id"
@@ -251,7 +250,6 @@ public enum SettingsCommandV1: Encodable, Equatable, Sendable {
             try c.encodeIfPresent(purpose, forKey: .tmuxPurpose)
         case .testSessionSummaryProvider(let value): try c.encode("test_session_summary_provider", forKey: .kind); try c.encode(value, forKey: .value)
         case .getCodexNotifyStatus(let target): try c.encode("get_codex_notify_status", forKey: .kind); try c.encode(target, forKey: .executionTargetID)
-        case .configureCodexNotify(let target): try c.encode("configure_codex_notify", forKey: .kind); try c.encode(target, forKey: .executionTargetID)
         }
     }
 }

@@ -463,7 +463,7 @@ public struct ResourcesRequestEnvelopeV1:
 }
 
 public enum ResourcesResultV1: Codable, Equatable, Sendable {
-    case fileBrowser(PolarTmuxJSONValue)
+    case fileBrowser(PolarTmuxJSONValue, transfersEnabled: Bool = false)
     case fileOpen(PolarTmuxJSONValue)
     case fileAccess(ResourceFileAccessV1)
     case projection(ResourcesControlProjectionV1)
@@ -476,6 +476,7 @@ public enum ResourcesResultV1: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case result
+        case transfersEnabled = "transfers_enabled"
         case type, projection, error, tail, access, resolution
     }
 
@@ -483,7 +484,10 @@ public enum ResourcesResultV1: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(String.self, forKey: .type) {
         case "file_browser":
-            self = try .fileBrowser(container.decode(PolarTmuxJSONValue.self, forKey: .result))
+            self = try .fileBrowser(
+                container.decode(PolarTmuxJSONValue.self, forKey: .result),
+                transfersEnabled: container.decodeIfPresent(Bool.self, forKey: .transfersEnabled) ?? false
+            )
         case "file_open":self = try .fileOpen(container.decode(PolarTmuxJSONValue.self,forKey:.resolution))
         case "file_access":self = try .fileAccess(container.decode(ResourceFileAccessV1.self,forKey:.access))
         case "projection":
@@ -527,7 +531,8 @@ public enum ResourcesResultV1: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case .fileBrowser(let result):
+        case .fileBrowser(let result, let enabled):
+            if enabled { try container.encode(true, forKey: .transfersEnabled) }
             try container.encode("file_browser", forKey: .type)
             try container.encode(result, forKey: .result)
         case .fileOpen(let resolution):try container.encode("file_open",forKey:.type);try container.encode(resolution,forKey:.resolution)

@@ -102,6 +102,7 @@ pub use polar_station_settings::{
     SettingsV1,
 };
 pub use resources::{
+    FileRoute,
     FileBrowserRequestV1, FileBrowserResultV1, ResourceLogEventV1, ResourceLogLevelV1, ResourceLogTailV1, ResourcesApiV1, ResourcesCommandV1,
     ResourcesRequestEnvelopeV1, ResourcesResponseEnvelopeV1, ResourcesResultV1,
     RESOURCES_API_VERSION, RESOURCE_LOG_MAX_BYTES, RESOURCE_LOG_MAX_EVENTS,

@@ -183,6 +183,7 @@ impl Engine {
         };
         entry.saved_samples = entry.saved_samples.max(record.saved_samples);
         entry.transcription_mode = Some(record.transcription_mode);
+        entry.editing_profile=record.editing_profile();
         entry.output_mode = Some(record.output_mode());
         if record.capture == polar_dictate::CaptureState::Recording {
             return effects;

@@ -273,7 +273,7 @@ impl VoiceStreamingTranscriptionProvider for CodexVoiceProvider {
         self.prepare_with_instructions(None).await
     }
     async fn prepare_with_instructions(&self, instructions: Option<String>) -> Result<(), VoiceError> {
-        let auth = match self.request_auth().await {
+        let auth = match self.auth.request_auth().await {
             Ok(auth) => auth,
             Err(error) => {
                 self.release_prepared().await;
@@ -305,7 +305,7 @@ impl VoiceStreamingTranscriptionProvider for CodexVoiceProvider {
         if format != VoiceStreamFormat::opus_16khz_mono() {
             return Err(VoiceError::InvalidStream);
         }
-        let auth = match self.request_auth().await {
+        let auth = match self.auth.request_auth().await {
             Ok(auth) => auth,
             Err(error) => {
                 self.release_prepared().await;
@@ -396,7 +396,7 @@ async fn run_streaming_session(
         loop {
             tokio::select! {
                 biased;
-                _ = super::wait_for_peer(&mut peer_state, false) => {
+                _ = super::media::wait_for_peer(&mut peer_state, false) => {
                     return Err(voice_failure("peer_media_terminal", VoiceError::AudioConnectionLost));
                 },
                 command = commands.recv(), if jitter.can_accept_packet() => match command {

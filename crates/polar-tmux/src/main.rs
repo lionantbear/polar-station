@@ -3,7 +3,6 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use polar_tmux_core::{TmuxAvailability, TmuxClient, TmuxTarget};
-use polar_station_protocol::is_canonical_tmux_socket_name;
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -16,9 +15,9 @@ use polar_station_host::{local_ipc, pane_host};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "polar-tmux",
+    name = "polar-station-host",
     version,
-    about = "Cross-platform tmux host and control CLI"
+    about = "Polar Station Host and control CLI"
 )]
 struct Cli {
     #[arg(long, global = true)]
@@ -74,6 +73,8 @@ enum Commands {
         command: channel_cli::CodexCommand,
     },
     Host {
+        #[arg(value_parser = ["start","stop","restart","status"])]
+        action: Option<String>,
         #[arg(long, default_value = "127.0.0.1:47820")]
         listen: SocketAddr,
         #[arg(long)]
@@ -243,8 +244,39 @@ async fn run_cli() -> Result<()> {
     tracing::info!(target: "polar_station_operation", component="Host", event="process_entry");
 
     let cli = Cli::parse();
-    if matches!(cli.command, Commands::Host { .. }) && (cli.ssh.is_some() || cli.wsl_distribution.is_some()) {
-        bail!("Host execution targets must come from --target-config; global --ssh/--wsl-distribution are one-shot CLI options");
+    if let Commands::Host {
+        action, listen, target_config, ipc_socket, runtime_data_root, advertise, parent_lease_stdin,
+    } = cli.command {
+        if cli.ssh.is_some() || cli.wsl_distribution.is_some() {
+            bail!("Host execution targets must come from --target-config; global --ssh/--wsl-distribution are one-shot CLI options");
+        }
+        if let Some(action) = action {
+            let service = polar_station_settings::host_lifetime::HostLifetime::local()?;
+            if action != "status" { service.control(&action)?; }
+            if service.managed()? {
+                println!("Running (PID {})", service.pid()?.map_or_else(|| "unknown".into(), |pid|pid.to_string()));
+            } else if service.paused()? { println!("Stopped until Start Host"); }
+            else { println!("Stopped"); }
+            return Ok(());
+        }
+        let execution = host_runtime::StationExecutionResources::with_local_tmux(
+            cli.tmux_executable, Duration::from_millis(cli.timeout_ms),
+            cli.socket_name, target_config.as_deref(),
+        )?;
+        return host_runtime::run_config(host_runtime::HostRuntimeConfig {
+            composition: host_runtime::HostRuntimeComposition::StandalonePolarStation,
+            execution,
+            companion_listen: listen,
+            ipc_socket,
+            runtime_data_root,
+            advertise,
+            parent_lease_stdin,
+        }).await;
+    }
+    // Old user-owned config.toml files may still invoke this command.
+    // Acknowledge it without interpreting the payload or touching tmux.
+    if matches!(cli.command, Commands::CodexNotify { .. }) {
+        return Ok(());
     }
     let client = make_client(&cli).await?;
     match cli.command {
@@ -260,32 +292,7 @@ async fn run_cli() -> Result<()> {
         Commands::Telegram { command } => channel_cli::telegram(command).await,
         #[cfg(unix)]
         Commands::Codex { command } => channel_cli::codex(command).await,
-        Commands::Host {
-            listen,
-            target_config,
-            ipc_socket,
-            runtime_data_root,
-            advertise,
-            parent_lease_stdin,
-        } => {
-            if cli
-                .socket_name
-                .as_deref()
-                .is_some_and(|name| !is_canonical_tmux_socket_name(name))
-            {
-                bail!("Host mode tmux socket names must match [A-Za-z0-9][A-Za-z0-9._-]{{0,95}}");
-            }
-            host_runtime::run(
-                client,
-                listen,
-                target_config.as_deref(),
-                ipc_socket,
-                runtime_data_root,
-                advertise,
-                parent_lease_stdin,
-            )
-            .await
-        }
+        Commands::Host { .. } => unreachable!("Host startup precedes the direct CLI"),
         #[cfg(unix)]
         Commands::ToolSetupTerminal { host_socket, setup_id } => {
             let code = pane_host::run_tool_setup_terminal(&host_socket, setup_id).await?;
@@ -452,10 +459,7 @@ async fn run_cli() -> Result<()> {
             std::io::stdout().write_all(&output)?;
             Ok(())
         }
-        Commands::CodexNotify { payload } => {
-            let _ = polar_station_host::record_codex_notify(&payload);
-            Ok(())
-        }
+        Commands::CodexNotify { .. } => Ok(()),
         Commands::SftpChannel {
             target_id,
             generation,

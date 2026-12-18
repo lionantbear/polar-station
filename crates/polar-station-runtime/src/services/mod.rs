@@ -14,6 +14,8 @@ mod codex_endpoint;
 #[cfg(feature = "codex-control")]
 mod codex_run_catalog;
 #[cfg(feature = "codex-control")]
+mod codex_run_profile;
+#[cfg(feature = "codex-control")]
 mod codex_connections;
 #[cfg(feature = "codex-control")]
 mod codex_file_references;
@@ -23,7 +25,8 @@ mod codex_startup;
 pub mod codex_imessage_runtime;
 #[cfg(feature = "codex-control")]
 mod codex_imessage_setup;
-pub mod codex_monitor;
+#[cfg(feature = "codex-control")]
+mod codex_history_upgrade;
 #[cfg(feature = "codex-control")]
 mod codex_conversation;
 #[cfg(feature = "codex-control")]

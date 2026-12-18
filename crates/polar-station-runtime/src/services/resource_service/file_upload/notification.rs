@@ -83,6 +83,22 @@ async fn deliver(
         return Ok(());
     }
     let mut saved = confirmation(&record)?;
+    if let Some(reference) = source.history.as_ref().and_then(|m|m.route.as_ref()).and_then(|r|r.terminal.as_ref()) {
+        // A terminal has no receipt ledger. Never replay an uncertain write.
+        if !matches!(action, Action::Initial) || record.notification.as_deref()!=Some("pending") {
+            return Ok(());
+        }
+        let serialized=record.confirmation.as_deref().ok_or(UNAVAILABLE)?;
+        let text=saved.notification.as_deref().ok_or(UNAVAILABLE)?;
+        let network=control.network.as_ref().ok_or(UNAVAILABLE)?;
+        let lifecycle=control.lifecycle.get().ok_or(UNAVAILABLE)?;
+        let target=network.targets.get(&reference.target_id).ok_or(UNAVAILABLE)?;
+        if !store.claim_terminal_notification(id,serialized).map_err(|_|UNAVAILABLE)? {return Ok(())}
+        if lifecycle.send_bound_text(&network.targets,&target,&network.ssh,reference,text,true).await.is_ok(){
+            store.notification(id,serialized,"accepted").map_err(|_|UNAVAILABLE)?;
+        }
+        return Ok(());
+    }
     let (Some(session), Some(text)) = (source.session.as_ref(), saved.notification.as_deref())
     else {
         return Ok(());
@@ -127,7 +143,7 @@ async fn deliver(
                 })
                 .await
             {
-                Ok(None | Some(Status::Received)) if status == Some("pending") => {
+                Ok(None | Some(Status::Received)) if status == Some("pending") && source.history.is_none() => {
                     delivery.send(text).await
                 }
                 Ok(receipt) => receipt,

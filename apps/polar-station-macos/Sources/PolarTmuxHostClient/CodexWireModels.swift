@@ -225,6 +225,8 @@ public struct CodexRequestEnvelopeV1: Encodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case protocolVersion = "protocol_version", api, requestID = "request_id", ownerHostID = "owner_host_id", command }
 }
 public struct CodexHistoryDetailV1: Codable, Equatable, Sendable {
+    public let upgrade: String?
+    public let upgrade_revision: String?
     public let thread: CodexHistoryThreadV1
     public let turn_id: String?
     public let turn_status: String?
@@ -232,6 +234,7 @@ public struct CodexHistoryDetailV1: Codable, Equatable, Sendable {
     public let assistant_text: String?
 }
 public struct CodexHistoryThreadV1: Codable, Equatable, Sendable, Identifiable {
+    public let history_mode: String?
     public let model_provider: String?
     public let model: String?
     public let reasoning_effort: String?

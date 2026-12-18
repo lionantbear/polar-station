@@ -28,7 +28,7 @@ while :; do
             case "${fingerprint%% *}" in
                 "$1")
                     case "${trimmed%%[[:space:]]*}" in
-                        ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) continue ;;
+                        ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com|sk-ecdsa-sha2-nistp384@openssh.com) continue ;;
                         *) unsafe ;;
                     esac
                     ;;

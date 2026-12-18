@@ -8,19 +8,16 @@
     import SwiftUI
     import UserNotifications
 
+    // AppKit retargets native tab menu items to the clicked window on reuse.
+    extension TerminalWindow {
+        @objc func stationTabCommand(_ sender: NSMenuItem) {
+            guard let controller = windowController as? TerminalController else { return }
+            PolarStationRuntime.shared.runTabCommand(sender, controller: controller)
+        }
+    }
+
     @objc(PolarStationApplication)
     final class PolarStationApplication: NSApplication {
-        override func nextEvent(
-            matching mask: NSEvent.EventTypeMask,
-            until expiration: Date?,
-            inMode mode: RunLoop.Mode,
-            dequeue: Bool
-        ) -> NSEvent? {
-            let event = super.nextEvent(matching: mask, until: expiration, inMode: mode, dequeue: dequeue)
-            if dequeue, let event { NativeFoldedTabDrag.didDequeue(event) }
-            return event
-        }
-
         override func restoreWindow(
             withIdentifier identifier: NSUserInterfaceItemIdentifier,
             state: NSCoder,
@@ -134,7 +131,7 @@
             return kept
         }
 
-        func preview(_ hit: ColumbusHit, terminal: SessionRowProjectionV1.Identity?,
+        func preview(_ hit: ColumbusHit, terminal: SessionRowProjectionV1.Identity?, alreadyPlaced: Bool,
                      resume: @escaping @MainActor () async throws -> SessionRowProjectionV1.Identity) {
             if previewed == hit.id { closePreview(); return }
             cancelPreviewRequest()
@@ -155,7 +152,9 @@
                 }, true, finished)
             }
             if let terminal { mount(terminal); return }
-            do { try executor.checkColumbusResumeCapacity(tabID: tabID) } catch { finished(error); return }
+            if !alreadyPlaced {
+                do { try executor.checkColumbusResumeCapacity(tabID: tabID) } catch { finished(error); return }
+            }
             previewStatus = "Resuming Session…"
             previewTask = Task { @MainActor in
                 do {
@@ -252,6 +251,7 @@
         let handlePresentationAction:
             @MainActor (ControlCenterPresentationAction) -> Void
         let dispatchIntent: @MainActor (ControlCenterIntentV1) -> Void
+        let newChat: () -> Void
         let navigateToSessionPane: @MainActor (String) -> Void
         let performLocalWorkspaceOperation:
             @MainActor (ControlCenterIntentOperationV1) -> Void
@@ -267,8 +267,7 @@
                             presentation: presentation.body,
                             backendAvailability: model.backendAvailability,
                             liveSessions: Array(model.sessionRuntime.values),
-                            inboxMessages: model.inboxPage.messages,
-                            inboxOverview: model.inboxPage.overview,
+                            inboxMessages: model.inboxMessages,
                             inboxLoading: model.isInboxLoading,
                             inboxError: model.inboxError,
                             submitInboxReply: model.replyToInboxMessage,
@@ -281,12 +280,13 @@
                             navigateToSessionPane: navigateToSessionPane,
                             submitSSHTarget: model.submitSSHTarget,
                             applicationShortcuts: applicationShortcuts,
+                            newChat: newChat,
                             requestCodex: model.requestCodex,
                             searchColumbus: model.searchColumbus,
                             columbusActions: .init(previewed: windowContext.previewed, previewStatus: windowContext.previewStatus, location: { hit in
                                 let agent = projection.agentSessions.first { $0.owner_host_id == hit.source.owner &&
                                     $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread }
-                                guard let terminals = agent?.terminals, !terminals.isEmpty else { return "History" }
+                                guard let terminals = agent?.live_terminals, !terminals.isEmpty else { return "History" }
                                 let tab = windowContext.layout?.tabs.firstIndex { tab in
                                     tab.panes.contains { pane in terminals.contains {
                                         $0.executionTargetID == pane.executionTargetID && $0.tmuxSessionID == pane.tmuxSessionID
@@ -298,10 +298,13 @@
                                 let agent = projection.agentSessions.first { $0.owner_host_id == hit.source.owner &&
                                     $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread }
                                 let current = windowContext.layout?.tabs.first { $0.tabID == windowContext.layout?.selectedTabID }
-                                let terminal = agent?.terminals?.first { id in current?.panes.contains {
-                                    $0.executionTargetID == id.executionTargetID && $0.tmuxSessionID == id.tmuxSessionID
-                                } == true } ?? agent?.terminals?.first
-                                windowContext.preview(hit, terminal: terminal) {
+                                func placed(_ id: SessionRowProjectionV1.Identity) -> Bool {
+                                    current?.panes.contains {
+                                        $0.executionTargetID == id.executionTargetID && $0.tmuxSessionID == id.tmuxSessionID
+                                    } == true
+                                }
+                                let terminal = agent?.live_terminals?.first(where: placed) ?? agent?.live_terminals?.first
+                                windowContext.preview(hit, terminal: terminal, alreadyPlaced: agent?.terminals?.contains(where: placed) == true) {
                                     let result = try await model.columbusResult(.init(open: [hit.source]))
                                     guard let opened = result.sessions?.first, opened.source == hit.source,
                                           let identity = opened.terminal else {
@@ -319,7 +322,7 @@
                                 guard let layout = windowContext.layout else { throw CocoaError(.featureUnsupported) }
                                 if !batch, let hit = rows.first, let ids = projection.agentSessions.first(where: {
                                     $0.owner_host_id == hit.source.owner && $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread
-                                })?.terminals {
+                                })?.live_terminals {
                                     let tabs = layout.tabs.sorted { $0.tabID == layout.selectedTabID && $1.tabID != layout.selectedTabID }
                                     if let pane = tabs.flatMap(\.panes).first(where: { pane in ids.contains { $0.executionTargetID == pane.executionTargetID && $0.tmuxSessionID == pane.tmuxSessionID } }) {
                                         windowContext.closeColumbus()
@@ -330,7 +333,7 @@
                                 }
                                 if !batch, let hit = rows.first,
                                    let agent = projection.agentSessions.first(where: { $0.owner_host_id == hit.source.owner && $0.endpoint_id == hit.source.endpoint && $0.thread_id == hit.source.thread }),
-                                   let location = agent.terminals?.compactMap({ layout.otherOpenSessionLocations[$0]?.first }).first {
+                                   let location = agent.live_terminals?.compactMap({ layout.otherOpenSessionLocations[$0]?.first }).first {
                                     windowContext.closeColumbus()
                                     handlePresentationAction(.showCompactLayout)
                                     navigateToSessionPane(location.paneID)
@@ -629,6 +632,8 @@
         private func context(workspaceID: String) -> PolarStationWindowContext? {
             allWindows.first { $0.executor.initialControllerIsAttached && $0.executor.workspaceID == workspaceID }
         }
+        func reconnectLocalHost() { model.retryBackend() }
+
         func openBackendSettings() {
             backendWindow.capture = { [weak self] in
                 guard let catalog = self?.primaryWindow.executor.managementCatalog else { throw PolarStationNativeExecutorError.workspaceUnavailable }
@@ -968,8 +973,22 @@
                 ghostty: ghostty
             )
             model.prepareForPresentation()
+            if ProcessInfo.processInfo.environment["POLAR_TMUX_IPC_SOCKET"] != nil {
+                // Isolated app instances keep their own exact-child lease.
+                if !startHost() { scheduleHostRestart() }
+            } else if polar_station_desktop_lease() {
+                let bundle = Bundle.main.bundleURL
+                Task { [weak self] in
+                    do {
+                        try await Task.detached { try Self.wakeHostService(bundle) }.value
+                    } catch {
+                        self?.model.hostStartupFailed(error)
+                    }
+                }
+            } else {
+                model.hostStartupFailed(PolarTmuxLocalIPCError.connectionFailed("Unable to open the desktop lease."))
+            }
             model.startHostConnection()
-            if !startHost() { scheduleHostRestart() }
         }
 
         func stop() {
@@ -1135,12 +1154,11 @@
 
         private func presentInbox(messageID: String, in context: PolarStationWindowContext) {
             presentControlCenter(in: context) {
-                if context.presentation.body.inboxVisible {
-                    model.loadInbox()
-                } else {
+                if !context.presentation.body.inboxVisible {
                     handlePresentationAction(.selectTab(.inbox), in: context)
                 }
                 context.presentation.focusInboxMessage(messageID)
+                model.loadInboxMessage(messageID)
             }
         }
 
@@ -1300,7 +1318,7 @@
 
         @objc private func toggleFileBrowser(_ sender: Any?) {
             let context = (sender as? NSMenuItem)?.representedObject as? PolarStationWindowContext ?? activeWindow
-            context.executor.toggleFileBrowser { [weak self] in self?.model.presentLocalError($0) }
+            context.executor.toggleFileBrowser(location: lgpWorkspace.browserLocation(context.executor.workspaceID), seed: lgpWorkspace.browserSeed(context.executor.workspaceID)) { [weak self] in self?.model.presentLocalError($0) }
         }
 
         @objc private func showResourcesFromMenu(_: Any?) {
@@ -1311,7 +1329,27 @@
             requestAuxiliaryPresentation(.iphone)
         }
 
-        @objc private func showSettingsFromMenu(_: Any?) { openSettingsRoute(.init(page:"home")) }
+        private var hostControlsWindow: NSWindow?
+        @objc private func showHostFromMenu(_: Any?) {
+            if let window = hostControlsWindow, window.isVisible {
+                window.makeKeyAndOrderFront(nil)
+                return
+            }
+            let controls = StationHostPreferences(socket: PolarTmuxSocketPath.resolve(), model: model)
+            let window = NSWindow(contentViewController: NSHostingController(rootView: controls))
+            window.title = "Polar Station Host"
+            window.isReleasedWhenClosed = false
+            window.styleMask = [.titled, .closable, .resizable]
+            window.setContentSize(NSSize(width: 430, height: 620))
+            window.center()
+            hostControlsWindow = window
+            window.makeKeyAndOrderFront(nil)
+        }
+
+        @objc private func showSettingsFromMenu(_: Any?) {
+            guard case .ready = model.backendAvailability else { return showHostFromMenu(nil) }
+            openSettingsRoute(.init(page:"home"))
+        }
 
         @objc private func quitFromMenu(_: Any?) {
             NSApp.terminate(nil)
@@ -1339,6 +1377,8 @@
             attachWhenPresented(controller)
             guard let context = context(for: window) else { return }
             lastActiveWindow = context
+            if context.activeContainer?.isPolarStationPaneVisible == true,
+               context.presentation.body.sessionsVisible { model.sessionsBecameVisible() }
             refreshWindowLayouts()
             recordNativeTabSelection(controller, in: context)
         }
@@ -1363,6 +1403,64 @@
             return true
         }
 
+        private final class TabCommand {
+            weak var controller: TerminalController?
+            let id: String
+            let action: String
+            init(_ controller: TerminalController, _ id: String, _ action: String) {
+                self.controller = controller
+                self.id = id
+                self.action = action
+            }
+        }
+
+        func configureStationTabMenu(_ menu: NSMenu, controller: TerminalController, appendModifiers: () -> Void) -> Bool {
+            guard let window = controller.window, let context = context(for: window) else { return false }
+            // Ghostty finds the clicked window through AppKit's performClose: on
+            // every opening. Keep the native selectors available on menu reuse.
+            menu.autoenablesItems = false
+            for item in menu.items {
+                if item.representedObject is TabCommand || item.isSeparatorItem {
+                    menu.removeItem(item)
+                } else {
+                    item.isHidden = true
+                }
+            }
+            appendModifiers()
+            guard let id = context.executor.nativeTabID(controller),
+                  let layout = context.executor.layoutView(), let tab = layout.tab(id) else { return true }
+            func add(_ title: String, _ action: String, enabled: Bool? = nil) {
+                let item = menu.addItem(withTitle: title, action: #selector(TerminalWindow.stationTabCommand(_:)), keyEquivalent: "")
+                item.representedObject = TabCommand(controller, id, action)
+                item.target = window
+                item.isEnabled = enabled ?? managedNativeActionEnabled(action, controller: controller) ?? false
+            }
+            menu.addItem(.separator())
+            add(tab.folded ? "Unfold Tab" : "Fold Tab", tab.folded ? "restore" : "fold",
+                enabled: tab.folded || layout.tabs.contains { !$0.folded && $0.tabID != id })
+            add("Move to Workspace…", "move_tab")
+            menu.addItem(.separator())
+            add("Close Tab", "close_tab")
+            return true
+        }
+
+        fileprivate func runTabCommand(_ sender: NSMenuItem, controller: TerminalController) {
+            guard let command = sender.representedObject as? TabCommand, command.controller === controller,
+                  let window = controller.window, let context = context(for: window),
+                  !quitRequested, !context.executor.isMutatingNativeTabs,
+                  context.executor.nativeTabID(controller) == command.id,
+                  let layout = context.executor.layoutView(), let tab = layout.tab(command.id) else { return }
+            switch command.action {
+            case "restore", "fold":
+                guard tab.folded == (command.action == "restore"),
+                      tab.folded || layout.tabs.contains(where: { !$0.folded && $0.tabID != command.id }) else { return }
+                performLocalWorkspaceOperation(.nativeTabGroup(tab.folded ? .restore : .fold, tabID: command.id), in: context)
+            default:
+                guard managedNativeActionEnabled(command.action, controller: controller) == true else { return }
+                nativeAction(command.action, controller: controller)
+            }
+        }
+
         /// Resolved Ghostty actions enter here regardless of their physical shortcut.
         @discardableResult
         func nativeAction(_ action: String, controller: BaseTerminalController, title: String? = nil) -> Bool {
@@ -1379,31 +1477,16 @@
                 guard let tabID else { return true }
                 if action == "move_tab" {
                     presentTabDestination(tabID, in: context, window: window)
-                } else if action == "rename_tab", title == nil {
-                    let alert = NSAlert()
-                    alert.messageText = "Rename Tab"
-                    alert.informativeText = "Enter a non-empty Tab name."
-                    let field = NSTextField(string: controller.titleOverride ?? window.title)
-                    field.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
-                    alert.accessoryView = field
-                    alert.addButton(withTitle: "Rename"); alert.addButton(withTitle: "Cancel")
-                    alert.window.initialFirstResponder = field
-                    alert.beginSheetModal(for: window) { [weak self, weak context] result in
-                        guard result == .alertFirstButtonReturn, let self, let context else { return }
-                        self.queueNativeAction("rename_tab", tabID: tabID, title: field.stringValue, in: context)
-                    }
                 } else {
                     queueNativeAction(action, tabID: tabID, title: title, in: context)
                 }
             } catch { model.presentLocalError(error) }
             return true // Disabled and failed managed actions must never fall through.
         }
-        @discardableResult
         private func presentTabDestination(
-            _ tabID: String, in context: PolarStationWindowContext, window: NSWindow,
-            dismissed: ((Bool) -> Void)? = nil
-        ) -> Bool {
-            guard window.attachedSheet == nil else { return false }
+            _ tabID: String, in context: PolarStationWindowContext, window: NSWindow
+        ) {
+            guard window.attachedSheet == nil else { return }
             let sourceID = context.executor.workspaceID
             let choices = context.executor.tabMoveDestinations
             let alert = NSAlert()
@@ -1420,11 +1503,7 @@
             alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
             alert.beginSheetModal(for: window) { [weak self, weak context] response in
                 guard response == .alertFirstButtonReturn, let self, let context,
-                      context.executor.workspaceID == sourceID else {
-                    dismissed?(false)
-                    return
-                }
-                dismissed?(true)
+                      context.executor.workspaceID == sourceID else { return }
                 let target = picker.indexOfSelectedItem < choices.count ? choices[picker.indexOfSelectedItem].id : nil
                 context.executor.enqueueWork({ [self, context] in
                     let id = try await context.executor.moveNativeTab(tabID, to: target, newWorkspaceName: name.stringValue)
@@ -1441,7 +1520,6 @@
                     }
                 }, true) { _ in }
             }
-            return true
         }
 
         private func showTabMoveRecoveryFailure(on source: NSWindow) {
@@ -1459,7 +1537,9 @@
         private func queueNativeAction(_ action: String, tabID: String, title: String?, in context: PolarStationWindowContext) {
             context.executor.enqueueWork({ [executor = context.executor] in
                 try await executor.performNativeAction(action, tabID: tabID, title: title)
-            }, true, tabID: tabID) { _ in }
+            }, true, tabID: tabID) { [weak self] error in
+                if let error { self?.model.presentLocalError(error) }
+            }
         }
         func managedMenuValidation(_ item: NSMenuItem, controller: BaseTerminalController) -> Bool? {
             guard let selector = item.action else { return nil }
@@ -1741,22 +1821,6 @@
                 guard let self, let context else { return }
                 self.performLocalWorkspaceOperation(operation, in: context)
             }
-            executor.nativeSelectionRequested = { [weak self, weak context] controller in
-                guard let self, let context else { return }
-                self.recordNativeTabSelection(controller, in: context)
-            }
-            executor.requestTabMove = { [weak self, weak context] controller, parent, dismissed in
-                guard let self, let context, !self.quitRequested,
-                      let tabID = context.executor.nativeTabID(controller) else { return false }
-                do {
-                    let decision = try context.executor.nativeActionDecision("move_tab", tabID: tabID)
-                    guard decision.effect != "unhandled" else { return false }
-                    return self.presentTabDestination(tabID, in: context, window: parent, dismissed: dismissed)
-                } catch {
-                    self.model.presentLocalError(error)
-                    return false
-                }
-            }
             executor.tabMoveRecoveryFailed = { [weak self] source in
                 self?.showTabMoveRecoveryFailure(on: source)
             }
@@ -1791,7 +1855,10 @@
                     return
                 }
                 if let self, content.kind == .fileBrowser {
-                    display.mountNativeContent(NSHostingView(rootView: FileBrowserPane(location: content.location, request: self.model.requestFileBrowser)))
+                    let bar = FileHistoryBar()
+                    self.lgpWorkspace.registerHistory(bar, pane: id)
+                    let browser = FileBrowserPane(location: content.location, bar: bar, request: self.model.requestFileBrowser)
+                    display.mountNativeContent(NSHostingView(rootView: browser))
                     context?.executor.reconcileInputSelection()
                     return
                 }
@@ -1823,6 +1890,9 @@
             executor.displayActivated = { [weak self] id in
                 if let self,id == self.settingsTextPaneID {self.settingsTextBuffer.focus()}
                 else {self?.lgpWorkspace.activateComposer(id)}
+            }
+            executor.inputPanePressed = { [weak executor] window, id in
+                executor?.selectInputPane(id, in: window)
             }
             executor.displaySelected = { [weak self] id in
                 if let self,id == self.settingsTextPaneID {self.settingsTextBuffer.focus()}
@@ -1894,6 +1964,7 @@
                 self?.context(for: window)?.executor.terminalSelection(paneID: pane, window: window)
             }
             lgpWorkspace.retryHost = { [weak self] in self?.model.retryBackend() }
+            lgpWorkspace.attachmentRequest = model.requestFileBrowser
             lgpWorkspace.sendSession = { [weak self] data in
                 guard let self else {throw PolarTmuxLocalIPCError.connectionClosed}
                 try await self.model.sendStationSession(data)
@@ -1901,6 +1972,12 @@
             lgpWorkspace.sendFrame = { [weak self] data in
                 guard let self else { throw PolarTmuxLocalIPCError.connectionClosed }
                 try await self.model.sendExtensionFrame(data)
+            }
+            lgpWorkspace.paneChoices = { [weak self] window in
+                self?.context(for: window)?.executor.bottomBarPanes(self?.model.projection) ?? []
+            }
+            lgpWorkspace.selectChoice = { [weak self] window, choice, completion in
+                self?.context(for: window)?.executor.chooseBottomPane(choice, in:window, completion:completion)
             }
             lgpWorkspace.workspaceIDForWindow = { [weak self] window in self?.context(for: window)?.executor.workspaceID }
             lgpWorkspace.ensureTerminalVisible = { [weak self] workspaceID, paneID, target in
@@ -1924,6 +2001,9 @@
             }
             model.setIntentSink { [weak self] intent in
                 self?.handlePlatformIntent(intent)
+            }
+            model.openNoticeIDs = { [weak self] in
+                Set(self?.allWindows.compactMap { $0.presentation.body.focusedInboxMessageID } ?? [])
             }
             model.inboxOriginSource = { [weak self] key in self?.allWindows.flatMap { $0.executor.inboxOrigins(for: key) } ?? [] }
             model.visibleLayoutWorkspaces = { [weak self] in
@@ -1953,6 +2033,7 @@
                 for context in allWindows {
                     context.executor.refreshNumberBadges()
                 }
+                lgpWorkspace.refreshPaneLabels()
                 refreshWindowLayouts()
                 scheduleStartupFullscreenIfReady()
                 releasePendingAuxiliaryPresentationIfReady()
@@ -2138,6 +2219,9 @@
             _ action: PolarStationShortcutAction
         ) -> Bool {
             switch action {
+            case .newChat:
+                openLgpConversation(nil)
+                return true
             case .openFileBrowser:
                 toggleFileBrowser(nil)
                 return true
@@ -2500,6 +2584,9 @@
                     dispatchIntent: { [weak self] intent in
                         self?.dispatchControlCenterIntent(intent, in: context)
                     },
+                    newChat: { [weak self, weak context] in
+                        self?.lgpWorkspace.showBrowser(relativeTo: context?.paneHost?.window)
+                    },
                     navigateToSessionPane: { [weak self, weak context] paneID in
                         guard let context else { return }
                         self?.navigateToSessionPane(paneID, from: context)
@@ -2529,12 +2616,13 @@
             let window = context.activeContainer?.window
             let available = window?.styleMask.contains(.fullScreen) == true || window?.isZoomed == true
                 ? window?.contentView?.bounds.width : window?.screen?.visibleFrame.width
+            let wasVisible = presentation.body.sessionsVisible
             guard presentation.send(action, availableWidth: available ?? .greatestFiniteMagnitude) else {
                 model.presentLocalError(NSError(domain: "PolarStation", code: 1, userInfo: [NSLocalizedDescriptionKey: "There is not enough room for another panel. Close a panel or enlarge the window."]))
                 return
             }
-            if case .selectTab(.inbox) = action {
-                model.loadInbox()
+            if !wasVisible && presentation.body.sessionsVisible {
+                model.sessionsBecameVisible()
             }
             let shouldPersist: Bool
             switch action {
@@ -2629,9 +2717,9 @@
                 applicationMenu.insertItem(item, at: min(2, applicationMenu.items.count))
             }
             if let menu = NSApp.mainMenu?.items.first?.submenu,
-               !menu.items.contains(where: { $0.action == #selector(openLgpConversation(_:)) }) {
-                let item = NSMenuItem(title: "Open Polar Conversation…", action: #selector(openLgpConversation(_:)), keyEquivalent: "l")
-                item.keyEquivalentModifierMask = [.command, .shift]; item.target = self
+               !menu.items.contains(where: { $0.action == #selector(showHostFromMenu(_:)) }) {
+                let item = NSMenuItem(title: "Polar Station Host…", action: #selector(showHostFromMenu(_:)), keyEquivalent: "")
+                item.target = self
                 menu.insertItem(item, at: min(3, menu.items.count))
             }
             let status = NSStatusBar.system.statusItem(
@@ -2672,12 +2760,147 @@
             status.isVisible = true
         }
 
+        private nonisolated static func hostArguments(_ support: URL) -> [String] {
+            [
+                "host", "--listen", "127.0.0.1:47820",
+                "--runtime-data-root", support.appendingPathComponent("runtime").path,
+                "--target-config", support.appendingPathComponent("targets.json").path,
+            ]
+        }
+
+        private nonisolated static func hostBundle(_ desktop: URL) -> URL {
+            desktop.appendingPathComponent("Contents/Helpers/Polar Station Host.app")
+        }
+
+        private nonisolated static func wakeHostService(_ bundle: URL) throws {
+            let label = "com.polarealm.polar-station.host"
+            let domain = "gui/\(getuid())"
+            let job = domain + "/" + label
+            let fm = FileManager.default
+            let home = fm.homeDirectoryForCurrentUser
+            let agents = home.appendingPathComponent("Library/LaunchAgents")
+            let file = agents.appendingPathComponent(label + ".plist")
+            let support = home.appendingPathComponent("Library/Application Support/Polar Station")
+            let source = hostBundle(bundle)
+            let installed = home.appendingPathComponent("Applications/Polar Station Host.app")
+            let executable = "Contents/MacOS/polar-station-host"
+            let host = installed.appendingPathComponent(executable)
+            let terminfo = bundle.appendingPathComponent("Contents/Resources/terminfo")
+            let failure = PolarTmuxLocalIPCError.connectionFailed("Could not register Polar Station Host. Check Login Items and the installed app.")
+            for dir in [support, agents, installed.deletingLastPathComponent()] {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let lock = open(support.appendingPathComponent("service.lock").path, O_CREAT | O_RDWR, 0o600)
+            guard lock >= 0 else { throw failure }
+            defer { close(lock) }
+            guard flock(lock, LOCK_EX) == 0 else { throw failure }
+            let paused = fm.fileExists(atPath: support.appendingPathComponent("manually-stopped").path)
+            func launch(_ args: [String]) throws -> Bool {
+                let command = Process()
+                command.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                command.arguments = args
+                command.standardOutput = FileHandle.nullDevice
+                command.standardError = FileHandle.nullDevice
+                try command.run()
+                command.waitUntilExit()
+                return command.terminationStatus == 0
+            }
+            func signature(_ url: URL, verify: Bool = false) throws -> [String:String] {
+                let command = Process()
+                command.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+                command.arguments = verify ? ["--verify", "--strict", "--deep", url.path] : ["-dvvv", url.path]
+                let pipe = Pipe()
+                command.standardError = pipe
+                try command.run()
+                let bytes = pipe.fileHandleForReading.readDataToEndOfFile()
+                command.waitUntilExit()
+                guard command.terminationStatus == 0 else { throw failure }
+                var values = [String:String]()
+                for line in String(decoding: bytes, as: UTF8.self).split(separator: "\n") {
+                    let fields = line.split(separator: "=", maxSplits: 1)
+                    if fields.count == 2 { values[String(fields[0])] = String(fields[1]) }
+                }
+                return values
+            }
+            guard fm.isExecutableFile(atPath: source.appendingPathComponent(executable).path),
+                  fm.fileExists(atPath: terminfo.path),
+                  Bundle(url: source)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ==
+                    Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+            else { throw PolarTmuxLocalIPCError.connectionFailed("Polar Station Host is missing or has a different version.") }
+            let signed = try signature(source)
+            guard signed["Identifier"] == label, let hash = signed["CDHash"],
+                  let team = signed["TeamIdentifier"], team == (try signature(bundle))["TeamIdentifier"]
+            else { throw failure }
+            let prior = try? signature(installed)
+            let replace = prior?["CDHash"] != hash || !fm.isExecutableFile(atPath: host.path)
+            let old = fm.fileExists(atPath: file.path) ? try Data(contentsOf: file) : nil
+            let registered = old.flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String:Any] }
+            let env = registered?["EnvironmentVariables"] as? [String:String]
+            let args = registered?["ProgramArguments"] as? [String]
+            if !replace && args?.first == host.path && env?["POLAR_STATION_MANAGED_HOST"] == "1" && env?["TERMINFO"] == terminfo.path {
+                if paused { return }
+                if try launch(["kickstart", domain + "/" + label]) { return }
+                if try launch(["bootstrap", domain, file.path]) { return }
+                throw failure
+            }
+            let stage = installed.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".app")
+            let backup = installed.deletingLastPathComponent().appendingPathComponent(UUID().uuidString + ".app")
+            defer { try? fm.removeItem(at: stage) }
+            if replace {
+                if fm.fileExists(atPath: installed.path) {
+                    guard prior?["Identifier"] == label, prior?["TeamIdentifier"] == team,
+                        !fm.fileExists(atPath: installed.appendingPathComponent("Contents/embedded.provisionprofile").path)
+                        || fm.fileExists(atPath: source.appendingPathComponent("Contents/embedded.provisionprofile").path)
+                    else { throw failure }
+                }
+                _ = try signature(bundle, verify: true)
+                try fm.copyItem(at: source, to: stage)
+                _ = try signature(stage, verify: true)
+                guard try signature(stage)["CDHash"] == hash else { throw failure }
+            }
+            let plist: [String: Any] = [
+                "Label": label, "RunAtLoad": true, "KeepAlive": ["SuccessfulExit": false],
+                "ProcessType": "Interactive", "ProgramArguments": [host.path] + hostArguments(support),
+                "EnvironmentVariables": [
+                    "HOME": home.path, "POLAR_STATION_MANAGED_HOST": "1",
+                    "TERMINFO": terminfo.path, "TMPDIR": fm.temporaryDirectory.path,
+                    "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                ]
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            let loaded = try launch(["print", job])
+            if loaded {
+                guard try launch(["bootout", job]) else { throw failure }
+                for _ in 0..<100 {
+                    if try !launch(["print", job]) { break }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                guard try !launch(["print", job]) else { throw failure }
+            }
+            var moved = false
+            do {
+                if replace {
+                    if fm.fileExists(atPath: installed.path) { try fm.moveItem(at: installed, to: backup) }
+                    try fm.moveItem(at: stage, to: installed)
+                    moved = true
+                }
+                try data.write(to: file, options: .atomic)
+                if !paused {
+                    guard try launch(["bootstrap", domain, file.path]) else { throw failure }
+                }
+                try? fm.removeItem(at: backup)
+            } catch {
+                if moved { try fm.removeItem(at: installed) }
+                if fm.fileExists(atPath: backup.path) { try fm.moveItem(at: backup, to: installed) }
+                if let old { try old.write(to: file, options: .atomic) }
+                else { try? fm.removeItem(at: file) }
+                if loaded && !paused { _ = try? launch(["bootstrap", domain, file.path]) }
+                throw error
+            }
+        }
+
         private func startHost() -> Bool {
-            let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
-            let host = helpers.appendingPathComponent("Polar Station Host.app")
-            let helper = FileManager.default.fileExists(atPath: host.path)
-                ? host.appendingPathComponent("Contents/MacOS/polar-tmux")
-                : helpers.appendingPathComponent("polar-tmux")
+            let helper = Self.hostBundle(Bundle.main.bundleURL).appendingPathComponent("Contents/MacOS/polar-station-host")
             guard let terminfo = Bundle.main.resourceURL?
                 .appendingPathComponent("terminfo", isDirectory: true),
                 FileManager.default.fileExists(atPath: terminfo.path),
@@ -2704,12 +2927,7 @@
                 ],
                 uniquingKeysWith: { _, managed in managed }
             )
-            process.arguments = [
-                "host", "--listen", "127.0.0.1:47820",
-                "--parent-lease-stdin", "--runtime-data-root",
-                support.appendingPathComponent("runtime").path,
-                "--target-config", support.appendingPathComponent("targets.json").path,
-            ]
+            process.arguments = Self.hostArguments(support) + ["--parent-lease-stdin"]
             let lease = Pipe()
             process.standardInput = lease
             process.standardOutput = FileHandle.nullDevice

@@ -92,15 +92,8 @@ pub const Catalog = struct {
         return self.open_workspace_ids.len == 0 and std.mem.eql(u8, self.selected_workspace_id, id);
     }
 
-    pub fn hasOpenSession(self: Catalog, target: []const u8, session: []const u8) bool {
-        for (self.workspaces) |workspace| {
-            if (self.isOpen(workspace.workspace_id) and workspace.sessionPane(target, session) != null) return true;
-        }
-        return false;
-    }
-
-    /// A layout written by an older version may already contain repeated
-    /// bindings. Keep that layout editable while rejecting additional clients.
+    /// Keep old layouts editable without introducing another placement of
+    /// the same Session in one Tab. Other Tabs and Windows can share it.
     pub fn rejectNewSessionDuplicates(self: Catalog, previous: Catalog, allocator: std.mem.Allocator) !void {
         var counts = try self.openSessionCounts(allocator);
         defer counts.deinit(allocator);
@@ -112,6 +105,8 @@ pub const Catalog = struct {
     }
 
     const SessionKey = struct {
+        workspace: []const u8,
+        tab: []const u8,
         target: []const u8,
         session: []const u8,
     };
@@ -119,13 +114,16 @@ pub const Catalog = struct {
     const SessionKeyContext = struct {
         pub fn hash(_: @This(), key: SessionKey) u32 {
             var hasher = std.hash.Wyhash.init(0);
+            hasher.update(key.workspace);
+            hasher.update(key.tab);
             hasher.update(key.target);
             hasher.update(key.session);
             return @truncate(hasher.final());
         }
 
         pub fn eql(_: @This(), left: SessionKey, right: SessionKey, _: usize) bool {
-            return std.mem.eql(u8, left.target, right.target) and std.mem.eql(u8, left.session, right.session);
+            return std.mem.eql(u8, left.workspace, right.workspace) and std.mem.eql(u8, left.tab, right.tab) and
+                std.mem.eql(u8, left.target, right.target) and std.mem.eql(u8, left.session, right.session);
         }
     };
     const SessionCounts = std.ArrayHashMapUnmanaged(SessionKey, usize, SessionKeyContext, true);
@@ -135,17 +133,11 @@ pub const Catalog = struct {
         errdefer counts.deinit(allocator);
         for (self.workspaces) |workspace| {
             if (!self.isOpen(workspace.workspace_id)) continue;
-            for (workspace.tabs, 0..) |tab, index| for (tab.panes) |pane| {
+            for (workspace.tabs) |tab| for (tab.panes) |pane| {
                 if (!pane.isTerminal()) continue;
-                if (renderpkg.canShareTerminal(workspace, pane)) {
-                    const counted = for (workspace.tabs[0..index]) |previous| {
-                        if (previous.sessionPane(pane.execution_target_id, pane.tmux_session_id)) |other| {
-                            if (renderpkg.sameTerminal(pane, other.*)) break true;
-                        }
-                    } else false;
-                    if (counted) continue;
-                }
                 const entry = try counts.getOrPut(allocator, .{
+                    .workspace = workspace.workspace_id,
+                    .tab = tab.id,
                     .target = pane.execution_target_id,
                     .session = pane.tmux_session_id,
                 });

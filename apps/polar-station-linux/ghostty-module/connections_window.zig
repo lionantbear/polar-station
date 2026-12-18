@@ -60,6 +60,8 @@ const KeyPicker = struct {
     footer: *gtk.Box,
     current: *gtk.Label,
     automatic_hint: *gtk.Label,
+    restore_handle: *gtk.Button,
+    save_handle: *gtk.Button,
     recheck: *gtk.Button,
     open: *gtk.Button,
     confirm: *gtk.Button,
@@ -962,6 +964,8 @@ pub const Panel = struct {
         const automatic_hint = sshFeedback(picker);
         self.text(automatic_hint, "OpenSSH selects the key for this host.");
         const source_status = sshFeedback(picker);
+        const restore_handle = self.sshAuthorizationButton(picker, "Restore encrypted handle…", "restore_fido_handle");
+        const save_handle = self.sshAuthorizationButton(picker, "Save encrypted copy…", "save_fido_handle");
         const picker_recheck = self.sshAuthorizationButton(picker, "Recheck", "recheck_key_source");
         picker_recheck.as(gtk.Widget).setHalign(.start);
         self.identity_rows = gtk.Box.new(.vertical, 6);
@@ -995,7 +999,7 @@ pub const Panel = struct {
         _ = self.sshAuthorizationButton(picker_footer, "Cancel", "close_ssh_configuration");
         const confirm = self.sshAuthorizationButton(picker_footer, "Use selected key", "confirm_key_choice");
         confirm.as(gtk.Widget).addCssClass("suggested-action");
-        self.key_picker = .{ .page = picker_page, .footer = picker_footer, .open = choose_key, .current = current, .automatic_hint = automatic_hint, .recheck = picker_recheck, .confirm = confirm, .status = source_status };
+        self.key_picker = .{ .page = picker_page, .footer = picker_footer, .open = choose_key, .current = current, .automatic_hint = automatic_hint, .restore_handle = restore_handle, .save_handle = save_handle, .recheck = picker_recheck, .confirm = confirm, .status = source_status };
 
         const creation_footer = gtk.Box.new(.horizontal, 6);
         creation_footer.as(gtk.Widget).setHalign(.end);
@@ -1717,7 +1721,7 @@ pub const Panel = struct {
         const response = c.polar_station_connections_dispatch(engine, bytes.ptr, bytes.len) orelse return;
         defer c.polar_station_desktop_string_free(response);
         const Change = struct { type: []const u8, host: ?model.NamedHost = null, machine: ?model.MachineConnection = null, polar: ?model.PolarConnection = null };
-        const Effect = struct { title: ?[]const u8 = null, detail: ?[]const u8 = null, fingerprint: ?[]const u8 = null, accept_label: ?[]const u8 = null, previous: ?model.PreviousSshKey = null, key: ?intent.HardwareKeyRequest = null, trust_only: bool = false, phase:?[]const u8=null, source:?[]const u8=null, destination:?[]const u8=null, status: ?@import("tool_setup_surface.zig").Status = null, replace_setup_id: ?[]const u8 = null, setup: ?@import("tool_setup_surface.zig").Launch = null, setup_id: ?[]const u8 = null, machine: ?model.MachineConnection = null, request: std.json.Value = .null, bundle: std.json.Value = .null, type: []const u8, token: ?u64 = null, confirmation: ?std.json.Value = null, expected_revision: std.json.Value = .null, settings: ?codex_wire.Settings = null, change: ?Change = null };
+        const Effect = struct { identity: ?model.DeviceKey = null, title: ?[]const u8 = null, detail: ?[]const u8 = null, fingerprint: ?[]const u8 = null, accept_label: ?[]const u8 = null, previous: ?model.PreviousSshKey = null, key: ?intent.HardwareKeyRequest = null, trust_only: bool = false, phase:?[]const u8=null, source:?[]const u8=null, destination:?[]const u8=null, status: ?@import("tool_setup_surface.zig").Status = null, replace_setup_id: ?[]const u8 = null, setup: ?@import("tool_setup_surface.zig").Launch = null, setup_id: ?[]const u8 = null, machine: ?model.MachineConnection = null, request: std.json.Value = .null, bundle: std.json.Value = .null, type: []const u8, token: ?u64 = null, confirmation: ?std.json.Value = null, expected_revision: std.json.Value = .null, settings: ?codex_wire.Settings = null, change: ?Change = null };
         const Add = struct {
             hardware_form: ?HardwareKeyFormView = null, waiting_hosts: []const []const u8 = &.{},
             device_keys_supported:bool, can_edit_key:bool, keys:[]const KeyChoice, selected_key:?model.DeviceKey=null,
@@ -1729,7 +1733,7 @@ pub const Panel = struct {
             offer_replacement_install: bool = false, authorization_pending: bool = false, authorization_status: ?[]const u8 = null,
             previous_key: ?model.PreviousSshKey = null, removal_confirmation: ?model.PreviousSshKey = null,
             configuration_keys: []const SshPublicKey = &.{}, bound_public_key: ?[]const u8 = null,
-            key_page: KeyPage, key_back_label: []const u8, can_confirm_key: bool, picker_can_recheck: bool,
+            key_page: KeyPage, key_back_label: []const u8, can_confirm_key: bool, picker_can_recheck: bool, can_restore_handle: bool, can_save_handle: bool,
             picker_status: ?[]const u8 = null, key_candidate: ?[]const u8 = null,
             bound_key_description: ?SshPublicKey = null, tested_public_key: ?[]const u8 = null,
         };
@@ -1769,9 +1773,10 @@ pub const Panel = struct {
             if (add.hardware_form) |hardware| {
                 self.renderHardwareKeyForm(hardware, previous_key_page != .create);
             }
-            if (self.unlock_hosts) |button| button.as(gtk.Widget).setVisible(@intFromBool(!self.settings_ssh_editor and add.waiting_hosts.len > 0));
+            if (self.unlock_hosts) |button| button.as(gtk.Widget).setVisible(@intFromBool(add.waiting_hosts.len > 0 and add.selected_key != null));
             if (self.unlock_policy) |policy| {
-                policy.as(gtk.Widget).setVisible(@intFromBool(!self.settings_ssh_editor));
+                const private_key = if (add.selected_key) |key| std.mem.eql(u8, key.source, "station_private") or std.mem.eql(u8, key.source, "password_fido2") else false;
+                policy.as(gtk.Widget).setVisible(@intFromBool(!self.settings_ssh_editor and !private_key));
                 policy.as(gtk.Widget).setSensitive(@intFromBool(add.selected_key != null));
                 if (add.selected_key) |key| {
                     const json = std.json.Stringify.valueAlloc(self.allocator, key, .{}) catch return;
@@ -1816,6 +1821,8 @@ pub const Panel = struct {
                     defer self.allocator.free(current);
                     self.text(picker.current, current);
                     picker.automatic_hint.as(gtk.Widget).setVisible(@intFromBool(add.selected_source == null));
+                    picker.restore_handle.as(gtk.Widget).setVisible(@intFromBool(add.can_restore_handle));
+                    picker.save_handle.as(gtk.Widget).setVisible(@intFromBool(add.can_save_handle));
                     picker.recheck.as(gtk.Widget).setVisible(@intFromBool(add.picker_can_recheck));
                     picker.confirm.as(gtk.Widget).setSensitive(@intFromBool(add.can_confirm_key));
                     picker.confirm.setLabel(if (add.selected_source == null) "Use configuration" else "Use selected key");
@@ -1988,9 +1995,10 @@ pub const Panel = struct {
             if (std.mem.eql(u8,effect.type,"focus_setup")) {
                 @import("main.zig").focusToolSetup(self.controller_id,effect.setup_id orelse continue);
             }
-            if (std.mem.eql(u8,effect.type,"list_keys")) {
+            const list_keys = std.mem.eql(u8,effect.type,"list_keys");
+            if (list_keys or std.mem.eql(u8,effect.type,"save_fido_handle") or std.mem.eql(u8,effect.type,"restore_fido_handle")) {
                 const token=effect.token orelse continue;
-                if(self.ssh_read) |read| read(self.context,token | (@as(u64,1)<<62),.{.type="list_ssh_keys",.source=effect.source,.destination=effect.destination})
+                if(self.ssh_read) |read| read(self.context,token | (@as(u64,1)<<62),.{.type=if (list_keys) "list_ssh_keys" else effect.type,.identity=effect.identity,.source=effect.source,.destination=effect.destination})
                 else self.interact(.{.type="keys_result",.token=token,.@"error"="The Host cannot list public keys."});
             }
             const create_private = std.mem.eql(u8, effect.type, "create_private_key");

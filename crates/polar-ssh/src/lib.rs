@@ -11,6 +11,8 @@ mod lease;
 mod manager;
 #[cfg(all(unix, feature = "runtime"))]
 mod managed;
+#[cfg(all(feature = "runtime", any(target_os = "linux", target_os = "macos")))]
+pub use managed::fido::{catalog::{create_password_fido_key,transfer_password_fido_key}, FidoIdentity, FidoPassword};
 #[cfg(all(unix, feature = "runtime"))]
 mod sftp_bridge;
 #[cfg(all(unix, feature = "runtime"))]
@@ -53,7 +55,9 @@ mod hardware_key;
 #[cfg(all(feature = "runtime", target_os = "linux"))]
 pub mod private_tpm;
 #[cfg(all(feature = "runtime", target_os = "linux"))]
-pub use private_tpm::{create_station_private_key, with_private_key_binding};
+pub use private_tpm::{create_private_fido_key, create_station_private_key, with_private_key_binding};
+#[cfg(all(feature = "runtime", target_os = "macos"))]
+pub use hardware_key::macos_private::fido::create_private_fido_key;
 #[cfg(all(feature = "runtime", unix))]
 pub use hardware_key::trusted_private_key_client;
 #[cfg(all(feature = "runtime", target_os = "macos"))]

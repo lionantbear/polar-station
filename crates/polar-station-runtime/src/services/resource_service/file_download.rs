@@ -16,8 +16,18 @@ use polar_station_store_sqlite::{
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWrite;
 
-use super::{HostDatabase, ResourceService};
+use super::{
+    file_transfer::{remote_hash, Job, Progress, Stop, Transfer},
+    file_upload::Session,
+    HostDatabase, ResourceService,
+};
+use polar_ssh::SshConnectionLease;
+use polar_station_resources::{TransferPhase as Phase, TransferRow};
+use serde::{Deserialize, Serialize};
+use std::os::unix::fs::OpenOptionsExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[derive(Clone)]
 pub(super) struct Downloads {
     pub(super) upload_root: PathBuf,
     pub(super) uploads: SqliteFileUploads,
@@ -83,6 +93,7 @@ fn publish(
     mut staged: tempfile::NamedTempFile,
     path: PathBuf,
     automatic: bool,
+    mut checkpoint: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
     let mut candidate = path.clone();
     for number in 2usize.. {
@@ -100,6 +111,8 @@ fn publish(
                     name.push(extension);
                 }
                 candidate = path.with_file_name(name);
+                // A crash after persist must check the actual numbered copy.
+                checkpoint(&candidate)?;
             }
             Err(error) => return Err(error.error),
         }
@@ -182,6 +195,31 @@ impl ResourceService {
         transfer_id: Option<String>,
         save_to: Option<String>,
     ) -> Result<FileDownloadRecord, FileOpenFailure> {
+        let (_, worker) = self
+            .start_download(resolved, codex_session, transfer_id, save_to)
+            .await?;
+        worker.await.map_err(|_| {
+            FileOpenFailure::new(
+                FileOpenStage::Access,
+                "download_interrupted",
+                "Download interrupted. Check Transfers.",
+            )
+        })?
+    }
+
+    pub(super) async fn start_download(
+        &self,
+        resolved: &ResolvedFile,
+        codex_session: Option<DownloadCodexSession>,
+        transfer_id: Option<String>,
+        save_to: Option<String>,
+    ) -> Result<
+        (
+            String,
+            tokio::task::JoinHandle<Result<FileDownloadRecord, FileOpenFailure>>,
+        ),
+        FileOpenFailure,
+    > {
         let failure = |code, message| FileOpenFailure::new(FileOpenStage::Access, code, message);
         let unavailable = || {
             failure(
@@ -200,7 +238,9 @@ impl ResourceService {
                 "download_channel_refused",
                 "The server declined the SSH channel request. The download did not start.",
             ),
-            io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::NotConnected => failure(
+            io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NotConnected => failure(
                 "download_disconnected",
                 "The source connection closed before the download completed.",
             ),
@@ -220,142 +260,387 @@ impl ResourceService {
         };
 
         let downloads = self.downloads.as_ref().ok_or_else(local_failure)?;
-        let id = polar_identity::generation::new_uuid_v7().to_string();
-        let mut transfer = downloads
-            .transfers
-            .begin(transfer_id.unwrap_or_else(|| id.clone()))
-            .map_err(|msg| failure("download_busy", msg))?;
-        let cancelled = || failure("download_cancelled", "Download cancelled.");
-        let copy = async {
-            let target_id = &resolved.source.origin.execution_target_id;
-            let target = self
-                .target_registry
-                .as_ref()
-                .and_then(|registry| registry.get(target_id))
-                .ok_or_else(unavailable)?;
-            let manager = self.candidate_ssh.as_ref().ok_or_else(unavailable)?;
-            let gate = target.operation_gate();
-            let _guard = gate.read().await;
-            self.check_resolved_file(resolved)?;
-            let lease = target
-                .resource_ssh_lease(manager)
-                .await
-                .map_err(|_| unavailable())?
-                .ok_or_else(unavailable)?;
-            drop(_guard);
-            let account = manager
-                .execution_identity(&lease)
-                .await
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::PermissionDenied => failure(
-                        "download_identity_denied",
-                        "The server denied the account check before download.",
-                    ),
-                    _ => transfer_failure(error),
-                })?;
-
-            let filename = Path::new(&resolved.reference.path)
-                .file_name()
-                .ok_or_else(|| {
-                    failure(
-                        "download_name_invalid",
-                        "The remote file has no valid file name.",
-                    )
-                })?;
-            let database = downloads.database.clone();
-            let filename = PathBuf::from(filename);
-            let automatic = save_to.is_none();
-            let (path, staged_file, file) = tokio::task::spawn_blocking(move || {
-                let path = match save_to {
-                    Some(path) => PathBuf::from(path),
-                    None => default_destination(&database, &filename)?,
-                };
-                let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-                let staged_file = tempfile::NamedTempFile::new_in(parent)?;
-                let file = staged_file.reopen()?;
-                Ok::<_, io::Error>((path, staged_file, file))
-            })
+        let id =
+            transfer_id.unwrap_or_else(|| polar_identity::generation::new_uuid_v7().to_string());
+        let ticket = self
+            .reserve(&id)
+            .map_err(|msg| FileOpenFailure::new(FileOpenStage::Access, "download_busy", msg))?;
+        let target_id = &resolved.source.origin.execution_target_id;
+        let target = self
+            .target_registry
+            .as_ref()
+            .and_then(|registry| registry.get(target_id))
+            .ok_or_else(unavailable)?;
+        let manager = self.candidate_ssh.as_ref().ok_or_else(unavailable)?;
+        let gate = target.operation_gate();
+        let guard = gate.read().await;
+        self.check_resolved_file(resolved)?;
+        let lease = target
+            .resource_ssh_lease(manager)
             .await
-            .map_err(|_| local_failure())?
-            .map_err(|_| if automatic {
-                failure("download_folder_unavailable", "Cannot save to the download folder. Choose a writable folder in File Browser → Download History.")
-            } else { local_failure() })?;
-            let local_path = path.to_str().ok_or_else(local_failure)?.to_owned();
-            let mut writer = DownloadWriter {
-                file: tokio::fs::File::from_std(file),
-                digest: Sha256::new(),
-            };
-
-            let sftp = manager.open_sftp(&lease).await.map_err(transfer_failure)?;
-            let size_bytes = sftp
-                .download(&resolved.reference.path, &mut writer)
-                .await
-                .map_err(transfer_failure)?;
-            writer.file.sync_all().await.map_err(|_| local_failure())?;
-            let sha256 = writer.digest.finalize().into();
-            drop(writer.file);
-            sftp.close().await.map_err(transfer_failure)?;
-            self.check_resolved_file(resolved)?;
-
-            let record = FileDownloadRecord {
-                download_id: id,
-                created_unix_ms: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .try_into()
-                    .unwrap_or(i64::MAX),
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        drop(guard);
+        let account = manager
+            .execution_identity(&lease)
+            .await
+            .map_err(transfer_failure)?;
+        let filename = Path::new(&resolved.reference.path)
+            .file_name()
+            .map(PathBuf::from)
+            .ok_or_else(local_failure)?;
+        let database = downloads.database.clone();
+        let automatic = save_to.is_none();
+        let (path,temp)=tokio::task::spawn_blocking(move||{
+            let path=match save_to{Some(path)=>PathBuf::from(path),None=>default_destination(&database,&filename)?};
+            let temp=tempfile::NamedTempFile::new_in(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+            Ok::<_,io::Error>((path,temp))
+        }).await.map_err(|_|local_failure())?.map_err(|_|if automatic{
+            failure("download_folder_unavailable","Cannot save to the download folder. Choose a writable folder in File Browser → Download History.")
+        }else{local_failure()})?;
+        let metadata = temp.as_file().metadata().map_err(|_| local_failure())?;
+        let stage = DownloadStage {
+            resolved: resolved.clone(),
+            path,
+            automatic,
+            staging: temp.path().into(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            account: account.username,
+            system: account
+                .system
+                .map(|(kind, digest)| format!("{kind}:{digest}")),
+            session: codex_session.map(Into::into),
+            digest: None,
+            source: None,
+        };
+        let job = Job {
+            row: TransferRow {
+                id: id.clone(),
                 target_id: target_id.clone(),
-                account: account.username,
-                system_identity: account
-                    .system
-                    .map(|(kind, digest)| format!("{kind}:{digest}")),
-                remote_path: resolved.reference.path.clone(),
-                local_path: local_path.clone(),
-                size_bytes: i64::try_from(size_bytes).map_err(|_| local_failure())?,
-                sha256,
-                codex_session,
-            };
-            Ok::<_, FileOpenFailure>((automatic, path, staged_file, record))
+                path: resolved.reference.path.clone(),
+                upload: false,
+                bytes: 0,
+                total: None,
+                phase: Phase::Copying,
+                message: None,
+            },
+            download: Some(Box::new(stage)),
+            remote_stage: None,
         };
-        let (automatic, path, staged_file, mut record) = tokio::select! {
-            biased;
-            _ = &mut transfer.cancel => return Err(cancelled()),
-            result = tokio::time::timeout(std::time::Duration::from_secs(15*60),copy) => {
-                result.map_err(|_| failure("download_timed_out","File download timed out."))??
+        ticket
+            .store
+            .create(
+                &id,
+                serde_json::to_string(&job).map_err(|_| local_failure())?,
+            )
+            .map_err(|_| local_failure())?;
+        temp.keep().map_err(|_| local_failure())?;
+        ticket.notify();
+        let worker = self.file_worker();
+        Ok((
+            id,
+            tokio::spawn(async move { worker.copy_stage(ticket, job, lease).await }),
+        ))
+    }
+
+    pub(super) async fn copy_stage(
+        &self,
+        mut ticket: Transfer,
+        mut job: Job,
+        lease: SshConnectionLease,
+    ) -> Result<FileDownloadRecord, FileOpenFailure> {
+        let failure =
+            |msg: &str| FileOpenFailure::new(FileOpenStage::Access, "download_failed", msg);
+        let manager = self.candidate_ssh.as_ref().expect("download manager");
+        let history = self.downloads.as_ref().expect("history").history.clone();
+        let progress = ticket.progress(0);
+        let mut writer = None;
+        let mut signal = ticket.cancel.take().expect("single download owner");
+        let copy = async {
+            let stage = job.download.as_mut().expect("download checkpoint");
+            self.check_resolved_file(&stage.resolved)
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            if job.row.phase != Phase::Copying {
+                let account = manager.execution_identity(&lease).await?;
+                if account.username != stage.account
+                    || stage.system
+                        != account
+                            .system
+                            .map(|(kind, digest)| format!("{kind}:{digest}"))
+                {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
             }
+            let file = stage.open_owned()?;
+            let n = file.metadata()?.len();
+            let path = &job.row.path;
+            let hash = remote_hash(manager, &lease, path).await;
+            if stage.source.is_some() && stage.source.as_ref() != hash.as_ref().ok()
+                || n > 0 && stage.source.is_none()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            if let Ok(hash) = hash {
+                stage.source = Some(hash);
+            }
+            let sftp = manager.open_sftp(&lease).await?;
+            job.row.total = Some(sftp.regular_size(path).await?);
+            let mut file = tokio::fs::File::from_std(file);
+            let digest = hash_prefix(&mut file, n).await?;
+            if n > 0 {
+                let local = format!("{:x}", digest.clone().finalize());
+                let remote = super::file_transfer::prefix_hash(manager, &lease, path, n).await?;
+                if remote != local {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            job.row.bytes = n;
+            let stage = job.download.as_ref().unwrap();
+            ticket
+                .save(&job, Phase::Copying, None)
+                .map_err(io::Error::other)?;
+            let mut sink = DownloadWriter {
+                file,
+                digest,
+                progress,
+            };
+            sink.progress.bytes = n;
+            writer = Some(sink);
+            let sink = writer.as_mut().unwrap();
+            let size = sftp.download_from(path, n, sink).await?;
+            sink.file.sync_all().await?;
+            let _ = sftp.close().await;
+            let sha256 = sink.digest.clone().finalize();
+            if stage
+                .source
+                .as_ref()
+                .is_some_and(|hash| *hash != format!("{sha256:x}"))
+                || Some(size) != job.row.total
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.check_resolved_file(&stage.resolved)
+                .map_err(|_| io::ErrorKind::InvalidData)?;
+            job.download.as_mut().unwrap().digest = Some(sha256.into());
+            Ok::<_, io::Error>(())
         };
-        transfer.cancel.close();
-        if transfer.cancel.try_recv().is_ok() {
-            return Err(cancelled());
+        let result = tokio::select! {
+            biased;
+            stop=&mut signal=>Err(stop.unwrap_or(Stop::Pause)),
+            result=copy=>{signal.close();match signal.try_recv(){Ok(stop)=>Err(stop),Err(_)=>Ok(result)}}
+        };
+        if let Some(mut sink) = writer {
+            if sink.file.flush().await.is_ok() && sink.file.sync_all().await.is_ok() {
+                job.row.bytes = sink.progress.bytes;
+            }
         }
-        let history = downloads.history.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            let path = publish(staged_file, path, automatic).map_err(|e| e.kind())?;
-            record.local_path = path.to_str().ok_or(io::ErrorKind::InvalidData)?.to_owned();
-            std::fs::File::open(path.parent().unwrap())
-                .and_then(|dir| dir.sync_all())
-                .map_err(|e| e.kind())?;
-            history
-                .record(record.clone())
-                .map_err(|_| io::ErrorKind::Other)?;
-            Ok::<_, io::ErrorKind>(record)
+        let stage = job.download.as_ref().unwrap();
+        let db_error = |_: String| failure("Could not save the transfer checkpoint.");
+        match result {
+            Err(Stop::Cancel) => {
+                stage.discard().map_err(|e| failure(&e))?;
+                ticket
+                    .store
+                    .discard(&job.row.id)
+                    .map_err(|_| failure("Could not clear the cancelled download."))?;
+                return Err(FileOpenFailure::new(
+                    FileOpenStage::Access,
+                    "download_cancelled",
+                    "Download cancelled.",
+                ));
+            }
+            Err(Stop::Pause) => {
+                ticket.save(&job, Phase::Paused, None).map_err(db_error)?;
+                return Err(failure("Download paused. Resume in Transfers."));
+            }
+            Ok(Err(error)) => {
+                let closed = super::file_transfer::disconnected(&error)
+                    || manager.validate(&lease).await.is_err();
+                let (phase, msg) = if closed {
+                    (Phase::Waiting, "Waiting for the original SSH connection.")
+                } else {
+                    (Phase::Attention,match error.kind(){
+                        io::ErrorKind::InvalidData=>"Source or partial file changed, or its checksum cannot be verified. Cancel and download again.",
+                        io::ErrorKind::NotFound=>"The remote or partial file is missing.",
+                        io::ErrorKind::PermissionDenied=>"Cannot read the source or write the download.",
+                        io::ErrorKind::TimedOut=>"Download stalled. Resume in Transfers.",
+                        _=>"Could not download this file. Check the connection and destination."
+                    })
+                };
+                ticket.save(&job, phase, Some(msg)).map_err(db_error)?;
+                return Err(failure(msg));
+            }
+            Ok(Ok(())) => {}
+        }
+        let mut record = stage.record(&job)?;
+        let file = stage
+            .open_owned()
+            .map_err(|_| failure("The download file changed."))?;
+        ticket
+            .save(&job, Phase::Publishing, None)
+            .map_err(db_error)?;
+        let staging = stage.staging.clone();
+        let path = stage.path.clone();
+        let automatic = stage.automatic;
+        let (ticket, job, saved) = tokio::task::spawn_blocking(move || {
+            let saved = (|| {
+                let temp = tempfile::NamedTempFile::from_parts(
+                    file,
+                    tempfile::TempPath::try_from_path(staging)?,
+                );
+                let path = publish(temp, path, automatic, |candidate| {
+                    job.download.as_mut().expect("download stage").path = candidate.to_owned();
+                    ticket
+                        .save(&job, Phase::Publishing, None)
+                        .map_err(io::Error::other)
+                })?;
+                record.local_path = path.to_str().ok_or(io::ErrorKind::InvalidData)?.to_owned();
+                std::fs::File::open(path.parent().unwrap())?.sync_all()?;
+                history.record(record.clone()).map_err(io::Error::other)?;
+                Ok::<_, io::Error>(record)
+            })();
+            (ticket, job, saved)
         })
-        .await;
+        .await
+        .map_err(|_| failure("Could not confirm publication. Check the local file."))?;
         match saved {
-            Ok(Ok(record)) => Ok(record),
-            Ok(Err(io::ErrorKind::AlreadyExists)) => Err(failure(
-                "download_exists",
-                "A file already exists there. Choose a different name.",
-            )),
-            _ => Err(local_failure()),
+            Ok(record) => Ok(record),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                ticket
+                    .store
+                    .discard(&job.row.id)
+                    .map_err(|_| failure("Could not clear the failed download."))?;
+                Err(FileOpenFailure::new(
+                    FileOpenStage::Access,
+                    "download_exists",
+                    "A file already exists there. Choose a different name.",
+                ))
+            }
+            _ => {
+                let msg = "Could not confirm publication. Check the local file.";
+                ticket
+                    .save(&job, Phase::CheckResult, Some(msg))
+                    .map_err(db_error)?;
+                Err(failure(msg))
+            }
         }
     }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(super) struct DownloadStage {
+    resolved: ResolvedFile,
+    path: PathBuf,
+    automatic: bool,
+    staging: PathBuf,
+    dev: u64,
+    ino: u64,
+    account: String,
+    system: Option<String>,
+    session: Option<Session>,
+    source: Option<String>,
+    digest: Option<[u8; 32]>,
+}
+
+impl DownloadStage {
+    fn open_owned(&self) -> io::Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.staging)?;
+        let meta = file.metadata()?;
+        if !meta.is_file()
+            || meta.dev() != self.dev
+            || meta.ino() != self.ino
+            || meta.nlink() != 1
+            || meta.mode() & 0o077 != 0
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(file)
+    }
+    pub fn discard(&self) -> Result<(), String> {
+        match self.open_owned() {
+            Ok(_) => std::fs::remove_file(&self.staging)
+                .map_err(|_| "Cannot remove download staging file.".into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("The partial file changed. It was left untouched.".into()),
+        }
+    }
+    fn record(&self, job: &Job) -> Result<FileDownloadRecord, FileOpenFailure> {
+        let invalid = || {
+            FileOpenFailure::new(
+                FileOpenStage::Access,
+                "invalid_stage",
+                "Invalid download record.",
+            )
+        };
+        Ok(FileDownloadRecord {
+            download_id: job.row.id.clone(),
+            created_unix_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .try_into()
+                .unwrap_or(i64::MAX),
+            target_id: job.row.target_id.clone(),
+            account: self.account.clone(),
+            system_identity: self.system.clone(),
+            remote_path: job.row.path.clone(),
+            local_path: self.path.to_str().ok_or_else(invalid)?.into(),
+            size_bytes: job.row.bytes.try_into().map_err(|_| invalid())?,
+            sha256: self.digest.ok_or_else(invalid)?,
+            codex_session: self.session.clone().map(Into::into),
+        })
+    }
+    pub async fn check_result(&self, job: &Job, service: &ResourceService) -> Result<(), String> {
+        let record = self.record(job).map_err(|e| e.message)?;
+        let path = self.path.clone();
+        let (self_ino, self_dev) = (self.ino, self.dev);
+        let history = service.downloads.as_ref().unwrap().history.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.ino() != self_ino || meta.dev() != self_dev {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut digest = Sha256::new();
+            std::io::copy(&mut file, &mut digest)?;
+            if digest.finalize()[..] != record.sha256 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            history.record(record).map_err(io::Error::other)
+        })
+        .await
+        .map_err(|_| "Could not check the result.")?
+        .map_err(|_| "Unconfirmed file. Check the local directory. Nothing was overwritten.".into())
+    }
+}
+
+pub(super) async fn hash_prefix(file: &mut tokio::fs::File, n: u64) -> io::Result<Sha256> {
+    let mut digest = Sha256::new();
+    let mut remain = n;
+    let mut buf = vec![0; 65536];
+    while remain > 0 {
+        let count = file.read(&mut buf[..remain.min(65536) as usize]).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        digest.update(&buf[..count]);
+        remain -= count as u64;
+    }
+    Ok(digest)
 }
 
 struct DownloadWriter {
     file: tokio::fs::File,
     digest: Sha256,
+    progress: Progress,
 }
 
 impl AsyncWrite for DownloadWriter {
@@ -367,6 +652,7 @@ impl AsyncWrite for DownloadWriter {
         match Pin::new(&mut self.file).poll_write(cx, bytes) {
             Poll::Ready(Ok(count)) => {
                 self.digest.update(&bytes[..count]);
+                self.progress.advance(count);
                 Poll::Ready(Ok(count))
             }
             result => result,

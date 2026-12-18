@@ -242,7 +242,7 @@ impl SettingsNavigation {
                 SettingsRoute::TmuxStatusBar => "tmux Status Bar",
                 SettingsRoute::Workspace => "Workspace Preferences",
                 SettingsRoute::WorkspaceLayout => "Layout",
-                SettingsRoute::StationBackend => "Station Backend",
+                SettingsRoute::StationBackend => "Polar Station Host",
                 SettingsRoute::Voice { section } => VOICE_MENU.iter().find(|item| Some(item.1) == section.as_deref()).map_or("Voice", |item| item.2),
                 SettingsRoute::Connections { .. } => "Agents & connections",
                 SettingsRoute::Notifications => "Notifications",
@@ -276,7 +276,7 @@ impl SettingsNavigation {
                 _ => vec![
                 entry("Setup & diagnostics", "This computer and remote hosts", "checkmark.shield", SettingsRoute::setup(false)),
                 entry("Appearance & Workspace", "Theme, text and layout", "paintbrush", SettingsRoute::AppearanceGroup),
-                entry("Station Backend", "Local compact or full Polar; applies to every Workspace", "server.rack", SettingsRoute::StationBackend),
+                entry("Polar Station Host", "Startup and local backend", "server.rack", SettingsRoute::StationBackend),
                 entry("Voice", "Dictate, cleanup and terminology", "mic", SettingsRoute::Voice { section: None }),
                 entry("Agents & connections", "Hosts, services and session intelligence", "network", SettingsRoute::Agents),
                 entry("Notifications", "Delivery and attention", "bell", SettingsRoute::Notifications),

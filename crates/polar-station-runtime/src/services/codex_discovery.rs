@@ -8,7 +8,6 @@ use polar_station_settings::CodexControlModeV1;
 use polar_station_store_sqlite::CodexBindingRow;
 use polar_station_protocol::{ApplicationStateApiV1, CodexConnectionStateV1};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 pub(super) fn thread_name(value: &Value) -> Option<String> {
     value
@@ -194,39 +193,21 @@ impl CodexControlService {
                 continue;
             };
             if self.connection_attempts.active(&super::codex_connections::ConnectionKey::Starting(endpoint.id.clone())).await { continue; }
-            {
+            let mut changed = {
                 if self.endpoints.lock().await.get(&endpoint.id).is_none_or(|e| e.generation != generation || !std::sync::Arc::ptr_eq(&client,&e.client)) {continue;}
                 let mut states = self.states.write().await;
+                let before = states.len();
                 states.retain(|id, s| previous.get(id) != Some(s) || s.binding.endpoint_id != endpoint.id || threads.contains(&s.binding.thread_id) || s.binding.session.is_some());
                 self.observations.lock().unwrap().retain(|id, _| states.contains_key(id));
-            }
-            self.backfill_closed_columbus(&endpoint.id,&endpoint.execution_target_id,client.clone(),&threads.iter().cloned().collect());
+                before != states.len()
+            };
             let mut success = true;
             for thread in threads {
                 if self.states.read().await.values().any(|s|s.binding.endpoint_id == endpoint.id && s.binding.thread_id == thread && s.connection == CodexConnectionStateV1::Connected) {continue;}
-                let Ok(id) = self
-                    .observe_loaded_thread(&endpoint.id, &thread, None)
-                    .await
-                else {
-                    success = false;
-                    continue;
-                };
-                // A failed join is repaired individually; it must not turn
-                // a healthy catalog into periodic full inventory scanning.
-                if let Err(code) = self.join_loaded(&id, &client).await {
-                    if code == "codex_rejected" {
-                        if let Some(state) = self.states.write().await.get_mut(&id) {
-                            state.connection = CodexConnectionStateV1::Stale;
-                            state.error_code = Some(code.into());
-                            permissions(state);
-                        }
-                    }
-                    // A loaded empty thread may not have a rollout yet. Anchor
-                    // observation now so its first later completion is not
-                    // mistaken for historical work when a status event rejoins.
-                    if let Ok(row) = self.persist_binding(&id) {
-                        let _ = self.anchor_empty_history(&row);
-                    }
+                match self.subscribe_discovered_thread(&endpoint.id, &thread, &client).await {
+                    Ok(()) => changed = true,
+                    Err("thread_released") => continue,
+                    Err(_) => success = false,
                 }
             }
             if success {
@@ -235,20 +216,36 @@ impl CodexControlService {
                     .await
                     .insert(endpoint.id.clone(), generation);
             }
-            self.publisher.publish(ApplicationStateApiV1::CodexV1);
+            if changed {
+                self.publisher.publish(ApplicationStateApiV1::CodexV1);
+            }
         }
     }
 
-    /// Explicit Resume is the only operation that reenables released history.
-    pub(super) async fn enable_original_thread(&self, endpoint: &str, thread: &str) -> ControlResult<()> {
-        for mut row in self.ledger.bindings().map_err(|_| "ledger_unavailable")? {
-            if row.owner_host_id != self.owner || row.endpoint_id != endpoint || row.thread_id != thread || row.enabled { continue; }
-            let previous = row.revision;
-            row.enabled = true;
-            row.session_key = "null".into();
-            row.revision = previous.checked_add(1).ok_or("revision_exhausted")?;
-            if !self.ledger.save_binding(previous, row.clone()).map_err(|_| "ledger_unavailable")? { return Err("binding_conflict"); }
-            self.states.write().await.insert(row.id.clone(), disconnected(binding_from_row(row)?));
+    // Inventory and a verified late load share binding, release and checkpoint rules.
+    pub(super) async fn subscribe_discovered_thread(
+        &self,
+        endpoint: &str,
+        thread: &str,
+        client: &std::sync::Arc<super::codex_endpoint::CodexEndpoint>,
+    ) -> ControlResult<()> {
+        let id = self.observe_loaded_thread(endpoint, thread, None).await?;
+        // A failed join is repaired individually; it must not turn
+        // a healthy catalog into periodic full inventory scanning.
+        if let Err(code) = self.ensure_observation(&id, client, true).await {
+            if code == "codex_rejected" {
+                if let Some(state) = self.states.write().await.get_mut(&id) {
+                    state.connection = CodexConnectionStateV1::Stale;
+                    state.error_code = Some(code.into());
+                    permissions(state);
+                }
+            }
+            // A loaded empty thread may not have a rollout yet. Anchor
+            // observation now so its first later completion is not
+            // mistaken for historical work when a status event rejoins.
+            if let Ok(row) = self.persist_binding(&id) {
+                let _ = self.anchor_empty_history(&row);
+            }
         }
         Ok(())
     }
@@ -268,13 +265,12 @@ impl CodexControlService {
         {
             return Ok(state.binding.binding_id.clone());
         }
-        let digest = Sha256::digest(
-            serde_json::to_vec(&(&self.owner, endpoint, thread)).map_err(|_| "invalid_thread")?,
-        );
-        let id = format!("codex-{digest:x}");
-        let existing = self.ledger.binding(&id).map_err(|_| "ledger_unavailable")?;
-        if existing.as_ref().is_some_and(|r| !r.enabled) { return Err("thread_released"); }
-        let previous = existing.as_ref().map_or(0, |r| r.revision);
+        if let Some(row) = self.stored_thread(endpoint, thread)? {
+            let id = row.id.clone();
+            self.states.write().await.entry(id.clone()).or_insert(disconnected(binding_from_row(row)?));
+            return Ok(id);
+        }
+        let id = self.new_binding_id(endpoint, thread)?;
         let config = self.config.read().await;
         let destination = config
             .telegram
@@ -285,10 +281,10 @@ impl CodexControlService {
                 (config.telegram.destinations.len() == 1).then(|| &config.telegram.destinations[0])
             })
             .map(|d| d.id.clone());
-        let row = existing.unwrap_or(CodexBindingRow {
+        let row = CodexBindingRow {
             id: id.clone(),
             owner_host_id: self.owner.clone(),
-            revision: previous.checked_add(1).ok_or("revision_exhausted")?,
+            revision: 1,
             session_key: "null".into(),
             endpoint_id: endpoint.into(),
             thread_id: thread.into(),
@@ -296,7 +292,7 @@ impl CodexControlService {
             telegram_destination_ref: destination,
             imessage_enabled: config.imessage_enabled,
             bound_at_ms: since.unwrap_or_else(now_ms),
-        });
+        };
         drop(config);
         self.observations.lock().unwrap().insert(id.clone(), super::codex_control::Observation { row: row.clone(), started: since.is_some() });
         self.states

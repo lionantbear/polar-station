@@ -9,8 +9,19 @@ use std::sync::{Arc, Mutex};
 mod classifier;
 mod capture;
 mod history;
+
+fn endpoint_key(owner: &str, endpoint: &str) -> uuid::Uuid {
+    polar_station_session::discovery::SessionSource {
+        owner: owner.to_owned(),
+        endpoint: endpoint.to_owned(),
+        thread: String::new(),
+    }
+    .uuid()
+}
 pub use history::export_inputs;
+
 pub use capture::CaptureStats;
+pub(super) use capture::Admission;
 mod review;
 mod storage;
 mod explorer;
@@ -37,7 +48,7 @@ pub struct ColumbusStore {
     classifications: Arc<Mutex<Option<polar_ideacave_runtime::compact_documents::CompactDocuments>>>,
     active_classifications: Arc<Mutex<Option<polar_ideacave_runtime::active_itree::ActiveTreeStore>>>,
     history_slots: Arc<tokio::sync::Semaphore>,
-    history_jobs: Arc<Mutex<std::collections::BTreeSet<(String, u64)>>>,
+    history_tasks: Arc<Mutex<history::Tasks>>,
     archive: Arc<Mutex<Option<storage::Archive>>>,
 }
 
@@ -82,7 +93,7 @@ impl ColumbusStore {
             pages:Default::default(),
             reviews: Default::default(),
             history_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-            history_jobs: Default::default(),
+            history_tasks: Default::default(),
         }
     }
 
@@ -96,6 +107,8 @@ impl ColumbusStore {
         })
         .await?
     }
+
+    
 
     
 
@@ -120,36 +133,6 @@ impl ColumbusStore {
                 .send_modify(|version| *version = version.wrapping_add(1));
         }
         Ok(())
-    }
-
-    pub(super) fn backfill(
-        &self,
-        client: Arc<super::codex_endpoint::CodexEndpoint>,
-        generation: u64,
-        document: SessionDocument,
-    ) {
-        let job = (document.source.key(), generation);
-        if !self
-            .history_jobs
-            .lock()
-            .expect("history scheduler")
-            .insert(job.clone())
-        {
-            return;
-        }
-        let store = self.clone();
-        tokio::spawn(async move {
-            if let Ok(_permit) = store.history_slots.acquire().await {
-                if let Err(error) = store.read_history(&client, document).await {
-                    tracing::debug!(%error, "Columbus history reconciliation deferred");
-                }
-            }
-            store
-                .history_jobs
-                .lock()
-                .expect("history scheduler")
-                .remove(&job);
-        });
     }
 
     pub async fn search(
@@ -186,6 +169,10 @@ impl ColumbusStore {
             storage::Archive::search_at(&snapshot, query, offset, limit, true)
         })
         .await?
+    }
+
+    pub(super) fn mark_endpoint_gap(&self, owner: &str, endpoint: &str) {
+        self.capture.mark_gap(endpoint_key(owner,endpoint));
     }
 
     pub fn capture_stats(&self) -> CaptureStats {
@@ -228,114 +215,19 @@ fn save_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
 impl super::codex_control::CodexControlService {
     /// A standalone PSH owns collection. Notification-only users of the Codex client do not open a search archive.
     pub async fn attach_columbus(self: &Arc<Self>) {
-        if self
-            .columbus
-            .set(ColumbusStore::new(self.settings.path()))
-            .is_err()
-        {
-            return;
-        }
-        let store = self.columbus.get().expect("just attached");
-        if let Err(error)=store.access(|_,_|Ok(())).await {
-            tracing::warn!(%error,"Columbus Ledger initialization will retry on access");
-        }
-        let mut changes = store.changed.subscribe();
-        let publisher = self.publisher.clone();
-        tokio::spawn(async move {
-            while changes.changed().await.is_ok() {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                changes.borrow_and_update();
-                publisher.publish(polar_station_protocol::ApplicationStateApiV1::ColumbusV1);
-            }
-        });
-        let bindings: Vec<_> = self
-            .states
-            .read()
-            .await
-            .values()
-            .map(|s| s.binding.clone())
-            .collect();
-        for binding in bindings {
-            let endpoint = self
-                .endpoints
-                .lock()
-                .await
-                .get(&binding.endpoint_id)
-                .map(|e| (e.client.clone(), e.generation));
-            if let Some((client, generation)) = endpoint {
-                if let Some(doc) = self
-                    .columbus_document(&binding.endpoint_id, &binding.thread_id)
-                    .await
-                {
-                    store.backfill(client, generation, doc);
+        // Subscribe once, before any live input can be admitted. Archive access is lazy.
+        self.columbus.get_or_init(|| {
+            let store = ColumbusStore::new(self.settings.path());
+            let mut changes = store.changed.subscribe();
+            let publisher = self.publisher.clone();
+            tokio::spawn(async move {
+                while changes.changed().await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    changes.borrow_and_update();
+                    publisher.publish(polar_station_protocol::ApplicationStateApiV1::ColumbusV1);
                 }
-            }
-        }
-    }
-
-    /// A released PSH binding may have no live Pane or loaded app-server thread.
-    pub(super) fn backfill_closed_columbus(
-        &self,
-        endpoint: &str,
-        host: &str,
-        client: Arc<super::codex_endpoint::CodexEndpoint>,
-        loaded: &std::collections::BTreeSet<String>,
-    ) {
-        let Some(store) = self.columbus.get().cloned() else {
-            return;
-        };
-        let ledger = self.ledger.clone();
-        let owner = self.owner.clone();
-        let endpoint = endpoint.to_owned();
-        let host = host.to_owned();
-        let loaded = loaded.clone();
-        tokio::spawn(async move {
-            let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || ledger.bindings()).await else {
-                return;
-            };
-            for row in rows.into_iter().filter(|r| {
-                r.owner_host_id == owner
-                    && r.endpoint_id == endpoint
-                    && !loaded.contains(&r.thread_id)
-            }) {
-                if !client.connected() {
-                    break;
-                }
-                let Ok(_permit) = store.history_slots.acquire().await else {
-                    break;
-                };
-                let Ok(response) = client
-                    .request(
-                        "thread/read",
-                        serde_json::json!({"threadId":row.thread_id,"includeTurns":false}),
-                    )
-                    .await
-                else {
-                    continue;
-                };
-                let thread = &response["thread"];
-                if thread["id"].as_str() != Some(&row.thread_id)
-                    || thread["cwd"].as_str().is_some_and(is_assistant_workdir)
-                {
-                    continue;
-                }
-                let source = polar_station_session::discovery::SessionSource {
-                    owner: owner.clone(),
-                    endpoint: endpoint.clone(),
-                    thread: row.thread_id,
-                };
-                let mut doc = SessionDocument::new(
-                    source,
-                    super::codex_session::history_thread(thread).display_name,
-                    host.clone(),
-                );
-                doc.path = thread["cwd"].as_str().map(str::to_owned);
-                doc.project = thread["projectId"].as_str().map(str::to_owned);
-                doc.repo = thread["gitInfo"]["originUrl"].as_str().map(str::to_owned);
-                if let Err(error) = store.read_history(&client, doc).await {
-                    tracing::debug!(%error,"Columbus closed thread reconciliation deferred");
-                }
-            }
+            });
+            store
         });
     }
 
@@ -428,6 +320,10 @@ impl super::codex_control::CodexControlService {
         use polar_station_protocol::columbus::{ColumbusResult, OpenedSession};
         use futures_util::{stream, StreamExt};
         let sessions = stream::iter(sources).map(|source| async move {
+            let _thread_guard = match self.thread_operation(&source.endpoint, &source.thread).await {
+                Ok(guard) => guard,
+                Err(e) => return OpenedSession { source, terminal: None, error: Some(e.message) },
+            };
             let target = self.config.read().await.endpoints.iter().find(|e|
                 e.id == source.endpoint && e.owner_host_id == source.owner
             ).map(|e| e.execution_target_id.clone());

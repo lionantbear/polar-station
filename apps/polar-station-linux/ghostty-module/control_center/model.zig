@@ -274,7 +274,23 @@ pub const AttentionBadge = struct {
     highest_state: AttentionState = .idle,
 };
 
+pub const PaneChoice = struct {
+    icon_path: [:0]const u8,
+    id: []const u8,
+    number: usize,
+    kind: []const u8,
+    title: []const u8,
+    label: []const u8,
+    file: bool,
+    host: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    preview: ?[]const u8 = null,
+    updated_at: ?i64 = null,
+};
+
 pub const Pane = struct {
+    choice: ?PaneChoice = null,
     content: ?@import("../station_content.zig").Content = null,
     id: []const u8,
     execution_target_id: []const u8,
@@ -366,6 +382,7 @@ pub const SessionTargetGroup = struct { id: []const u8, title: []const u8, state
 pub const Projection = struct {
     terminal_aliases: []const SessionTerminalAlias = &.{},
     target_tools_inspection: bool = false,
+    check_session_structure: bool,
     agent_sessions: []const AgentSession = &.{},
     session_groups: []const SessionTargetGroup = &.{},
     codex_endpoints: []const CodexEndpoint = &.{},
@@ -808,6 +825,7 @@ pub const SessionTerminalAlias = struct {
 };
 
 pub const AgentSession = struct {
+    live_terminals: []const SessionIdentity = &.{},
     terminals: []const SessionIdentity = &.{},
     terminal_aliases: []const SessionTerminalAlias = &.{},
     metadata: ?CodexThreadMetadata = null,

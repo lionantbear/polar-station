@@ -16,19 +16,18 @@ use crate::{provider_correlation_id, CodexVoiceProvider};
 
 const URL: &str = "https://chatgpt.com/backend-api/transcribe";
 pub const MAX_DICTATE_AUDIO_BYTES: usize = 40 * 32_000;
-const MAX_DICTATE_PACKETS: usize = 2_000;
-const MAX_WEBM_BYTES: usize = 1024 * 1024;
+use polar_voice_codec::webm::{opus_to_webm, MAX_WEBM_BYTES};
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub struct CodexDictateProvider {
-    credentials: Arc<CodexVoiceProvider>,
+    credentials: Arc<crate::auth::VoiceAuth>,
     client: tokio::sync::OnceCell<codex_http_client::HttpClient>,
     retry_after: std::sync::Mutex<Option<codex_http_client::RetryAfter>>,
 }
 
 impl CodexDictateProvider {
     pub fn new(credentials: Arc<CodexVoiceProvider>) -> Self {
-        Self { credentials, client: tokio::sync::OnceCell::new(), retry_after: Default::default() }
+        Self { credentials: credentials.auth.clone(), client: tokio::sync::OnceCell::new(), retry_after: Default::default() }
     }
 
     async fn http_client(&self) -> Result<codex_http_client::HttpClient, VoiceError> {
@@ -157,71 +156,6 @@ fn parse_transcript(body: &[u8]) -> Result<String, VoiceError> {
         .ok_or_else(|| { tracing::warn!(reason="missing_or_nonstring_text", "Dictate response invalid"); VoiceError::TranscriptionInvalid })?;
     if text.trim().is_empty() { return Err(VoiceError::TranscriptionEmpty); }
     Ok(text.to_owned())
-}
-
-/// libwebm owns container serialization. This sink bounds output growth even
-/// for maximum-size valid packets; intermediate compressed audio is zeroed.
-#[derive(Default)]
-struct WebmSink(Zeroizing<Vec<u8>>);
-impl std::io::Write for WebmSink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_WEBM_BYTES.saturating_sub(self.0.len()) {
-            return Err(std::io::Error::other("WebM recording exceeds limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn opus_to_webm<'a>(
-    packets: impl ExactSizeIterator<Item = &'a [u8]>,
-) -> Result<Vec<u8>, VoiceError> {
-    use webm::mux::{AudioCodecId, SegmentBuilder, SegmentMode, Writer};
-    let count = packets.len();
-    if !(polar_voice::MINIMUM_SPEECH_PACKETS as usize
-        ..=MAX_DICTATE_PACKETS)
-        .contains(&count)
-    {
-        return Err(VoiceError::InvalidAudio);
-    }
-    let builder = SegmentBuilder::new(Writer::new_non_seek(WebmSink::default()))
-        .map_err(|_| VoiceError::InvalidAudio)?
-        .set_mode(SegmentMode::Live)
-        .map_err(|_| VoiceError::InvalidAudio)?;
-    // Opus decoding clock is 48 kHz; original capture rate is informational in
-    // OpusHead. No pre-skip is invented: the existing wire has no delay metadata.
-    let (builder, track) = builder
-        .add_audio_track(48_000, 1, AudioCodecId::Opus, None)
-        .map_err(|_| VoiceError::InvalidAudio)?;
-    let mut head = Vec::from(&b"OpusHead"[..]);
-    head.extend_from_slice(&[1, 1]); // version, mono, channel mapping family 0
-    head.extend_from_slice(&0u16.to_le_bytes());
-    head.extend_from_slice(&16_000u32.to_le_bytes());
-    head.extend_from_slice(&0i16.to_le_bytes());
-    head.push(0);
-    let mut segment = builder
-        .set_codec_private(track, &head)
-        .map_err(|_| VoiceError::InvalidAudio)?
-        .build();
-    for (index, packet) in packets.enumerate() {
-        if packet.is_empty()
-            || packet.len() > polar_voice::MAXIMUM_OPUS_PACKET_BYTES
-            || ropus::opus::decoder::opus_packet_get_nb_samples(packet, 48_000) != Ok(960)
-        {
-            return Err(VoiceError::InvalidAudio);
-        }
-        segment
-            .add_frame(track, packet, index as u64 * 20_000_000, true)
-            .map_err(|_| VoiceError::InvalidAudio)?;
-    }
-    let mut sink = segment
-        .finalize(Some(count as u64 * 20_000_000))
-        .map_err(|_| VoiceError::InvalidAudio)?
-        .into_inner();
-    Ok(std::mem::take(&mut *sink.0))
 }
 
 /// Reuse the in-process codec and muxer already used by the voice provider.

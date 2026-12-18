@@ -56,7 +56,7 @@ struct SessionEditorSheet: View {
     let knownSessions: [SessionEditorInteraction.Candidate]
     let layout: NativeWorkspaceLayoutView?
     let agents: [AgentSessionCatalogRowV1]
-    let attach: @MainActor (SessionRowProjectionV1.Identity, @escaping @MainActor (String?) -> Void) -> Void
+    let attach: @MainActor ([SessionRowProjectionV1.Identity], @escaping @MainActor (String?) -> Void) -> Void
     let cancel: @MainActor () -> Void
     let submit: @MainActor (ControlCenterIntentOperationV1, @escaping @MainActor (String?, [String]) -> Void) -> Void
     @FocusState private var nameFocused: Bool
@@ -74,6 +74,7 @@ struct SessionEditorSheet: View {
     @State private var showResumeRunSettings = false
     @State private var templatePopover = false
     @State private var templateName = ""
+    @State private var showingRecovery = false
     @State private var historyFocusRequest = 0
 
     private func field<T>(_ key: WritableKeyPath<SessionEditorInteraction.Draft, T>) -> Binding<T> {
@@ -166,7 +167,7 @@ struct SessionEditorSheet: View {
         knownSessions: [SessionEditorInteraction.Candidate],
         layout: NativeWorkspaceLayoutView?,
         agents: [AgentSessionCatalogRowV1],
-        attach: @escaping @MainActor (SessionRowProjectionV1.Identity, @escaping @MainActor (String?) -> Void) -> Void,
+        attach: @escaping @MainActor ([SessionRowProjectionV1.Identity], @escaping @MainActor (String?) -> Void) -> Void,
         cancel: @escaping @MainActor () -> Void,
         submit:
             @escaping @MainActor (ControlCenterIntentOperationV1, @escaping @MainActor (String?, [String]) -> Void) -> Void
@@ -213,7 +214,7 @@ struct SessionEditorSheet: View {
             } else if showsCreationOptions && agentMode == "resume" {
                 knownSessionPicker.padding(20)
             } else {
-                ScrollView { sessionForm.padding(24).frame(maxWidth: 720, alignment: .leading) }
+                ScrollView { sessionForm.padding(24).frame(maxWidth: showsCreationOptions && sessionType == "codex" ? .infinity : 720, alignment: .leading) }
                     .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
             }
             if pending {
@@ -357,6 +358,49 @@ struct SessionEditorSheet: View {
         Text("Restarts in the existing Pane and resumes the same thread.").foregroundStyle(.secondary)
     }
 
+    @ViewBuilder private var recoveryPanel: some View {
+        if let panel = editor.state?.recovery {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Recover agent terminals").font(.headline)
+                if let message = panel.message { Text(message).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                if panel.busy { ProgressView() }
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(panel.items.indices, id: \.self) { i in
+                            let item = panel.items[i]
+                            Toggle(isOn: Binding(get: { panel.selected.contains(i) }, set: { _ in editor.selectRecovery(i) })) {
+                                VStack(alignment: .leading) {
+                                    Text("\(item.harness) · \(item.title)").lineLimit(1)
+                                    Text(item.state).font(.callout).bold()
+                                    Text(item.original).font(.caption).textSelection(.enabled)
+                                    if let path = item.directory { Text(path).font(.caption).lineLimit(2) }
+                                    if item.verified_ms > 0 {
+                                        Text(Date(timeIntervalSince1970: Double(item.verified_ms) / 1000).formatted()).font(.caption)
+                                    }
+                                }
+                            }.disabled(!item.selectable || panel.busy)
+                            Divider()
+                        }
+                    }
+                }.frame(maxHeight: 360)
+                HStack {
+                    Button("Refresh") { editor.action("load_recovery") }
+                    if panel.next_cursor != nil { Button("Next page") { editor.action("next_recovery") }.disabled(!panel.selected.isEmpty) }
+                    Spacer()
+                    if panel.operation_id != nil {
+                        Button("Check receipt") { editor.action("check_recovery") }
+                        if !panel.ready.isEmpty {
+                            Button("Add to tab") { editor.action("place_recovered") }
+                        }
+                    } else {
+                        Button("Resume selected (\(panel.selected.count))") { editor.action("resume_selected") }
+                            .disabled(panel.selected.isEmpty)
+                    }
+                }.disabled(panel.busy || pending)
+            }.padding(16).frame(width: 520)
+        }
+    }
+
     private var editorHeader: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -367,7 +411,11 @@ struct SessionEditorSheet: View {
                         Text("Shell").tag("shell"); Text("Command").tag("command")
                     }.labelsHidden().frame(width: 100).accessibilityLabel("Type").disabled(binding)
                     Spacer(minLength: 0)
-                    if !binding { modeTab("New", value: "new"); modeTab("Resume", value: "resume") }
+                    if !binding {
+                        Button("Recover…") { showingRecovery = true; editor.action("load_recovery") }
+                            .popover(isPresented: $showingRecovery) { recoveryPanel }
+                        modeTab("New", value: "new"); modeTab("Resume", value: "resume")
+                    }
                 }
             }
             if restarting, let preview = editor.state?.restart_preview {
@@ -567,12 +615,6 @@ struct SessionEditorSheet: View {
 
     private var codexAdvancedOptions: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Picker("Reasoning", selection: runOption(\.reasoning_effort)) {
-                Text(editor.state?.codex_catalog.original_reasoning_effort?.capitalized ?? (restarting ? "Keep current" : "Provider default")).tag("")
-                ForEach(["minimal", "low", "medium", "high", "xhigh"], id: \.self) { effort in
-                    Text(effort.capitalized).tag(effort)
-                }
-            }
             codexPermissionFields
             codexAdvancedFields
             if !restarting { Toggle("YOLO · Skip approvals and sandbox", isOn: field(\.yolo)) }
@@ -590,28 +632,28 @@ struct SessionEditorSheet: View {
     private func codexModelFields(resuming: Bool) -> some View {
         let catalog = editor.state?.codex_catalog
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 14) {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(resuming && !forking ? "Saved provider" : "Model provider").font(.caption.weight(.medium))
-                    if resuming && !forking {
-                        Text(catalog?.providers.first(where: { $0.id == catalog?.original_provider_id })?.label
-                             ?? catalog?.original_provider_id ?? "From the conversation")
-                    } else {
-                        Picker("Model provider", selection: runOption(\.model_provider)) {
-                            Text(forking ? "Choose a provider" : "Server default").tag("")
-                            ForEach(catalog?.providers ?? []) { provider in Text(provider.label).tag(provider.id) }
-                        }.labelsHidden()
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 14) {
+                    providerAndProfile(resuming: resuming).frame(minWidth: 374)
+                    modelAndReasoning.frame(minWidth: 374)
+                }
+                VStack(alignment: .leading, spacing: 12) {
+                    providerAndProfile(resuming: resuming)
+                    modelAndReasoning
+                }
+            }
+            let canRefresh = !resuming && editor.state?.draft.codex_options?.model_provider != nil
+                && catalog?.error == nil && catalog?.profiles_loading != true && catalog?.loading != true
+            if catalog?.profile_status != nil || canRefresh {
+                HStack(alignment: .firstTextBaseline) {
+                    if let summary = catalog?.profile_status {
+                        Text(summary).font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                     }
-                }.frame(minWidth: 144, maxWidth: 240, alignment: .leading)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Model").font(.caption.weight(.medium))
-                    Picker("Model", selection: runOption(\.model)) {
-                        Text(catalog?.model_placeholder ?? "Choose a model").tag("")
-                        ForEach(catalog?.models ?? []) { model in Text(model.id).tag(model.id) }
+                    if canRefresh {
+                        Button("Refresh") { editor.action("retry_codex_run_catalog") }.controlSize(.small)
                     }
-                    .labelsHidden()
-                    .disabled(catalog?.models.isEmpty != false || catalog?.loading == true)
-                }.frame(maxWidth: .infinity)
+                }
             }
             if catalog?.loading == true { ProgressView("Loading model catalog…").controlSize(.small) }
             if let error = catalog?.error {
@@ -623,6 +665,62 @@ struct SessionEditorSheet: View {
                     }
                 }
             }
+        }
+    }
+
+    private func providerAndProfile(resuming: Bool) -> some View {
+        let catalog = editor.state?.codex_catalog
+        return HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(resuming && !forking ? "Saved provider" : "Model provider").font(.caption.weight(.medium))
+                if resuming && !forking {
+                    Text(catalog?.providers.first(where: { $0.id == catalog?.original_provider_id })?.label
+                         ?? catalog?.original_provider_id ?? "From the conversation")
+                } else {
+                    Picker("Model provider", selection: runOption(\.model_provider)) {
+                        Text(forking ? "Choose a provider" : "Server default").tag("")
+                        ForEach(catalog?.providers ?? []) { provider in Text(provider.label).tag(provider.id) }
+                    }.labelsHidden()
+                }
+            }.frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(resuming && !forking ? "Saved Profile" : "Profile").font(.caption.weight(.medium))
+                if resuming && !forking {
+                    Text(catalog?.saved_profile ?? "No profile").lineLimit(1).truncationMode(.middle)
+                } else {
+                    Picker("Profile", selection: runOption(\.profile_name)) {
+                        Text("No profile").tag("")
+                        ForEach(catalog?.profiles ?? [], id: \.self) { Text($0).tag($0) }
+                    }.labelsHidden()
+                    .disabled(editor.state?.draft.codex_options?.model_provider == nil || catalog?.profiles_loading == true)
+                    .help(editor.state?.draft.codex_options?.profile_name ?? "Choose a Profile on the selected Host")
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var modelAndReasoning: some View {
+        let catalog = editor.state?.codex_catalog
+        let efforts = catalog?.efforts ?? []
+        return HStack(alignment: .top, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Model").font(.caption.weight(.medium))
+                Picker("Model", selection: runOption(\.model)) {
+                    Text(catalog?.model_placeholder ?? "Choose a model").tag("")
+                    ForEach(catalog?.models ?? []) { model in Text(model.id).tag(model.id) }
+                }
+                .labelsHidden()
+                .disabled(catalog?.models.isEmpty != false || catalog?.loading == true)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Reasoning").font(.caption.weight(.medium))
+                Picker("Reasoning", selection: runOption(\.reasoning_effort)) {
+                    Text(catalog?.original_reasoning_effort?.capitalized ?? (restarting ? "Keep current" : "Default")).tag("")
+                    ForEach(efforts.isEmpty ? ["minimal", "low", "medium", "high", "xhigh"] : efforts, id: \.self) { effort in
+                        Text(effort.capitalized).tag(effort)
+                    }
+                }.labelsHidden()
+            }.frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -721,6 +819,11 @@ struct SessionEditorSheet: View {
                                             case .second: editor.select(row.id); historyFocusRequest += 1
                                             }
                                         })
+                                    if row.history_mode == "legacy", let badge = editor.state?.legacy_label {
+                                        Text(badge).font(.caption.weight(.semibold)).foregroundStyle(.orange)
+                                            .padding(.horizontal, 8).padding(.vertical, 4)
+                                            .background(Color.orange.opacity(0.12), in: Capsule())
+                                    }
                                 }
                                     .id(row.id)
                                     .help(row.display_name + "\n" + row.cwd)
@@ -795,9 +898,64 @@ struct SessionEditorSheet: View {
             .background(StationTheme.shared.surface, in: RoundedRectangle(cornerRadius: 10))
     }
 
+    private func upgradeCard(_ notice: SessionEditorInteraction.HistoryUpgrade) -> some View {
+        let tint: Color = switch notice.state {
+        case "pending": .blue
+        case "success": .green
+        case "failed", "unknown": .red
+        default: .orange
+        }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if notice.state == "pending" { ProgressView().controlSize(.small) }
+                Label(notice.title, systemImage: "clock.arrow.circlepath")
+                    .font(.headline).foregroundStyle(tint)
+                Spacer(minLength: 4)
+                if let action = notice.action {
+                    Button(action) { editor.action(notice.check_only ? "retry_detail" : "upgrade_history") }
+                        .accessibilityLabel(notice.accessibility)
+                        .buttonStyle(.borderedProminent).tint(tint)
+                }
+            }
+            Text(notice.message).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(tint.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    @ViewBuilder
+    private func historyMetadata(_ row: CodexHistoryThreadV1) -> some View {
+        HStack {
+            Label(row.cwd, systemImage: "folder").lineLimit(1).truncationMode(.middle).help(row.cwd)
+            Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(row.cwd, forType: .string) }
+                label: { Image(systemName: "doc.on.doc") }.help("Copy directory").accessibilityLabel("Copy directory")
+        }.font(.callout).foregroundStyle(.secondary)
+        HStack(spacing: 12) {
+            Image(systemName: "clock")
+            let time = Date(timeIntervalSince1970: Double(row.recency_at ?? row.updated_at))
+            Text(row.recency_at == nil ? "Updated" : "Last activity")
+            Text(time, style: .relative).help(time.formatted())
+            Spacer()
+        }.font(.caption).foregroundStyle(.secondary)
+        historyIdentity
+    }
+
+    private var historyIdentity: some View {
+        HStack(spacing: 8) {
+            Text("Thread ID")
+            Text(originalSessionID).font(.caption.monospaced()).textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Copy ID") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(originalSessionID, forType: .string)
+            }.disabled(originalSessionID.isEmpty)
+        }.font(.caption).foregroundStyle(.secondary)
+    }
+
     private var historyDetails: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let row = history.first(where: { $0.thread_id == originalSessionID }) {
+            if let row = history.first(where: { $0.thread_id == originalSessionID }) ?? detail?.thread, row.thread_id == originalSessionID {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack(alignment: .top) {
                         Text(row.display_name).font(.title3.weight(.semibold)).lineLimit(2).help(row.display_name).textSelection(.enabled)
@@ -805,24 +963,17 @@ struct SessionEditorSheet: View {
                         Text(row.status).font(.caption).padding(.horizontal, 10).padding(.vertical, 5)
                             .background(StationTheme.shared.accent.opacity(0.12), in: Capsule())
                     }
-                    HStack {
-                        Label(row.cwd, systemImage: "folder").lineLimit(1).truncationMode(.middle).help(row.cwd)
-                        Button { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(row.cwd, forType: .string) }
-                            label: { Image(systemName: "doc.on.doc") }.help("Copy directory").accessibilityLabel("Copy directory")
-                    }.font(.callout).foregroundStyle(.secondary)
-                    HStack(spacing: 12) {
-                        Image(systemName: "clock")
-                        let time = Date(timeIntervalSince1970: Double(row.recency_at ?? row.updated_at))
-                        Text(row.recency_at == nil ? "Updated" : "Last activity")
-                        Text(time, style: .relative).help(time.formatted())
-                        Spacer()
-                        Text(String(row.thread_id.prefix(8))).font(.caption.monospaced()).help(row.thread_id)
-                        Button("Copy ID") { NSPasteboard.general.clearContents(); NSPasteboard.general.setString(row.thread_id, forType: .string) }
-                    }.font(.caption).foregroundStyle(.secondary)
+                    if editor.state?.history_upgrade == nil {
+                        historyMetadata(row)
+                    }
                 }.padding(16)
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if let notice = editor.state?.history_upgrade {
+                            upgradeCard(notice)
+                            historyMetadata(row)
+                        }
                         if let preview = row.preview, !preview.isEmpty, preview != row.display_name {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label("Opening preview", systemImage: "text.bubble").font(.subheadline.weight(.semibold))
@@ -835,7 +986,7 @@ struct SessionEditorSheet: View {
                         if let detail, detail.thread.id == row.id {
                             if let text = detail.user_text { messageCard("You", icon: "person.crop.circle", text: text) }
                             if let text = detail.assistant_text { messageCard("Codex", icon: "sparkles", text: text) }
-                            if detail.user_text == nil && detail.assistant_text == nil { Label("No messages yet", systemImage: "bubble.left.and.bubble.right").foregroundStyle(.secondary).padding(24) }
+                            if detail.upgrade == nil && detail.user_text == nil && detail.assistant_text == nil { Label("No messages yet", systemImage: "bubble.left.and.bubble.right").foregroundStyle(.secondary).padding(24) }
                         }
                         if let detailError {
                             Label(detailError, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
@@ -843,6 +994,14 @@ struct SessionEditorSheet: View {
                         }
                     }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
                 }
+            } else if !originalSessionID.isEmpty {
+                historyIdentity.padding(16)
+                if detailLoading { ProgressView("Loading latest exchange…") }
+                if let detailError {
+                    Label(detailError, systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    Button("Retry") { editor.action("retry_detail") }
+                }
+                Spacer()
             } else {
                 Spacer()
                 Label("Select a conversation to see its details", systemImage: "bubble.left.and.text.bubble.right")

@@ -58,6 +58,30 @@ impl SshSocketForward {
             .await
             .map_err(|e| e.code().as_str())?
             .ok_or("ssh_target_unavailable")?;
+        Self::on_lease(&network.ssh, lease, destination).await
+    }
+
+    /// Keep the gateway on the very transport that supplied its address.
+    #[cfg(feature = "codex-control")]
+    pub(super) async fn loopback_on_same_connection(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> Result<Self, &'static str> {
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err("invalid_forward_address");
+        }
+        let target = SshForwardAddress::Tcp {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
+        Self::on_lease(&self.manager, self.lease.clone(), target).await
+    }
+
+    async fn on_lease(
+        manager: &SshConnectionManager,
+        lease: SshConnectionLease,
+        destination: SshForwardAddress,
+    ) -> Result<Self, &'static str> {
         let root = platform_ssh_runtime_root()
             .parent()
             .ok_or("forward_path_unavailable")?
@@ -74,15 +98,14 @@ impl SshSocketForward {
         let local = socket.to_str().ok_or("invalid_forward_socket")?;
         validate_local_socket(local)?;
         let rule = SshLocalForward { bind: SshForwardAddress::Unix(socket.clone()), target: destination };
-        network
-            .ssh
+        manager
             .validate(&lease)
             .await
             .map_err(|e| e.code().as_str())?;
         // Claim ownership before the command: a lost control reply may still have
         // created the forward, so cancellation must also run on failed startup.
         let forward = Self {
-            manager: network.ssh.clone(),
+            manager: manager.clone(),
             lease,
             rule,
             directory: Some(directory),

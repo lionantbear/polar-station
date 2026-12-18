@@ -541,7 +541,7 @@ pub enum ClientApplicationMessage {
     ColumbusV1(Box<crate::columbus::ColumbusRequest>),
     CodexV1(Box<crate::CodexRequestEnvelopeV1>),
     NotificationV1(Box<crate::NotificationRequestEnvelopeV1>),
-    ControlCenterV1(ControlCenterRequestEnvelopeV1),
+    ControlCenterV1(Box<ControlCenterRequestEnvelopeV1>),
     InboxV1(Box<crate::InboxRequestEnvelopeV1>),
     ResourcesV1(Box<ResourcesRequestEnvelopeV1>),
     SettingsV1(Box<crate::SettingsRequestEnvelopeV1>),

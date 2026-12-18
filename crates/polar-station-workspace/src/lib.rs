@@ -12,6 +12,7 @@ mod ids;
 mod layout;
 mod model;
 pub mod pane_placement;
+pub mod pane_switcher;
 mod projection;
 mod reference_index;
 mod runtime;

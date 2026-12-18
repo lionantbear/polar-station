@@ -27,6 +27,8 @@ use crate::desktop_terminal::{ContentPort, DesktopTerminal, DesktopTerminalChann
 
 pub mod backend;
 mod preferences;
+mod terminal_views;
+pub use terminal_views::TerminalView;
 mod requests;
 pub use requests::RequestFailure;
 
@@ -369,6 +371,7 @@ enum DesktopWorkerRequest {
 }
 
 pub struct DesktopClient {
+    direct: Arc<DirectContentPorts>,
     backend: Arc<Mutex<backend::BackendState>>,
     config: DesktopClientConfig,
     state: Arc<Mutex<DesktopClientStateMachine>>,
@@ -389,12 +392,18 @@ impl DesktopClient {
         crate::operation_trace::init();
         tracing::info!(target: "polar_station_operation", component="Desktop", event="desktop_client_created");
         config.validate()?;
-        if let LocalClientFrame::Register { frontend_instance_id, .. } = &mut config.registration {
+        if let LocalClientFrame::Register { frontend_instance_id, host_control_versions, .. } = &mut config.registration {
+            let versions = host_control_versions.get_or_insert_default();
+            if versions.desktop.is_some_and(|v| v != polar_station_protocol::DESKTOP_CONTROL_CONTRACT_VERSION) {
+                bail!("Desktop registration version differs from the running client");
+            }
+            versions.desktop = Some(polar_station_protocol::DESKTOP_CONTROL_CONTRACT_VERSION);
             *frontend_instance_id = Some(polar_identity::generation::new_uuid_v4().to_string());
         }
         let mut backend=backend::BackendState::new(config.socket_path.clone());
         backend.initialized=config.client_state_path.is_none();
         Ok(Self {
+            direct: Arc::default(),
             backend: Arc::new(Mutex::new(backend)),
             state: Arc::new(Mutex::new(DesktopClientStateMachine::new_with_extensions(
                 config.event_capacity,
@@ -428,6 +437,7 @@ impl DesktopClient {
         let content_drained = self.content_drained.clone();
         let backend = self.backend.clone();
         let backend_retry = retry.clone();
+        let direct = self.direct.clone();
         let worker_content=content.clone();
         let instance = match &config.registration {LocalClientFrame::Register {frontend_instance_id,..}=>frontend_instance_id.clone().unwrap_or_default(),_=>String::new()};
         let worker = thread::Builder::new()
@@ -453,7 +463,7 @@ impl DesktopClient {
                         // A stalled content endpoint cannot block Host events.
                         tokio::join!(
                             run_content_worker(
-                                content_rx,
+                                direct, content_rx,
                                 state.clone(),
                                 wake.clone(),
                                 content_drained,
@@ -708,21 +718,18 @@ enum ContentWorkerResult {
 
 #[derive(Default)]
 struct DirectContentPorts {
+    views: Mutex<terminal_views::Views>,
     ports: Mutex<std::collections::BTreeMap<DesktopTerminalChannel, ContentPort>>,
     registered: Notify,
 }
 
 impl DirectContentPorts {
-    async fn wait_for(&self, request: &PaneContentRequestV1) -> ContentPort {
-        let key = DesktopTerminalChannel {
-            id: request.channel_id.clone(),
-            generation: request.channel_generation,
-        };
+    async fn wait_for(&self, key: &DesktopTerminalChannel) -> ContentPort {
         loop {
             let registered = self.registered.notified();
             tokio::pin!(registered);
             registered.as_mut().enable();
-            if let Some(port) = self.ports.lock().unwrap_or_else(|error| error.into_inner()).get(&key).cloned() {
+            if let Some(port) = self.ports.lock().unwrap_or_else(|error| error.into_inner()).get(key).cloned() {
                 return port;
             }
             registered.await;
@@ -732,6 +739,7 @@ impl DirectContentPorts {
 
 #[allow(clippy::too_many_arguments)]
 async fn run_content_worker(
+    direct: Arc<DirectContentPorts>,
     mut incoming: mpsc::Receiver<DesktopWorkerRequest>,
     state: Arc<Mutex<DesktopClientStateMachine>>,
     wake: Wake,
@@ -745,7 +753,7 @@ async fn run_content_worker(
     use std::collections::BTreeMap;
     let mut jobs = tokio::task::JoinSet::new();
     let mut terminals = tokio::task::JoinSet::new();
-    let direct = Arc::new(DirectContentPorts::default());
+
     let mut directory_notifications = crate::local_ipc::socket_readiness::DirectoryNotifications::default();
     let mut persistence = tokio::task::JoinSet::new();
     let mut pending_native = std::collections::VecDeque::new();
@@ -878,6 +886,7 @@ async fn run_content_worker(
                         let event=backend::finish(request,result,&backend,&state,&retry,idle);
                         if matches!(event,DesktopClientEvent::BackendCompleted {switched:true,..}) {
                             terminals.abort_all();
+                            *direct.views.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
                             direct.ports.lock().unwrap_or_else(|error| error.into_inner()).clear();
                             for (_,handle,_) in current.values() {handle.abort();}
                             current.clear();
@@ -988,7 +997,9 @@ async fn observe_direct_content(
     drained: &Notify,
 ) -> PaneContentResponseV1 {
     use crate::terminal_content::recovery_response;
-    let mut view = direct.wait_for(request).await.recovery;
+    let key = DesktopTerminalChannel { id: request.channel_id.clone(), generation: request.channel_generation };
+    let owner = direct.views.lock().unwrap_or_else(|e| e.into_inner()).owner(&key);
+    let mut view = direct.wait_for(&owner).await.recovery;
     loop {
         let projection = view.borrow_and_update().clone();
         publish_recovery_event(recovery_response(request, projection), state, wake, drained).await;
@@ -1002,10 +1013,24 @@ async fn exchange_direct_content(
     request: &PaneContentRequestV1,
     direct: &DirectContentPorts,
 ) -> PaneContentResponseV1 {
+    let key = DesktopTerminalChannel { id: request.channel_id.clone(), generation: request.channel_generation };
+    let identity = crate::terminal_content::ResponseIdentity::from(request);
+    let owner = match direct.views.lock().unwrap_or_else(|e| e.into_inner()).route(&key, &request.command) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return identity.detached(),
+        Err(_) => return identity.rejected("stale_terminal_view", "Terminal view changed.", false),
+    };
+    let mut routed = request.clone();
+    routed.channel_id.clone_from(&owner.id);
+    routed.channel_generation = owner.generation;
     match tokio::time::timeout(IO_TIMEOUT, async {
-        direct.wait_for(request).await.exchange(request.clone()).await
+        direct.wait_for(&owner).await.exchange(routed).await
     }).await {
-        Ok(Ok(response)) => response,
+        Ok(Ok(mut response)) => {
+            response.channel_id = key.id;
+            response.channel_generation = key.generation;
+            response
+        },
         _ => crate::terminal_content::ResponseIdentity::from(request).rejected(
             "content_outcome_unknown",
             "The direct terminal operation could not be confirmed. Check the current binding before retrying.",

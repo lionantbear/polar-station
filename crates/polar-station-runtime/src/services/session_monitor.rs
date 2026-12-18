@@ -6,55 +6,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 
-use polar_tmux_core::{TmuxClient, TmuxControlConnection, TmuxControlEvent, TmuxSessionBinding};
 use polar_station_protocol::{
     SessionAttentionConfidenceV1, SessionAttentionProjectionV1, SessionAttentionSourceV1,
     SessionAttentionStateV1, SessionKeyV1, SessionMonitorHealthV1, SessionSummaryFreshnessV1,
     SshTransportGenerationV1,
 };
+use polar_tmux_core::{TmuxClient, TmuxControlConnection, TmuxControlEvent, TmuxSessionBinding};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use super::codex_monitor::{decode_codex_title, parse_codex_event_queue, CodexTitleState};
 use super::session_lifecycle::SessionLifecycle;
-use super::session_registry::SessionRegistry;
 
-#[derive(Clone)]
+
+#[derive(Clone, Default)]
 pub struct SessionMonitorSupervisor {
     lifecycle: Option<Arc<SessionLifecycle>>,
-    tasks: Arc<Mutex<BTreeMap<SessionKeyV1, RunningSessionMonitor>>>,
     connections:
         Arc<Mutex<BTreeMap<polar_station_protocol::ExecutionTarget, TargetMonitorConnection>>>,
-    enabled: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
-    codex_title_detection: Arc<AtomicBool>,
-}
-
-struct RunningSessionMonitor {
-    transport_generation: Option<SshTransportGenerationV1>,
-    client: TmuxClient,
-    connection: TmuxControlConnection,
-    registry: SessionRegistry,
-    task: Option<JoinHandle<()>>,
 }
 
 struct TargetMonitorConnection {
+    server: Option<String>,
     generation: Option<SshTransportGenerationV1>,
     connection: TmuxControlConnection,
     observer: JoinHandle<()>,
-}
-
-impl Default for SessionMonitorSupervisor {
-    fn default() -> Self {
-        Self {
-            lifecycle: None,
-            tasks: Default::default(),
-            connections: Default::default(),
-            enabled: Arc::new(AtomicBool::new(true)),
-            stopping: Arc::new(AtomicBool::new(false)),
-            codex_title_detection: Arc::new(AtomicBool::new(true)),
-        }
-    }
 }
 
 impl SessionMonitorSupervisor {
@@ -67,28 +43,37 @@ impl SessionMonitorSupervisor {
         &self,
         target: &polar_station_protocol::ExecutionTarget,
         client: TmuxClient,
-        session_ids: impl IntoIterator<Item = String>,
+        session_id: Option<String>,
         transport_generation: Option<SshTransportGenerationV1>,
-        registry: SessionRegistry,
         registered: Option<crate::target_registry::RegisteredTarget>,
     ) -> anyhow::Result<()> {
-        let incoming = session_ids
-            .into_iter()
-            .map(|tmux_session_id| SessionKeyV1 {
-                execution_target: target.clone(),
-                tmux_session_id,
-            })
-            .collect::<BTreeSet<_>>();
-        if incoming.is_empty() {
+        let Some(first) = session_id else {
             self.stop_target(target).await;
             return Ok(());
-        }
+        };
         let (connection, newly_started) = {
+            let binding = if let Some(owner) = &self.lifecycle {
+                Some(
+                    owner
+                        .attachment_binding(target.as_str(), &first, transport_generation.as_ref())
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Session binding unavailable for target monitor")
+                        })?,
+                )
+            } else {
+                None
+            };
             let mut connections = self.connections.lock().await;
-            if connections
-                .get(target)
-                .is_some_and(|c| c.generation != transport_generation || c.connection.is_closed())
-            {
+            if self.stopping.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            if connections.get(target).is_some_and(|c| {
+                c.generation != transport_generation
+                    || c.server != binding.as_ref().map(|b| b.server_generation.clone())
+                    || c.connection.is_closed()
+                    || c.observer.is_finished()
+            }) {
                 if let Some(old) = connections.remove(target) {
                     old.observer.abort();
                     old.connection.close();
@@ -97,60 +82,40 @@ impl SessionMonitorSupervisor {
             if let Some(existing) = connections.get(target) {
                 (existing.connection.clone(), false)
             } else {
-                let first = incoming.first().unwrap();
-                let binding = if let Some(lifecycle) = &self.lifecycle {
-                    match lifecycle
-                        .attachment_binding(
-                            target.as_str(),
-                            &first.tmux_session_id,
-                            transport_generation.as_ref(),
-                        )
-                        .await
-                    {
-                        Ok(Some(binding)) => Some(binding),
-                        _ => {
-                            if let Ok(id) =
-                                polar_station_workspace::ExecutionTargetId::new(target.to_string())
-                            {
-                                lifecycle.request_refresh_if_idle(id);
-                            }
-                            anyhow::bail!("Session binding unavailable for target monitor");
-                        }
-                    }
-                } else {
-                    None
-                };
                 let runtime_id = binding
                     .as_ref()
-                    .map_or(first.tmux_session_id.as_str(), |b| b.session_id.as_str());
+                    .map_or(first.as_str(), |b| b.session_id.as_str());
                 let connection = start_control_connection(&client, runtime_id, binding.as_ref())
                     .map_err(anyhow::Error::msg)?;
                 let mut events = connection.subscribe();
                 let lifecycle = self.lifecycle.clone();
+                let server = binding.as_ref().map(|b| b.server_generation.clone());
+                let observed_server = server.clone();
                 let target_id = target.clone();
+                let generation = transport_generation.clone();
                 let observer = tokio::spawn(async move {
+                    use tokio::sync::broadcast::error::RecvError;
+                    let Some(owner) = lifecycle else { return };
                     loop {
-                        let event = events.recv().await;
-                        let ended = matches!(
-                            event,
-                            Ok(TmuxControlEvent::Exit)
-                                | Err(tokio::sync::broadcast::error::RecvError::Closed)
-                        );
-                        let changed = ended || matches!(event,
-                            Ok(TmuxControlEvent::Lifecycle(polar_tmux_core::TmuxControlLifecycleEvent::SessionsChanged
-                                | polar_tmux_core::TmuxControlLifecycleEvent::SessionRenamed { .. }
-                                | polar_tmux_core::TmuxControlLifecycleEvent::WindowAdded { .. }
-                                | polar_tmux_core::TmuxControlLifecycleEvent::WindowClosed { .. }))
-                            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)));
-                        if changed {
-                            if let Some(lifecycle) = &lifecycle {
-                                if let Ok(target) = polar_station_workspace::ExecutionTargetId::new(
-                                    target_id.to_string(),
-                                ) {
-                                    lifecycle.request_refresh(target);
-                                }
+                        let event = match events.recv().await {
+                            Ok(event) => event,
+                            Err(RecvError::Closed) => TmuxControlEvent::Exit,
+                            Err(RecvError::Lagged(count)) => {
+                                tracing::warn!(target: "polar_station_operation", component="Sessions", event="structure_lagged", count);
+                                // The pending target verification covers the skipped suffix.
+                                events = events.resubscribe();
+                                TmuxControlEvent::CommandFailed
                             }
-                        }
+                        };
+                        let ended = matches!(event, TmuxControlEvent::Exit);
+                        owner
+                            .structure_event(
+                                target_id.as_str(),
+                                generation.as_ref(),
+                                observed_server.as_deref(),
+                                event,
+                            )
+                            .await;
                         if ended {
                             break;
                         }
@@ -159,6 +124,7 @@ impl SessionMonitorSupervisor {
                 connections.insert(
                     target.clone(),
                     TargetMonitorConnection {
+                        server,
                         generation: transport_generation.clone(),
                         connection: connection.clone(),
                         observer,
@@ -170,73 +136,12 @@ impl SessionMonitorSupervisor {
         if let Some(registered) = registered {
             registered.install_control_connection(transport_generation.clone(), connection.clone());
         }
-        let client = client.with_control_connection(connection.clone());
-        let mut tasks = self.tasks.lock().await;
-        if self.stopping.load(Ordering::Acquire) {
-            connection.close();
-            return Ok(());
-        }
-        let stale = tasks
-            .iter()
-            .filter(|(key, running)| {
-                &key.execution_target == target
-                    && (!incoming.contains(*key)
-                        || !running.connection.same_connection(&connection)
-                        || running.transport_generation != transport_generation
-                        || running.task.as_ref().is_some_and(JoinHandle::is_finished))
-            })
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
-        for key in stale {
-            if let Some(running) = tasks.remove(&key) {
-                if let Some(task) = running.task {
-                    task.abort();
-                    let _ = task.await;
-                }
-            }
-        }
-        for key in incoming {
-            if tasks.contains_key(&key) {
-                continue;
-            }
-            let events = connection.subscribe();
-            let monitor_client = client.clone();
-            let monitor_registry = registry.clone();
-            let monitor_key = key.clone();
-            let task =
-                (self.enabled.load(Ordering::Relaxed) || self.lifecycle.is_some()).then(|| {
-                    let codex_titles = self.codex_title_detection.clone();
-                    let lifecycle = self.lifecycle.clone();
-                    let attention_enabled = self.enabled.clone();
-                    let transport = transport_generation.clone();
-                    tokio::spawn(async move {
-                        run_session_monitor(
-                            monitor_client,
-                            monitor_key,
-                            monitor_registry,
-                            codex_titles,
-                            lifecycle,
-                            attention_enabled,
-                            transport,
-                            events,
-                        )
-                        .await;
-                    })
-                });
-            tasks.insert(
-                key,
-                RunningSessionMonitor {
-                    transport_generation: transport_generation.clone(),
-                    client: client.clone(),
-                    connection: connection.clone(),
-                    registry: registry.clone(),
-                    task,
-                },
-            );
-        }
-        drop(tasks);
         if newly_started {
             connection.wait_ready().await.map_err(anyhow::Error::msg)?;
+            if let Some(owner) = &self.lifecycle {
+                // Close the gap between the initial read and attaching the observer.
+                owner.inspect_structure(target.as_str(), true);
+            }
         }
         Ok(())
     }
@@ -247,23 +152,6 @@ impl SessionMonitorSupervisor {
             old.observer.abort();
             old.connection.shutdown().await;
         }
-        let mut tasks = self.tasks.lock().await;
-        if self.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        let keys = tasks
-            .keys()
-            .filter(|key| &key.execution_target == target)
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(running) = tasks.remove(&key) {
-                if let Some(task) = running.task {
-                    task.abort();
-                    let _ = task.await;
-                }
-            }
-        }
     }
 
     pub async fn shutdown(&self) {
@@ -272,124 +160,6 @@ impl SessionMonitorSupervisor {
         for (_, connection) in connections {
             connection.observer.abort();
             connection.connection.shutdown().await;
-        }
-        let tasks = std::mem::take(&mut *self.tasks.lock().await);
-        for (_, running) in tasks {
-            if let Some(task) = running.task {
-                task.abort();
-                // Await cancellation so the owned tmux child is killed before Host exit.
-                let _ = task.await;
-            }
-        }
-    }
-
-    pub async fn configure(&self, enabled: bool, codex_title_detection: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
-        self.codex_title_detection
-            .store(codex_title_detection, Ordering::Relaxed);
-        let mut tasks = self.tasks.lock().await;
-        if self.stopping.load(Ordering::Acquire) {
-            return;
-        }
-        for (key, running) in tasks.iter_mut() {
-            if !enabled && self.lifecycle.is_none() {
-                if let Some(task) = running.task.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
-                let _ = running
-                    .registry
-                    .mark_monitor_disconnected(key, "tmux monitoring disabled in Settings")
-                    .await;
-            } else if running.task.as_ref().is_none_or(JoinHandle::is_finished) {
-                let client = running.client.clone();
-                let registry = running.registry.clone();
-                let monitor_key = key.clone();
-                let codex_titles = self.codex_title_detection.clone();
-                let lifecycle = self.lifecycle.clone();
-                let attention_enabled = self.enabled.clone();
-                let transport = running.transport_generation.clone();
-                let events = running.connection.subscribe();
-                running.task = Some(tokio::spawn(async move {
-                    run_session_monitor(
-                        client,
-                        monitor_key,
-                        registry,
-                        codex_titles,
-                        lifecycle,
-                        attention_enabled,
-                        transport,
-                        events,
-                    )
-                    .await;
-                }));
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)] // Existing reduction inputs plus its target-owned event feed.
-async fn run_session_monitor(
-    client: TmuxClient,
-    key: SessionKeyV1,
-    registry: SessionRegistry,
-    codex_title_detection: Arc<AtomicBool>,
-    lifecycle: Option<Arc<SessionLifecycle>>,
-    attention_enabled: Arc<AtomicBool>,
-    transport: Option<SshTransportGenerationV1>,
-    events: tokio::sync::broadcast::Receiver<TmuxControlEvent>,
-) {
-    let binding = match &lifecycle {
-        Some(lifecycle) => match lifecycle
-            .attachment_binding(
-                key.execution_target.as_str(),
-                &key.tmux_session_id,
-                transport.as_ref(),
-            )
-            .await
-        {
-            Ok(Some(binding)) => Some(binding),
-            _ => {
-                report_existence_change(&Some(lifecycle.clone()), &key, &registry).await;
-                return;
-            }
-        },
-        None => None,
-    };
-    let runtime_id = binding
-        .as_ref()
-        .map_or(key.tmux_session_id.as_str(), |b| b.session_id.as_str());
-    let _ = observe_control_mode(
-        events,
-        &client,
-        &key,
-        runtime_id,
-        &registry,
-        &codex_title_detection,
-        lifecycle.as_deref(),
-        &attention_enabled,
-        binding.as_ref(),
-        transport.as_ref(),
-    )
-    .await;
-    let _ = registry
-        .mark_monitor_disconnected(&key, "tmux monitor reconnecting")
-        .await;
-}
-
-async fn report_existence_change(
-    lifecycle: &Option<Arc<SessionLifecycle>>,
-    key: &SessionKeyV1,
-    registry: &SessionRegistry,
-) {
-    let _ = registry
-        .mark_monitor_disconnected(key, "Session existence needs confirmation")
-        .await;
-    if let Some(lifecycle) = lifecycle {
-        if let Ok(target) =
-            polar_station_workspace::ExecutionTargetId::new(key.execution_target.to_string())
-        {
-            lifecycle.request_refresh(target);
         }
     }
 }
@@ -402,7 +172,10 @@ fn start_control_connection(
     let plan = client
         .target_control_mode_plan(runtime_id, binding)
         .map_err(|error| error.to_string())?;
-    if let Some(connection) = client.start_remote_control(&plan).map_err(|error| error.to_string())? {
+    if let Some(connection) = client
+        .start_remote_control(&plan)
+        .map_err(|error| error.to_string())?
+    {
         return Ok(connection);
     }
     let mut command = tokio::process::Command::new(&plan.program);
@@ -421,216 +194,6 @@ fn start_control_connection(
         .spawn()
         .map_err(|_| "tmux Control Mode process could not start".to_owned())?;
     TmuxControlConnection::from_bootstrapped_child(child).map_err(|error| error.to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn observe_control_mode(
-    mut events: tokio::sync::broadcast::Receiver<TmuxControlEvent>,
-    client: &TmuxClient,
-    key: &SessionKeyV1,
-    runtime_id: &str,
-    registry: &SessionRegistry,
-    codex_title_detection: &AtomicBool,
-    lifecycle: Option<&SessionLifecycle>,
-    attention_enabled: &AtomicBool,
-    binding: Option<&TmuxSessionBinding>,
-    transport: Option<&SshTransportGenerationV1>,
-) -> Result<(), String> {
-    let mut observations = ControlObservations::default();
-    let expected_subscriptions = polar_tmux_core::target_subscription_commands().len();
-    let mut initialized_subscriptions = BTreeSet::new();
-    let mut connected = false;
-    loop {
-        let event = events
-            .recv()
-            .await
-            .map_err(|_| "tmux target subscription lost".to_owned())?;
-        if matches!(event, TmuxControlEvent::Exit) {
-            return Ok(());
-        }
-        if matches!(event, TmuxControlEvent::CommandFailed) {
-            return Err("tmux Control Mode rejected a subscription command".to_owned());
-        }
-        if let TmuxControlEvent::SubscriptionChanged {
-            name,
-            session_id,
-            window_id,
-            pane_id,
-            value,
-            ..
-        } = event
-        {
-            if session_id != runtime_id {
-                continue;
-            }
-            initialized_subscriptions.insert(name.clone());
-            if name == "attached-clients" {
-                if let (Some(lifecycle), Some(binding)) = (lifecycle, binding) {
-                    if let Ok(count) = value.parse::<u32>() {
-                        lifecycle
-                            .observe_attached_clients(
-                                key.execution_target.as_str(),
-                                &key.tmux_session_id,
-                                binding,
-                                transport,
-                                count,
-                            )
-                            .await;
-                    }
-                }
-            }
-            if name == "pane-dead" && value == "1" {
-                if let Some(lifecycle) = lifecycle {
-                    let _ = lifecycle
-                        .observe_completion(
-                            client,
-                            key.execution_target.as_str(),
-                            &key.tmux_session_id,
-                        )
-                        .await;
-                }
-            }
-            if !attention_enabled.load(Ordering::Relaxed)
-                || registry.protocol_owns_attention(key).await
-            {
-                continue;
-            }
-            observations
-                .observe(
-                    &name,
-                    &window_id,
-                    &pane_id,
-                    &value,
-                    client,
-                    key,
-                    registry,
-                    codex_title_detection.load(Ordering::Relaxed),
-                )
-                .await;
-            if !connected && initialized_subscriptions.len() >= expected_subscriptions {
-                let _ = registry.mark_monitor_connected(key, now_ms()).await;
-                connected = true;
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct ControlObservations {
-    values: BTreeMap<(String, String, String), String>,
-    pane_commands: BTreeMap<String, String>,
-    pane_titles: BTreeMap<String, String>,
-    codex_titles: BTreeMap<String, CodexTitleState>,
-}
-
-impl ControlObservations {
-    #[allow(clippy::too_many_arguments)]
-    async fn observe(
-        &mut self,
-        name: &str,
-        window_id: &str,
-        pane_id: &str,
-        value: &str,
-        client: &TmuxClient,
-        key: &SessionKeyV1,
-        registry: &SessionRegistry,
-        codex_title_detection: bool,
-    ) {
-        let observation_key = (name.to_owned(), window_id.to_owned(), pane_id.to_owned());
-        let previous = self.values.insert(observation_key, value.to_owned());
-        if previous.as_deref() == Some(value) {
-            return;
-        }
-        match name {
-            "window-activity" if previous.is_some() => {
-                let _ = registry
-                    .observe_monitor_activity(key, window_id, client.clone(), now_ms())
-                    .await;
-            }
-            "window-bell" if previous.as_deref() == Some("0") && value == "1" => {
-                let _ = registry.observe_monitor_bell(key, now_ms()).await;
-            }
-            "pane-command" if codex_title_detection => {
-                self.pane_commands
-                    .insert(pane_id.to_owned(), value.to_owned());
-                self.observe_codex_title(pane_id, key, registry).await;
-            }
-            "pane-title" if codex_title_detection => {
-                self.pane_titles
-                    .insert(pane_id.to_owned(), value.to_owned());
-                self.observe_codex_title(pane_id, key, registry).await;
-            }
-            "agent-events" if !value.is_empty() => {
-                if let Ok(events) = parse_codex_event_queue(value) {
-                    for event in events {
-                        let _ = registry
-                            .observe_monitor_direct(
-                                key,
-                                SessionAttentionStateV1::ReviewReady,
-                                SessionAttentionSourceV1::AgentHook,
-                                vec!["Codex turn completed".to_owned()],
-                                Some(event.event_id),
-                                now_ms(),
-                            )
-                            .await;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    async fn observe_codex_title(
-        &mut self,
-        pane_id: &str,
-        key: &SessionKeyV1,
-        registry: &SessionRegistry,
-    ) {
-        let (Some(command), Some(title)) = (
-            self.pane_commands.get(pane_id),
-            self.pane_titles.get(pane_id),
-        ) else {
-            return;
-        };
-        let Some(next) = decode_codex_title(command, title) else {
-            return;
-        };
-        let previous = self.codex_titles.insert(pane_id.to_owned(), next);
-        if previous == Some(next) {
-            return;
-        }
-        let (state, summary) = match next {
-            CodexTitleState::Working => (SessionAttentionStateV1::Working, "Codex is working"),
-            CodexTitleState::ActionRequired => (
-                SessionAttentionStateV1::NeedsAttention,
-                "Codex requires attention",
-            ),
-            CodexTitleState::Ready if previous == Some(CodexTitleState::Working) => (
-                SessionAttentionStateV1::ReviewReady,
-                "Codex is ready for review",
-            ),
-            CodexTitleState::Ready => return,
-        };
-        let _ = registry
-            .observe_monitor_direct(
-                key,
-                state,
-                SessionAttentionSourceV1::PaneTitle,
-                vec![summary.to_owned()],
-                None,
-                now_ms(),
-            )
-            .await;
-    }
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -653,11 +216,7 @@ pub struct SessionMonitorReducer {
 }
 
 impl SessionMonitorReducer {
-    pub fn observe_activity(
-        &mut self,
-        key: &SessionKeyV1,
-        now_ms: u64,
-    ) -> MonitorActivityUpdate {
+    pub fn observe_activity(&mut self, key: &SessionKeyV1, now_ms: u64) -> MonitorActivityUpdate {
         let entry = self
             .sessions
             .entry(key.clone())

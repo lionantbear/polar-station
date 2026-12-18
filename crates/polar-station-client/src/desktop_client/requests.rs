@@ -152,18 +152,18 @@ impl Requests {
                 request: ClientApplicationMessage::ControlCenterV1(request),
             } => match &request.command {
                 ControlCenterCommandV1::SessionEditor {
+                    request: SessionEditorRequestV1::UpgradeHistory { .. },
+                } => (Duration::from_secs(120), false),
+                ControlCenterCommandV1::SessionEditor { request }
+                    if let Some(deadline) = request.ssh_interaction_timeout() =>
+                    (deadline, false),
+                ControlCenterCommandV1::SessionEditor {
                     // Touch ID allows 45 seconds and must not hold the editor write queue.
                     request: SessionEditorRequestV1::ReleaseSshKey { .. },
                 } => (Duration::from_secs(55), false),
                 ControlCenterCommandV1::SessionEditor {
                     request: SessionEditorRequestV1::DiscoverSshHostKey { .. },
                 } => (Duration::from_secs(20), false),
-                ControlCenterCommandV1::SessionEditor {
-                    request: SessionEditorRequestV1::ProbeSshDestination { identity, .. },
-                } => (Duration::from_secs(if identity.is_some() { 50 } else { 20 }), false),
-                ControlCenterCommandV1::SessionEditor {
-                    request: SessionEditorRequestV1::ApplySshHost { machine, .. },
-                } => (Duration::from_secs(if machine.identity.is_some() { 55 } else { 25 }), false),
                 ControlCenterCommandV1::SessionEditor {
                     request: SessionEditorRequestV1::InstallReplacementSshKey { .. }
                         | SessionEditorRequestV1::RevokePreviousSshKey { .. },
@@ -211,6 +211,7 @@ impl Requests {
                     | "get_ui"
                     | "get_settings"
                     | "get_bindings"
+                    | "get_session_bindings"
                     | "get_binding"
                     | "get_completions"
                     | "get_receipt"

@@ -12,14 +12,15 @@ pub(crate) use codex_app_server_client::TypedRequestError;
 pub(crate) use codex_app_server_protocol::{
     AskForApproval, ClientRequest, CommandExecutionApprovalDecision,
     CommandExecutionRequestApprovalParams, CommandExecutionRequestApprovalResponse,
-    DynamicToolCallOutputContentItem, DynamicToolCallResponse,
-    DynamicToolFunctionSpec, DynamicToolSpec, ErrorNotification, FileChangeApprovalDecision,
+    DynamicToolCallOutputContentItem, DynamicToolCallResponse, DynamicToolFunctionSpec,
+    DynamicToolSpec, ErrorNotification, FileChangeApprovalDecision,
     FileChangeRequestApprovalParams, FileChangeRequestApprovalResponse, ItemCompletedNotification,
     ItemStartedNotification, JSONRPCErrorError, ModelListParams, ModelListResponse, RequestId,
-    SandboxMode, SandboxPolicy, ServerNotification, ServerRequest, ThreadItem, ThreadItemPayload, ThreadReadParams,
-    ThreadReadResponse, ThreadResumeParams, ThreadStartParams, ThreadStartResponse,
-    ToolRequestUserInputResponse, Turn, TurnError, TurnInterruptParams, TurnInterruptResponse,
-    TurnPlanStep, TurnPlanStepStatus, TurnStartParams, TurnStartResponse, TurnStatus, UserInput,
+    SandboxMode, SandboxPolicy, ServerNotification, ServerRequest, ThreadItem, ThreadItemPayload,
+    ThreadReadParams, ThreadReadResponse, ThreadResumeParams, ThreadStartParams,
+    ThreadStartResponse, ToolRequestUserInputResponse, Turn, TurnError, TurnInterruptParams,
+    TurnInterruptResponse, TurnPlanStep, TurnPlanStepStatus, TurnStartParams, TurnStartResponse,
+    TurnStatus, UserInput,
 };
 pub(crate) use codex_protocol::models::{ContentItem, ResponseItem};
 pub(crate) use codex_protocol::openai_models::ReasoningEffort;
@@ -182,33 +183,20 @@ pub(crate) fn thread_start_params(input: ThreadStartInput) -> ThreadStartParams 
         model: input.model,
         model_provider: input.model_provider,
         allow_provider_model_fallback: false,
-        service_tier: None,
         cwd: input.cwd,
-        runtime_workspace_roots: None,
         approval_policy: input.approval_policy,
-        approvals_reviewer: None,
         sandbox: input.sandbox,
-        permissions: None,
         config: input.config,
-        service_name: None,
         base_instructions: input.base_instructions,
         developer_instructions: input.developer_instructions,
-        personality: None,
-        multi_agent_mode: None,
         ephemeral: Some(false),
-        history_mode: None,
-        session_start_source: None,
-        thread_source: None,
-        project_id: None,
-        daybreak_enabled: None,
-        daybreak_program_propagation_enrolled: None,
         environments: Some(Vec::new()),
         dynamic_tools: input
             .dynamic_tools
             .map(|specs| specs.into_iter().map(dynamic_tool_spec).collect()),
-        selected_capability_roots: None,
-        mock_experimental_field: None,
-        experimental_raw_events: false,
+        // Keep optional upstream features (including 0.179's isolatedDynamicTools)
+        // at their protocol defaults for ordinary persistent threads.
+        ..ThreadStartParams::default()
     }
 }
 

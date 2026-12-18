@@ -22,7 +22,7 @@ impl DiscoveryAdvertisement {
         let daemon = ServiceDaemon::new().context("failed to start mDNS daemon")?;
         daemon
             .register(service)
-            .context("failed to advertise Polar Tmux Host")?;
+            .context("failed to advertise Polar Station Host")?;
         Ok(Self { daemon, fullname })
     }
 }

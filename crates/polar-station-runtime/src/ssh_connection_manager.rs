@@ -38,10 +38,15 @@ impl polar_tmux_core::TmuxRemoteExecutor for SshTmuxExecutor {
         timeout: std::time::Duration,
         max_output_bytes: usize,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_>> {
-        use std::os::unix::process::ExitStatusExt;
+        self.execute_with_input(command, Vec::new(), timeout, max_output_bytes)
+    }
 
+    fn execute_with_input(
+        &self, command: String, input: Vec<u8>, timeout: std::time::Duration, max_output_bytes: usize,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<std::process::Output>> + Send + '_>> {
+        use std::os::unix::process::ExitStatusExt;
         Box::pin(async move {
-            let output = self.0.exec(&self.1, &command, timeout, max_output_bytes).await?;
+            let output = self.0.exec_with_input(&self.1, &command, &input, timeout, max_output_bytes).await?;
             let status = match output.exit {
                 SshCommandExit::Code(code) => std::process::ExitStatus::from_raw(((code & 255) << 8) as i32),
                 SshCommandExit::Signal(signal) => {

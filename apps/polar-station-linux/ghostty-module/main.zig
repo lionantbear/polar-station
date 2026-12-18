@@ -156,8 +156,6 @@ const State = struct {
     settings_model: settings.Model,
     settings_panel: settings_panel.Panel,
     inbox_model: inbox.Model,
-    inbox_refresh: application_refresh.Gate = .{},
-    inbox_refresh_request_id: ?[]u8 = null,
     codex_window: codex_window.Window,
     connector_window: connector_window.Panel,
     resources_refresh: application_refresh.Gate = .{},
@@ -312,7 +310,6 @@ const State = struct {
         if (self.columbus_prompt_request) |id| self.allocator.free(id);
         if (self.prompt_editor) |editor| editor.destroy();
         self.inbox_model.deinit();
-        if (self.inbox_refresh_request_id) |id| self.allocator.free(id);
         self.codex_window.deinit();
         self.connector_window.deinit();
         if (self.resources_refresh_request_id) |value| {
@@ -442,6 +439,10 @@ pub fn init(app: *Application) !void {
     const allocator = std.heap.c_allocator;
     const socket_path = try ipc_client.resolveSocketPath(allocator);
     defer allocator.free(socket_path);
+    const override = std.c.getenv("POLAR_TMUX_IPC_SOCKET");
+    if (override == null or std.c.getenv("POLAR_STATION_PRIVATE_CLIENT") != null) {
+        if (!desktop_ffi.polar_station_desktop_lease()) return error.DesktopLeaseUnavailable;
+    }
     const frontend_instance_id = try std.fmt.allocPrint(
         allocator,
         "linux-ghostty-{d}-{d}",
@@ -580,7 +581,7 @@ pub fn tick(app: *Application) void {
                         current.allocator.free(pending.key);
                         if (pending.value.selection_json) |json| current.allocator.free(json);
                     }
-                    inline for (.{ .{ "control_refresh_request_id", "control_refresh" }, .{ "resources_refresh_request_id", "resources_refresh" }, .{ "inbox_refresh_request_id", "inbox_refresh" } }) |pair| {
+                    inline for (.{ .{ "control_refresh_request_id", "control_refresh" }, .{ "resources_refresh_request_id", "resources_refresh" } }) |pair| {
                         if (@field(current, pair[0])) |id| if (std.mem.eql(u8, id, value.request_id)) {
                             handled = true;
                             current.allocator.free(id); @field(current, pair[0]) = null; @field(current, pair[1]).failed();
@@ -731,7 +732,7 @@ fn submitPaneContent(context: ?*anyopaque, socket_path: []const u8, request: []c
 fn diagnosticsHooks(current: *State) native_hooks.Hooks {
     return .{ .context = current, .host_socket = selectedBackendSocket, .on_created = diagnosticsCreated, .on_retired = diagnosticsRetired,
         .on_selected = diagnosticsSelected, .on_activated = diagnosticsActivated,
-        .on_deselected = diagnosticsDeselected, .on_non_input = diagnosticsNonInput };
+        .on_deselected = diagnosticsDeselected, .on_seed_file = diagnosticsSeedFile, .on_non_input = diagnosticsNonInput };
 }
 
 fn diagnosticsCreated(context: ?*anyopaque, pane: []const u8, window: []const u8, host: *Window, content: StationContent, display: *DisplaySurface) void {
@@ -744,6 +745,11 @@ fn diagnosticsCreated(context: ?*anyopaque, pane: []const u8, window: []const u8
             browser.destroy();
             return;
         };
+        const click = gtk.GestureClick.new();
+        click.as(gtk.GestureSingle).setButton(1);
+        click.as(gtk.EventController).setPropagationPhase(.capture);
+        _ = gtk.GestureClick.signals.pressed.connect(click, *file_browser.Pane, fileBrowserPressed, browser, .{});
+        browser.root.as(gtk.Widget).addController(click.as(gtk.EventController));
         display.surface.stationSetExternalWidget(browser.root.as(gtk.Widget));
         browser.start();
         return;
@@ -810,6 +816,7 @@ fn diagnosticsCreated(context: ?*anyopaque, pane: []const u8, window: []const u8
 fn diagnosticsRetired(context: ?*anyopaque, pane: []const u8, display: *DisplaySurface) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
     if (current.file_browsers.get(pane)) |entry| if (entry.display == display) {
+        if (current.lgp) |lgp| lgp.input(.{ .type = "close", .pane_id = pane });
         if (current.file_browsers.fetchRemove(pane)) |removed| current.allocator.free(removed.key);
         display.surface.stationRetireExternalWidget();
         entry.pane.destroy();
@@ -857,6 +864,24 @@ fn diagnosticsActivated(context: ?*anyopaque, pane: []const u8) void {
 fn diagnosticsDeselected(context: ?*anyopaque, host: *Window, pane: []const u8, target: []const u8, session: []const u8) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
     if (current.lgp) |lgp| lgp.hooks().deselected(host, pane, target, session);
+}
+// A legacy layout may request input before the restored terminal is observable.
+// Retry only the still selected, unresolved terminal on its ready edge.
+pub fn refreshRestoredInput(window: *Window, pane: []const u8) void {
+    const current = if (state) |*value| value else return;
+    const lgp = current.lgp orelse return;
+    const bar = lgp.ensureWindow(window) catch return;
+    if (!std.mem.eql(u8, bar.pane_id orelse return, pane)) return;
+    const meta = (bar.metadata orelse return).value;
+    if (!lgp_workspace.boolean(meta, "can_refresh")) return;
+    const policy = lgp_workspace.field(meta, "bar") orelse return;
+    if (!std.mem.eql(u8, lgp_workspace.string(policy, "mode") orelse return, "terminal")) return;
+    lgp.input(.{ .type = "refresh_input", .lease = lgp_workspace.field(meta, "generic_lease") orelse return });
+}
+
+fn diagnosticsSeedFile(context: ?*anyopaque, host: *Window, pane: []const u8) void {
+    const current: *State = @ptrCast(@alignCast(context orelse return));
+    if (current.lgp) |lgp| lgp.hooks().seedFile(host, pane);
 }
 fn diagnosticsNonInput(context: ?*anyopaque, host: *Window, pane: []const u8) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
@@ -964,6 +989,7 @@ fn renderDiagnostics(current: *State) void {
             .external_input_requested = true,
             .external_input_permission = voiceExternalAccess(),
             .setup_trial_verified = voice.setup_trial_verified,
+            .direct_asr = voice.direct_asr,
             .account_signed_in = voice.account_connected,
             .input_name = if (voice.device_names.getString(voice.devices.getSelected())) |name| @as(?[]const u8, std.mem.span(name)) else null,
             .account_checking = voice.checking_account,
@@ -1401,9 +1427,14 @@ fn settingsPageOpened(context: ?*anyopaque, controller: *controller_pane.Control
 }
 
 fn mountSettingsBackend(current: *State, controller: *controller_pane.Controller, page: *@import("settings_navigation.zig").Page) void {
+    const path = ipc_client.resolveSocketPath(current.allocator) catch return;
+    defer current.allocator.free(path);
+    @import("host_lifetime.zig").mount(page, std.mem.eql(u8,path,current.client.socket_path), controller, advancedBackend);
+}
+fn advancedBackend(_: *gtk.Button, controller:*controller_pane.Controller) callconv(.c) void {
+    const current = if (state) |*s| s else return;
     if(current.backend_page==null)current.backend_page=@import("backend_window.zig").Page.create(current.allocator,current,backendAction) catch return;
     current.backend_page.?.present(controller.host_window.as(gtk.Window),current.client.socket_path);
-    page.send(.{.type="back"});
 }
 
 fn mountSettingsDiagnostics(current: *State, controller: *controller_pane.Controller, page: *@import("settings_navigation.zig").Page, route: std.json.Value) void {
@@ -2236,14 +2267,18 @@ fn commitFoldDrop(pointer: ?*anyopaque) callconv(.c) c_int {
     return 0;
 }
 
-fn nativeWindowMapped(window: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
-    @import("graphics_surface.zig").windowMapped(window);
+fn nativeWindowMapped(_: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
     nativeStateChanged();
 }
 
 fn nativeFocusChanged(object: *gobject.Object, _: *gobject.ParamSpec, _: ?*anyopaque) callconv(.c) void {
     if (state) |*current| {
-        if (gobject.ext.cast(Window, object)) |window| if (window.as(gtk.Window).isActive() != 0) dispatchDiagnostics(current, .{ .type = "returned" });
+        if (gobject.ext.cast(Window, object)) |window| {
+            if (window.as(gtk.Window).isActive() != 0) {
+                dispatchDiagnostics(current, .{ .type = "returned" });
+                if (windowController(current, window)) |controller| controller.sessionsVisible();
+            }
+        }
         current.executor.syncTerminalFocus();
         for (current.window_executors.items) |executor| executor.syncTerminalFocus();
         if (current.syncWindowSelections()) nativeStateChanged();
@@ -2536,6 +2571,7 @@ pub fn dispatchWindowShortcut(window: *Window, action: shortcuts.Action) bool {
     if (active != window) return false;
 
     switch (action) {
+        .new_chat => { showLgp(current.app); return true; },
         .open_file_browser => {
             toggleFileBrowser(current, window) catch |err| current.resources_panel.showError(@errorName(err));
             return true;
@@ -2618,7 +2654,7 @@ pub fn dispatchWindowShortcut(window: *Window, action: shortcuts.Action) bool {
 
 pub fn dispatchShortcut(app: *Application, action: shortcuts.Action) void {
     switch (action) {
-        .open_local_diagnostics, .open_columbus, .control_center_toggle, .previous_tab, .next_tab, .new_shell, .new_codex, .resume_codex, .open_idea_tree, .open_inquiry, .insert_idea_node, .edit_idea_instruction, .quote_selection, .open_file_reference, .open_file_browser, .close_focused_pane => {
+        .open_local_diagnostics, .open_columbus, .control_center_toggle, .previous_tab, .next_tab, .new_shell, .new_codex, .resume_codex, .open_idea_tree, .open_inquiry, .insert_idea_node, .edit_idea_instruction, .quote_selection, .open_file_reference, .open_file_browser, .new_chat, .close_focused_pane => {
             const window = activeGhosttyWindow(app) orelse return;
             _ = dispatchWindowShortcut(window, action);
         },
@@ -2753,7 +2789,6 @@ fn handleHostFrame(
             requestControlProjection(current);
             requestResourcesProjection(current);
             requestSettingsProjection(current);
-            requestInbox(current);
             sendSessionSubscription(current);
         },
         .application_response => {
@@ -2828,6 +2863,7 @@ fn handleHostFrame(
                     for (current.controllers.items) |controller| controller.settings_page.observeAgents(projection);
                     current.executor.applyControlProjection(projection) catch {};
                     for (current.window_executors.items) |executor| executor.applyControlProjection(projection) catch {};
+                    if (current.lgp) |lgp| lgp.refreshPaneLabels();
                 }
                 break :applied true;
             } else |decode_error| failed: {
@@ -2923,21 +2959,16 @@ fn handleHostFrame(
                 ) == .request_projection) {
                     emitControlProjectionRequest(current);
                 }
-            } else if (change.api == .resources_v1 and
-                current.resources_refresh.observe(
-                    change.state_revision,
-                ) == .request_projection)
-            {
-                emitResourcesProjectionRequest(current);
+            } else if (change.api == .resources_v1) {
+                var browsers=current.file_browsers.valueIterator();
+                while(browsers.next())|entry|entry.pane.transfersChanged();
+                if(current.resources_refresh.observe(change.state_revision)==.request_projection)emitResourcesProjectionRequest(current);
             } else if (change.api == .columbus_v1) {
                 for(current.controllers.items)|controller| controller.columbusChanged();
-            } else if (change.api == .inbox_v1) {
-                requestInbox(current);
             } else if (change.api == .codex_v1) {
                 current.codex_window.changed();
                 for (current.controllers.items) |controller| controller.codexRestartStatusChanged();
                 if (current.control_refresh.request() == .request_projection) emitControlProjectionRequest(current);
-                requestInbox(current);
             } else if (change.api == .notification_v1) {
                 current.connector_window.changed();
             } else if (change.api == .settings_v1) {
@@ -2953,11 +2984,11 @@ fn handleHostFrame(
             batch.requestSessionProjection();
         },
         .session_feed_event => {
-            current.session_cache.applyEvent(payload) catch {
+            const observe = current.session_cache.applyFeedChange(payload) catch {
                 sendSessionSubscription(current);
                 return;
             };
-            observeNativeInboxAttention(current);
+            if (observe) observeNativeInboxAttention(current);
             batch.requestSessionProjection();
         },
         .workspace_relay => handleWorkspaceRelay(current, payload),
@@ -3062,11 +3093,14 @@ fn notificationActivated(_: *gio.SimpleAction, parameter: ?*glib.Variant, app: *
     const current = if (state) |*value| value else return;
     if (current.app != app) return;
     const target = std.mem.span((parameter orelse return).getString(null));
-    const executor = current.executorForWorkspace(target) orelse return;
+    const parsed = std.json.parseFromSlice(attention_interaction.Notice, current.allocator, target, .{ .allocate = .alloc_always }) catch return;
+    var retained = false;
+    defer if (!retained) parsed.deinit();
+    const notice = parsed.value;
+    const executor = current.executorForWorkspace(notice.workspace_id) orelse return;
     const window = executor.managed_window orelse return;
     const controller = ensureWindowController(current, window) orelse return;
-    controller.presentInboxSummary();
-    requestInbox(current);
+    retained = controller.presentAttention(parsed);
 }
 
 fn notifyInboxAttention(current: *State) void {
@@ -3074,7 +3108,7 @@ fn notifyInboxAttention(current: *State) void {
     var visible: std.ArrayList([]const u8) = .empty;
     defer visible.deinit(current.allocator);
     for (current.controllers.items) |controller| {
-        if (controller.isVisible() and controller.active_tab == .layout and controller.host_window.as(gtk.Widget).getVisible() != 0) {
+        if (controller.isVisible() and controller.active_tab == .layout and !controller.sessions_visible and controller.host_window.as(gtk.Widget).getVisible() != 0) {
             if (current.controllerExecutor(controller.controller_id)) |executor| {
                 if (executor.nativeWorkspaceSnapshot()) |workspace| visible.append(current.allocator, workspace.workspace_id) catch return;
             }
@@ -3091,9 +3125,11 @@ fn notifyInboxAttention(current: *State) void {
         const icon = gio.ThemedIcon.new("com.polarealm.PolarStation");
         defer icon.unref();
         notification.setIcon(icon.as(gio.Icon));
-        const workspace = current.allocator.dupeSentinel(u8, notice.workspace_id, 0) catch continue;
-        defer current.allocator.free(workspace);
-        notification.setDefaultActionAndTargetValue("app.polar-station-inbox", glib.Variant.newString(workspace));
+        const target = std.json.Stringify.valueAlloc(current.allocator, notice, .{}) catch continue;
+        defer current.allocator.free(target);
+        const action = current.allocator.dupeSentinel(u8, target, 0) catch continue;
+        defer current.allocator.free(action);
+        notification.setDefaultActionAndTargetValue("app.polar-station-inbox", glib.Variant.newString(action));
         const id = std.fmt.allocPrintSentinel(current.allocator, "polar-station-attention-{s}", .{notice.workspace_id}, 0) catch continue;
         defer current.allocator.free(id);
         current.app.as(gio.Application).sendNotification(id, notification);
@@ -3109,6 +3145,7 @@ fn observeNativeInboxAttention(current: *State) void {
     for (catalog.workspaces) |workspace| {
         for (workspace.tabs) |tab| for (tab.panes) |pane| {
             const attention = current.session_cache.attention(pane.execution_target_id, pane.tmux_session_id) orelse continue;
+            if (attention.primary_source == .program_status) continue;
             const token = std.fmt.allocPrint(alloc, "{s}:{d}", .{ workspace.workspace_id, workspace.workspace_revision }) catch return;
             observations.append(alloc, .{ .origin = .{
                 .workspace_id = workspace.workspace_id, .tab_id = tab.id, .pane_id = pane.id,
@@ -3732,10 +3769,6 @@ fn sendControllerRequestChecked(current: *State, controller_id: u64, action: con
             return;
         },
         .columbus_chunk => |chunk| {sendColumbus(current,controller_id,.{.kind="explorer_chunk",.digest=chunk.digest,.offset=chunk.offset});return;},
-        .inbox_refresh => {
-            requestInbox(current);
-            return;
-        },
         .inbox_reply => |value| {
             const request_id = nextRequestId(current) orelse return;
             defer current.allocator.free(request_id);
@@ -3875,7 +3908,7 @@ fn sendControllerRequestChecked(current: *State, controller_id: u64, action: con
         current.controller_model.setLocalError(if (native_error == error.PhysicalRepairPending)
             "Layout saved; terminal view is waiting for repair"
         else if (native_error == error.SessionAlreadyOpen)
-            "This Session is already open in another Pane."
+            "This Session is already open in this Tab."
         else
             @errorName(native_error));
         current.renderControllers();
@@ -4596,6 +4629,16 @@ fn requestResourceFile(current:*State) void {
     resourceFileInput(current,.{.type="refresh",.request_id=id});
 }
 
+pub fn sendAttachmentRequest(bytes: []const u8) ?[]u8 {
+    const current = if (state) |*value| value else return null;
+    return sendFileBrowser(current, bytes);
+}
+pub fn hasFileBrowser(window: *Window, id: []const u8) bool {
+    const current = if (state) |*value| value else return false;
+    const entry = current.file_browsers.get(id) orelse return false;
+    return entry.pane.window == window.as(gtk.Window);
+}
+
 fn sendFileBrowser(context: ?*anyopaque, bytes: []const u8) ?[]u8 {
     const current: *State = @ptrCast(@alignCast(context orelse return null));
     if (current.closing or current.backend_state != .ready) return null;
@@ -4615,11 +4658,18 @@ fn sendFileBrowser(context: ?*anyopaque, bytes: []const u8) ?[]u8 {
 }
 
 fn routeFileBrowserResponse(current: *State, payload: []const u8) bool {
-    if (current.file_browsers.count() == 0) return false;
+    if (current.file_browsers.count() == 0 and current.lgp == null) return false;
     const parsed = std.json.parseFromSlice(std.json.Value, current.allocator, payload, .{}) catch return false;
     defer parsed.deinit();
     const response = file_browser.field(parsed.value, "response");
     const id = file_browser.str(response, "request_id");
+    if (current.lgp) |lgp| {
+        var bars = lgp.composers.valueIterator();
+        while (bars.next()) |bar| {
+            var drafts = bar.*.attachmentDrafts.valueIterator();
+            while (drafts.next()) |draft| if (draft.*.accept(id, response)) return true;
+        }
+    }
     var panes = current.file_browsers.valueIterator();
     while (panes.next()) |entry| {
         if (entry.pane.accept(id, response)) return true;
@@ -4799,42 +4849,12 @@ fn requestSettingsProjection(current: *State) void {
     current.client.sendJson(payload) catch |err| current.settings_panel.showError(@errorName(err));
 }
 
-fn requestInbox(current: *State) void {
-    if (current.backend_state != .ready) return;
-    if (current.inbox_refresh.request() == .request_projection) emitInboxRequest(current);
-}
-
-fn emitInboxRequest(current: *State) void {
-    const request_id = nextRequestId(current) orelse return;
-    defer current.allocator.free(request_id);
-    const payload = inbox.encodeGetPage(current.allocator, request_id) catch { current.inbox_refresh.failed(); return; };
-    defer current.allocator.free(payload);
-    current.inbox_refresh_request_id = current.allocator.dupe(u8, request_id) catch { current.inbox_refresh.failed(); return; };
-    current.client.sendJson(payload) catch {
-        current.allocator.free(current.inbox_refresh_request_id.?); current.inbox_refresh_request_id = null;
-        current.inbox_refresh.failed();
-    };
-}
-
 fn handleInboxResponse(current: *State, payload: []const u8) void {
-    const Header = struct { response: struct { request_id: []const u8 } };
-    const header = std.json.parseFromSlice(Header, current.allocator, payload, .{ .ignore_unknown_fields = true }) catch return;
-    defer header.deinit();
-    const completes_read = if (current.inbox_refresh_request_id) |id| std.mem.eql(u8, id, header.value.response.request_id) else false;
-    if (completes_read) { current.allocator.free(current.inbox_refresh_request_id.?); current.inbox_refresh_request_id = null; }
-    defer if (completes_read and current.inbox_refresh.complete() == .request_projection) { emitInboxRequest(current); };
-    const is_page = std.mem.indexOf(u8, payload, "\"kind\":\"page\"") != null;
-    var prior_revision: ?u64 = null;
-    if (current.inbox_model.page()) |page| {
-        for (page.messages) |message| {
-            if (std.mem.indexOf(u8, payload, message.id) != null) {
-                prior_revision = message.revision;
-                break;
-            }
-        }
-    }
     const delivery = current.inbox_model.applyResponse(payload) catch return;
-    if (is_page) notifyInboxAttention(current);
+    if (current.inbox_model.page() != null) {
+        notifyInboxAttention(current);
+        return;
+    }
     if (delivery) |value| {
         const delivery_state: []const u8 = blk: {
             const executor = current.executorForWorkspace(value.origin.workspace_id) orelse break :blk "failed_before_write";
@@ -4851,7 +4871,7 @@ fn handleInboxResponse(current: *State, payload: []const u8) void {
         };
         const request_id = nextRequestId(current) orelse return;
         defer current.allocator.free(request_id);
-        const revision = (prior_revision orelse 0) + 1;
+        const revision = value.approved_revision;
         const receipt = inbox.encodeReceipt(
             current.allocator,
             request_id,
@@ -4863,7 +4883,6 @@ fn handleInboxResponse(current: *State, payload: []const u8) void {
         current.client.sendJson(receipt) catch {};
     }
     current.renderControllers();
-    if (delivery == null and !is_page) requestInbox(current);
 }
 
 fn settingsAction(context: ?*anyopaque, action: settings_panel.Action) void {
@@ -4923,7 +4942,6 @@ fn settingsAction(context: ?*anyopaque, action: settings_panel.Action) void {
         .session_summary => |value| settings.encodeUpdateSessionSummary(current.allocator, request_id, revision, value),
         .test_summary => |value| settings.encodeTestSessionSummary(current.allocator, request_id, value),
         .inspect_codex_notify => settings.encodeGetCodexNotifyStatus(current.allocator, request_id),
-        .configure_codex_notify => settings.encodeConfigureCodexNotify(current.allocator, request_id),
         .open_workspace_font, .open_connections, .open_resources, .open_voice_input, .open_voice_account, .open_voice_test, .open_codex, .open_connectors, .voice_changed, .voice_observed, .voice_shortcuts, .dictate_recover, .dictate_deleted, .preview_tmux_status_bar => unreachable,
     } catch |err| {
         if (section != null) current.settings_panel.edit_lease.failed(request_id);
@@ -5001,6 +5019,86 @@ fn encodeWorkspaceTmuxStatusBar(current: *State, request_id: []const u8, revisio
     return settings.encodeUpdateTmuxStatusBar(current.allocator, request_id, revision, fields, sessions.items, workspace.workspace_name, purpose);
 }
 
+pub const FooterPane = @import("control_center/model.zig").PaneChoice;
+pub const FooterTab = struct { id: []const u8, rows: []const FooterPane };
+
+pub fn footerPanes(window: *Window, arena: std.mem.Allocator) !FooterTab {
+    const current = if (state) |*value| value else return error.NotStarted;
+    const executor = current.executorForWindow(window) orelse return error.NoWorkspace;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return error.NoWorkspace;
+    const tab = snapshot.tab(executor.nativeSelectedTabId() orelse snapshot.selected_tab_id) orelse return error.NoWorkspace;
+    return .{
+        .id = try arena.dupe(u8, tab.id),
+        .rows = try @import("native_workspace_view.zig").paneChoices(arena, tab.*, current.controller_model.projection()),
+    };
+}
+
+pub fn filePane(window: *Window, id: []const u8) ?*file_browser.Pane {
+    const current = if (state) |*value| value else return null;
+    const entry = current.file_browsers.get(id) orelse return null;
+    return if (entry.pane.window == window.as(gtk.Window)) entry.pane else null;
+}
+
+pub fn historyBrowser(window:*Window,id:[]const u8) ?*file_browser.Pane {
+    const current=if(state)|*value| value else return null;
+    const entry=current.file_browsers.get(id) orelse return null;
+    if(entry.pane.window!=window.as(gtk.Window) or !entry.pane.historyActive())return null;
+    return entry.pane;
+}
+
+pub fn fileDraft(browser: *file_browser.Pane) ?*@import("agent_attachments.zig").Draft {
+    const current = if (state) |*value| value else return null;
+    const window = gobject.ext.cast(Window,browser.window.as(gobject.Object)) orelse return null;
+    const composer = (current.lgp orelse return null).ensureWindow(window) catch return null;
+    if (filePane(window, composer.pane_id orelse return null) != browser) return null;
+    return composer.attachments;
+}
+
+pub fn historyBarChanged(browser:*file_browser.Pane,clear:?[]const u8) void {
+    const current=if(state)|*value| value else return;
+    const window=gobject.ext.cast(Window,browser.window.as(gobject.Object)) orelse return;
+    const lgp=current.lgp orelse return;
+    const composer=lgp.ensureWindow(window) catch return;
+    const id=composer.pane_id orelse return;
+    const entry=current.file_browsers.get(id) orelse return;
+    if(entry.pane!=browser)return;
+    if(clear) |prompt|{
+        composer.clearHistoryPrompt(prompt);
+    }else lgp.hooks().nonInput(window,id);
+}
+
+fn fileBrowserPressed(_: *gtk.GestureClick, _: c_int, _: f64, _: f64, browser: *file_browser.Pane) callconv(.c) void {
+    const current = if (state) |*value| value else return;
+    const window = gobject.ext.cast(Window, browser.window.as(gobject.Object)) orelse return;
+    const executor = current.executorForWindow(window) orelse return;
+    const tab = executor.nativeSelectedTabId() orelse return;
+    var entries = current.file_browsers.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.pane != browser) continue;
+        const id = entry.key_ptr.*;
+        if (!std.mem.eql(u8, executor.nativeSelectedPaneId(tab) orelse "", id)) chooseFooterPane(window, tab, id);
+        return;
+    }
+}
+
+pub fn chooseFooterPane(window: *Window, tab: []const u8, id: []const u8) void {
+    const current = if (state) |*value| value else return;
+    const executor = current.executorForWindow(window) orelse return;
+    if (!std.mem.eql(u8, executor.nativeSelectedTabId() orelse return,tab)) return;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
+    _ = (snapshot.tab(tab) orelse return).pane(id) orelse return;
+    const owned = current.allocator.dupe(u8,id) catch return;
+    defer current.allocator.free(owned);
+    if (current.file_browsers.get(owned)) |file| {
+        if (file.pane.window != window.as(gtk.Window)) return;
+        _ = executor.applyNativeWorkspaceAction(.{.select_pane=.{.pane_id=owned}}) catch return;
+        if (current.lgp) |lgp| lgp.hooks().nonInput(window,owned);
+        if (current.file_browsers.get(owned)) |entry| _ = entry.pane.table.as(gtk.Widget).grabFocus();
+    } else {
+        _ = executor.applyNativeWorkspaceAction(.{.activate_pane=.{.pane_id=owned}}) catch return;
+    }
+}
+
 fn toggleFileBrowser(current: *State, window: *Window) !void {
     const executor = current.executorForWindow(window) orelse return;
     const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
@@ -5023,9 +5121,22 @@ fn toggleFileBrowser(current: *State, window: *Window) !void {
         }
     }
     switch (shortcuts.fileBrowserToggle(first != null, focused != null)) {
-        .open => return openLgpContent(current, window, .{ .kind = .file_browser }, null),
+        .open => {
+            var content = StationContent{ .kind = .file_browser };
+            if (current.lgp) |lgp| {
+                const composer = try lgp.ensureWindow(window);
+                if (composer.metadata) |m| {
+                    const policy = file_browser.field(m.value, "bar");
+                    const host = file_browser.str(policy, "host");
+                    const path = file_browser.str(policy, "directory");
+                    if (host.len != 0 and path.len != 0)
+                        content.location = .{ .target_id = host, .path = path };
+                }
+            }
+            return openLgpContent(current, window, content, null);
+        },
         .focus => _ = try executor.applyNativeWorkspaceAction(.{ .activate_pane = .{ .pane_id = first.? } }),
-        .close => _ = try executor.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = focused.? } }),
+        .close => _ = try executor.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = focused orelse first.? } }),
     }
     current.native_dirty = true;
     current.app.wakeup();
@@ -5099,9 +5210,6 @@ fn backendBecameUnavailable(
     current.settings_panel.setBackendAvailable(false);
     for(current.controllers.items)|controller|{if(controller.connections)|connections|connections.codexDisconnected();}
     current.codex_window.disconnected();
-    current.inbox_refresh.disconnected();
-    if (current.inbox_refresh_request_id) |id| current.allocator.free(id);
-    current.inbox_refresh_request_id = null;
     if (current.columbus_prompt_request != null) failColumbusPrompt(current, "Host disconnected");
     current.connector_window.disconnected();
     current.renderControllers();

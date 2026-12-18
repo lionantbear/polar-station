@@ -8,11 +8,15 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+mod settings;
+pub use settings::{RepositoryError, SettingsRepository, UpdateError};
 mod codex_control;
 mod connector;
 pub use connector::{ConnectorDeliveryRow, ConnectorInboundRow, ConnectorStreamRow};
 mod inbox;
 mod file_downloads;
+mod file_transfers;
+pub use file_transfers::{FileCheckpoint, SqliteFileTransfers};
 mod file_uploads;
 pub use file_uploads::{FileUploadRecord, SqliteFileUploads};
 pub use file_downloads::{DownloadCodexSession, FileDownloadRecord, FileDownloadStoreError, FileTransferRecord, SqliteFileDownloads};
@@ -24,9 +28,9 @@ pub use learning::SqliteLearningStore;
 pub use codex_control::{
     advance_codex_binding_revisions, CodexBindingRow, CodexCheckpointRow,
     CodexCompletionWithNotifications, CodexNotificationRow, CodexSubmissionRow, ImessageReceiptRow,
-    SqliteCodexStore, SubmissionTransition,
+    SqliteCodexStore, SubmissionTransition, ThreadBinding,
 };
-pub use inbox::{InboxStoreError, SqliteInboxStore};
+pub use inbox::{InboxStoreError, Notice, NoticePage, SqliteInboxStore};
 
 #[derive(Clone)]
 pub struct HostDatabase {
@@ -136,6 +140,11 @@ impl HostDatabase {
         let mobile_snapshots_sql = include_str!("mobile_snapshots.sql");
         let file_downloads_sql = include_str!("file_downloads.sql");
         let identity_sql = include_str!("session_identity.sql");
+        let disabled_thread_sql = include_str!("codex_disabled_thread.sql");
+        let notice_sql = include_str!("notice_index.sql");
+        let notice_scope_sql = include_str!("notice_scope.sql");
+        let codex_profiles = include_str!("codex_profiles.sql");
+        let transfers_sql = include_str!("file_transfers.sql");
         let file_uploads_sql = include_str!("file_uploads.sql");
         let runtime =
             SqliteRuntime::open(
@@ -319,6 +328,51 @@ impl HostDatabase {
                         sha256: format!("{:x}", Sha256::digest(identity_sql.as_bytes())),
                         transaction_mode: TransactionMode::Required,
                     }, sql: identity_sql, post_apply: None,
+                },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite, component: "station-host".into(), version: 16,
+                        name: "file-transfers".into(),
+                        path: "crates/polar-station-store-sqlite/src/file_transfers.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(transfers_sql.as_bytes())),
+                        transaction_mode: TransactionMode::Required,
+                    }, sql: transfers_sql, post_apply: None,
+                },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite, component: "station-host".into(), version: 17,
+                        name: "codex-disabled-thread".into(),
+                        path: "crates/polar-station-store-sqlite/src/codex_disabled_thread.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(disabled_thread_sql.as_bytes())),
+                        transaction_mode: TransactionMode::Required,
+                    }, sql: disabled_thread_sql, post_apply: None,
+                },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite, component: "station-host".into(), version: 18,
+                        name: "notice-index".into(),
+                        path: "crates/polar-station-store-sqlite/src/notice_index.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(notice_sql.as_bytes())),
+                        transaction_mode: TransactionMode::Required,
+                    }, sql: notice_sql, post_apply: None,
+                },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite, component: "station-host".into(), version: 19,
+                        name: "notice-scope".into(),
+                        path: "crates/polar-station-store-sqlite/src/notice_scope.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(notice_scope_sql.as_bytes())),
+                        transaction_mode: TransactionMode::Required,
+                    }, sql: notice_scope_sql, post_apply: None,
+                },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite, component: "station-host".into(), version: 20,
+                        name: "codex-profiles".into(),
+                        path: "crates/polar-station-store-sqlite/src/codex_profiles.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(codex_profiles.as_bytes())),
+                        transaction_mode: TransactionMode::Required,
+                    }, sql: codex_profiles, post_apply: None,
                 },
             ],
             )?;

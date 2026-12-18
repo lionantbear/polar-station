@@ -87,6 +87,7 @@ pub const Focus = struct {
 
     fn setNativeControl(self: *Focus, enabled: bool) void {
         const core = self.surface.core() orelse return;
+        if (!enabled and core.terminal_io.views > 1) return;
         core.renderer_state.mutex.lockUncancelable(global.io());
         defer core.renderer_state.mutex.unlock(global.io());
         core.renderer_state.terminalState().polar_native_focus_control = enabled;

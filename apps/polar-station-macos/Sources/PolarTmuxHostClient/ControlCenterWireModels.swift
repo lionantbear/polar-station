@@ -573,6 +573,7 @@ public enum SessionAttentionSourceV1: String, Codable, Equatable, Sendable {
     case paneTitle = "pane_title"
     case agentHook = "agent_hook"
     case aiClassification = "ai_classification"
+    case programStatus = "program_status"
 }
 
 public enum SessionAttentionConfidenceV1: String, Codable, Equatable, Sendable {
@@ -1044,7 +1045,7 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
         if kind == .unavailable { return reference != nil }
         if kind == .settingsText && !["cleanup", "english", "realtime", "columbus_review"].contains(settingsField) {return false}
         if let location {
-            return kind == .fileBrowser && !location.target_id.isEmpty && location.target_id != "local"
+            return kind == .fileBrowser && !location.target_id.isEmpty
                 && location.target_id.utf8.count <= 256 && location.path.hasPrefix("/") && location.path.utf8.count <= 4_096
                 && !location.path.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
         }
@@ -1453,6 +1454,7 @@ public struct SessionTerminalAliasV1: Codable, Equatable, Sendable {
 }
 
 public struct AgentSessionCatalogRowV1: Codable, Equatable, Sendable, Identifiable {
+    public let live_terminals: [SessionRowProjectionV1.Identity]?
     public let terminals: [SessionRowProjectionV1.Identity]?
     public let terminal_aliases: [SessionTerminalAliasV1]?
     public let metadata: CodexThreadMetadataV1?
@@ -1472,6 +1474,7 @@ public struct AgentSessionCatalogRowV1: Codable, Equatable, Sendable, Identifiab
 
 public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
     public let terminalAliases: [SessionTerminalAliasV1]
+    public let checkSessionStructure: Bool
     public let targetToolsInspection: Bool
     public let codexEndpointStates: [String: String]
     public let agentSessions: [AgentSessionCatalogRowV1]
@@ -1503,9 +1506,11 @@ public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
         codexEndpoints: [CodexEndpointSettingsV1] = [],
         agentSessions: [AgentSessionCatalogRowV1] = [],
         codexEndpointStates: [String: String] = [:],
+        checkSessionStructure: Bool = false,
         targetToolsInspection: Bool = false,
         terminalAliases: [SessionTerminalAliasV1] = []
     ) {
+        self.checkSessionStructure = checkSessionStructure
         self.targetToolsInspection = targetToolsInspection
         self.terminalAliases = terminalAliases
         self.codexEndpointStates = codexEndpointStates
@@ -1526,6 +1531,7 @@ public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case terminalAliases = "terminal_aliases"
+        case checkSessionStructure = "check_session_structure"
         case targetToolsInspection = "target_tools_inspection"
         case connections
         case codexEndpointStates = "codex_endpoint_states"
@@ -1587,6 +1593,7 @@ public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
             codexEndpoints: try container.decodeIfPresent([CodexEndpointSettingsV1].self, forKey: .codexEndpoints) ?? [],
             agentSessions: try container.decodeIfPresent([AgentSessionCatalogRowV1].self, forKey: .agentSessions) ?? [],
             codexEndpointStates: try container.decodeIfPresent([String: String].self, forKey: .codexEndpointStates) ?? [:],
+            checkSessionStructure: try container.decode(Bool.self, forKey: .checkSessionStructure),
             targetToolsInspection: try container.decodeIfPresent(Bool.self, forKey: .targetToolsInspection) ?? false,
             terminalAliases: try container.decodeIfPresent([SessionTerminalAliasV1].self, forKey: .terminalAliases) ?? []
         )

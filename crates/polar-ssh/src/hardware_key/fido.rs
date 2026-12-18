@@ -1,12 +1,7 @@
 //! Use the same system libfido2 as OpenSSH to read CTAP GetInfo.
 //! The library is loaded only when the user chooses a security key.
 use crate::HardwareKeyType;
-#[cfg(target_os = "linux")]
-use std::ffi::{c_char, c_int, c_void, CStr};
 use std::io;
-
-#[cfg(target_os = "linux")]
-type Handle = *mut c_void;
 
 pub(super) fn openssh_names(kind: HardwareKeyType) -> (&'static str, &'static str, i32) {
     match kind {
@@ -36,134 +31,25 @@ fn matching_types<'a>(
 
 #[cfg(target_os = "linux")]
 fn device_types(openssh: &str) -> io::Result<Vec<(HardwareKeyType, Option<String>)>> {
-    // SAFETY: All function signatures below follow libfido2's installed C ABI.
-    // The library remains loaded and each FIDO object is freed before returning.
-    unsafe {
-        let lib = libloading::Library::new("libfido2.so.1").map_err(|error| {
-            io::Error::other(format!("Cannot load the local FIDO2 library: {error}"))
-        })?;
-        macro_rules! function {
-            ($name:literal, $signature:ty) => {
-                *lib.get::<$signature>(concat!($name, "\0").as_bytes())
-                    .map_err(|_| {
-                        io::Error::other(
-                            "The installed FIDO2 library cannot report device capabilities.",
-                        )
-                    })?
-            };
-        }
-        let init = function!("fido_init", unsafe extern "C" fn(c_int));
-        let list_new = function!("fido_dev_info_new", unsafe extern "C" fn(usize) -> Handle);
-        let list_free = function!(
-            "fido_dev_info_free",
-            unsafe extern "C" fn(*mut Handle, usize)
-        );
-        let manifest = function!(
-            "fido_dev_info_manifest",
-            unsafe extern "C" fn(Handle, usize, *mut usize) -> c_int
-        );
-        let list_get = function!(
-            "fido_dev_info_ptr",
-            unsafe extern "C" fn(Handle, usize) -> Handle
-        );
-        let path_get = function!(
-            "fido_dev_info_path",
-            unsafe extern "C" fn(Handle) -> *const c_char
-        );
-        let device_new = function!("fido_dev_new", unsafe extern "C" fn() -> Handle);
-        let device_timeout = function!(
-            "fido_dev_set_timeout",
-            unsafe extern "C" fn(Handle, c_int) -> c_int
-        );
-        let device_open = function!(
-            "fido_dev_open",
-            unsafe extern "C" fn(Handle, *const c_char) -> c_int
-        );
-        let device_close = function!("fido_dev_close", unsafe extern "C" fn(Handle) -> c_int);
-        let device_free = function!("fido_dev_free", unsafe extern "C" fn(*mut Handle));
-        let info_new = function!("fido_cbor_info_new", unsafe extern "C" fn() -> Handle);
-        let info_free = function!("fido_cbor_info_free", unsafe extern "C" fn(*mut Handle));
-        let info_get = function!(
-            "fido_dev_get_cbor_info",
-            unsafe extern "C" fn(Handle, Handle) -> c_int
-        );
-        let info_count = function!(
-            "fido_cbor_info_algorithm_count",
-            unsafe extern "C" fn(Handle) -> usize
-        );
-        let info_alg = function!(
-            "fido_cbor_info_algorithm_cose",
-            unsafe extern "C" fn(Handle, usize) -> c_int
-        );
-
-        const LIMIT: usize = 8;
-        init(0);
-        let mut list = list_new(LIMIT);
-        if list.is_null() {
-            return Err(io::Error::other(
-                "Could not allocate the local FIDO2 device list.",
-            ));
-        }
-        let mut count = 0;
-        let status = manifest(list, LIMIT, &mut count);
-        let mut readable = false;
-        let mut types = Vec::new();
-        if status == 0 {
-            for index in 0..count.min(LIMIT) {
-                let item = list_get(list, index);
-                if item.is_null() {
-                    continue;
-                }
-                let path = path_get(item);
-                if path.is_null() {
-                    continue;
-                }
-                let Ok(path_text) = CStr::from_ptr(path).to_str() else {
-                    continue;
-                };
-                let mut device = device_new();
-                if device.is_null() {
-                    continue;
-                }
-                let _ = device_timeout(device, 200);
-                if device_open(device, path) == 0 {
-                    let mut info = info_new();
-                    if !info.is_null() {
-                        if info_get(device, info) == 0 {
-                            readable = true;
-                            let algorithms = (0..info_count(info).min(64))
-                                .map(|index| info_alg(info, index))
-                                .collect::<Vec<_>>();
-                            for kind in matching_types(openssh, &algorithms) {
-                                if !types.iter().any(|(existing, _)| *existing == kind) {
-                                    types.push((kind, Some(path_text.to_owned())));
-                                }
-                            }
-                        }
-                        info_free(&mut info);
-                    }
-                    let _ = device_close(device);
-                }
-                device_free(&mut device);
+    let devices = polar_fido_client::devices()?;
+    if devices.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "No FIDO2 security key detected. Connect one and recheck.",
+        ));
+    }
+    let mut types = Vec::new();
+    for device in devices {
+        let Ok(path) = device.path().to_str() else {
+            continue;
+        };
+        for kind in matching_types(openssh, &device.cose) {
+            if !types.iter().any(|(existing, _)| *existing == kind) {
+                types.push((kind, Some(path.to_owned())));
             }
         }
-        list_free(&mut list, LIMIT);
-        if status != 0 {
-            return Err(io::Error::other(
-                "Could not enumerate local FIDO2 security keys.",
-            ));
-        }
-        if count == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "No FIDO2 security key detected. Connect one and recheck.",
-            ));
-        }
-        if !readable {
-            return Err(io::Error::other("Could not read the security key. Check that it supports FIDO2 and that this user can access it."));
-        }
-        Ok(types)
     }
+    Ok(types)
 }
 
 use super::{HardwareKeyRequest, HardwareKeySource};

@@ -71,7 +71,7 @@ impl SqliteFileDownloads {
                      WHERE (created_unix_ms,download_id,0) < (?1,?2,?3)
                     UNION ALL
                     SELECT created_unix_ms,upload_id,1 FROM station_file_upload
-                     WHERE phase!='prepared' AND (created_unix_ms,upload_id,1) < (?1,?2,?3)
+                     WHERE phase!='prepared' AND NOT EXISTS (SELECT 1 FROM station_file_transfer WHERE id=upload_id) AND (created_unix_ms,upload_id,1) < (?1,?2,?3)
                     ORDER BY ts DESC,id DESC,uploading DESC LIMIT ?4
                  )
                  SELECT p.id,p.ts,d.target_id,d.account,d.remote_path,d.local_path,
@@ -173,6 +173,9 @@ impl SqliteFileDownloads {
                         .optional()?
                         .as_ref()
                         == Some(&record);
+                if matched {
+                    tx.execute("DELETE FROM station_file_transfer WHERE id=?1",[&record.download_id])?;
+                }
                 tx.commit()?;
                 Ok(matched)
             })

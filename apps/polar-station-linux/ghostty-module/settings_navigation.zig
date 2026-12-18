@@ -20,6 +20,7 @@ pub const Page = struct {
     is_local_diagnostics: bool = false,
     font: ?WorkspaceFontEditor = null,
     font_visible: bool = false,
+    lifetime: ?@import("host_lifetime.zig").Editor = null,
     agent_directory: bool = false,
     remote_directory: bool = false,
     remote_host: bool = false,
@@ -102,6 +103,7 @@ pub const Page = struct {
         self.host_actions = null;
         self.title.as(gtk.Widget).removeCssClass("title-2");
         self.font_visible = false;
+        self.lifetime = null;
         if (self.workspace_archive) |expander| self.workspace_archive_expanded = expander.getExpanded() != 0;
         self.workspace_archive = null;
 

@@ -24,6 +24,7 @@ pub const Action = union(enum) {
     quote_selection,
     open_file_reference,
     open_file_browser,
+    new_chat,
     open_columbus,
     open_local_diagnostics,
     new_workspace,
@@ -110,7 +111,7 @@ pub fn resolve(keyval: c_uint, keycode: c_uint) ?Action {
         17 => .quote_selection,
         18 => .previous_tab, 19 => .next_tab,
         20 => .open_file_reference, 21 => .open_columbus,
-        22 => .open_local_diagnostics, 23 => .open_file_browser,
+        22 => .open_local_diagnostics, 23 => .open_file_browser, 24 => .new_chat,
         else => null,
     };
 }

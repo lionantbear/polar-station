@@ -55,6 +55,7 @@ const DraftEditor = struct {
     document: *gtk.Box,
     overlay: *gtk.Overlay,
     hint: *gtk.Label,
+    slot: *gtk.DrawingArea,
     fn create() DraftEditor {
         const text = gtk.TextView.new();
         text.setWrapMode(.word_char);
@@ -75,7 +76,7 @@ const DraftEditor = struct {
         const overlay = gtk.Overlay.new();
         // A measured single-line slot owns row geometry; GTK's unmeasured
         // overlay grows upward and keeps native picking outside the slot.
-        const editor_slot = gtk.Box.new(.vertical, 0);
+        const editor_slot = gtk.DrawingArea.new();
         editor_slot.as(gtk.Widget).setSizeRequest(-1,30);
         overlay.setChild(editor_slot.as(gtk.Widget));
         scroll.as(gtk.Widget).setValign(.end);
@@ -96,7 +97,7 @@ const DraftEditor = struct {
         hint.as(gtk.Widget).setCanTarget(0);
         overlay.addOverlay(hint.as(gtk.Widget));
 
-        return .{.text=text,.scroll=scroll,.document=document,.overlay=overlay,.hint=hint};
+        return .{.text=text,.scroll=scroll,.document=document,.overlay=overlay,.hint=hint,.slot=editor_slot};
     }
     fn position(overlay: *gtk.Overlay, child: *gtk.Widget, allocation: *gdk.Rectangle, scroll: *gtk.ScrolledWindow) callconv(.c) c_int {
         if (child != scroll.as(gtk.Widget)) return 0;
@@ -109,7 +110,11 @@ const DraftEditor = struct {
 
 };
 
+const AttachmentDraft = @import("agent_attachments.zig").Draft;
 pub const InputBar = struct {
+    attachmentButton: *gtk.Button,
+    attachments: ?*AttachmentDraft = null,
+    attachmentDrafts: std.StringHashMapUnmanaged(*AttachmentDraft) = .empty,
     dictate_button: *gtk.Button,
     dictate_menu: *gtk.MenuButton,
     dictate_send_held:bool=false,
@@ -121,6 +126,12 @@ pub const InputBar = struct {
     id: []u8,
     host: *NativeWindow,
     container: *gtk.Box,
+    pane_switch: *gtk.MenuButton,
+    pane_icon: *gtk.DrawingArea,
+    pane_number: *gtk.Label,
+    pane_menu: *gtk.Popover,
+    page_slot: *gtk.Box,
+    draft_grid: *gtk.Grid,
     body: *gtk.Box,
     chat_tools: *gtk.Box,
     idea_row: *gtk.Box,
@@ -197,6 +208,7 @@ pub const InputBar = struct {
     composing: bool = false,
     expanded: bool = true,
     focus_source: c_uint = 0,
+    width_source: c_uint = 0,
     css: *gtk.CssProvider,
 
     pub fn create(owner: *Workspace, id: []const u8, host: *NativeWindow) !*InputBar {
@@ -248,7 +260,26 @@ pub const InputBar = struct {
         idea_theme_popup.setChild(idea_themes.as(gtk.Widget));
         idea_theme.setPopover(idea_theme_popup);
         const layout = FooterLayout.create();
-        outer.append(layout.root.as(gtk.Widget));
+        const bar = gtk.Box.new(.horizontal, 6);
+        outer.append(bar.as(gtk.Widget));
+        const switcher = gtk.MenuButton.new();
+        const picker_content = gtk.Box.new(.horizontal, 5);
+        const pane_number = gtk.Label.new("–");
+        const pane_icon = paneIcon();
+        picker_content.append(pane_number.as(gtk.Widget));
+        picker_content.append(pane_icon.as(gtk.Widget));
+        picker_content.append(gtk.Image.newFromIconName("pan-down-symbolic").as(gtk.Widget));
+        switcher.setChild(picker_content.as(gtk.Widget));
+        switcher.as(gtk.Widget).setValign(.end);
+        const popup = gtk.Popover.new();
+        switcher.setPopover(popup);
+        bar.append(switcher.as(gtk.Widget));
+        const page = gtk.Box.new(.horizontal,4);
+        page.as(gtk.Widget).setHexpand(1);
+        page.as(gtk.Widget).setVisible(0);
+        bar.append(page.as(gtk.Widget));
+        layout.root.as(gtk.Widget).setHexpand(1);
+        bar.append(layout.root.as(gtk.Widget));
         outer.as(gtk.Widget).setMarginStart(8);outer.as(gtk.Widget).setMarginEnd(8);
         outer.as(gtk.Widget).setMarginTop(4);outer.as(gtk.Widget).setMarginBottom(6);
         const header=layout.leading;const trailing=layout.trailing;
@@ -258,6 +289,8 @@ pub const InputBar = struct {
         header.append(idea_menu.as(gtk.Widget));
         header.append(idea_row.as(gtk.Widget));
         const target = gtk.Button.newWithLabel("Choose Channel / Thread…");
+        // Taking focus here reselects the Pane while the recipient request is in flight.
+        target.as(gtk.Widget).setFocusOnClick(0);
         target.setCanShrink(1);
         target.as(gtk.Widget).setHexpand(0);
         target.as(gtk.Widget).setSizeRequest(90, -1);
@@ -311,6 +344,7 @@ pub const InputBar = struct {
         const overlay=draft_editor.overlay;const hint=draft_editor.hint;
         body.append(overlay.as(gtk.Widget));
         const send = gtk.Button.newWithLabel("Send");
+        send.as(gtk.Widget).setFocusOnClick(0);
         if(send.getChild()) |child| if(gobject.ext.cast(gtk.Label,child)) |label| {label.setMaxWidthChars(1);};
         send.as(gtk.Widget).setSensitive(0);
         send.as(gtk.Widget).addCssClass("suggested-action");
@@ -355,6 +389,12 @@ pub const InputBar = struct {
         quote.as(gtk.Widget).setTooltipText("Quote selection · Ctrl+Shift+G");
         quote.as(gtk.Widget).setFocusOnClick(0);
         quote.as(gtk.Widget).setVisible(0);
+        const attachment_button = gtk.Button.newWithLabel("📎 0");
+        attachment_button.as(gtk.Widget).setFocusOnClick(0);
+        attachment_button.as(gtk.Widget).setTooltipText("Attachments and upload folder");
+        attachment_button.as(gtk.Widget).setVisible(0);
+        attachment_button.as(gtk.Widget).setSizeRequest(58,-1);
+        trailing.append(attachment_button.as(gtk.Widget));
         trailing.append(quote.as(gtk.Widget));
         trailing.append(more.as(gtk.Widget));
         const refine = gtk.Button.newFromIconName("document-edit-symbolic"); refine.as(gtk.Widget).setTooltipText("Refine draft"); refine.as(gtk.Widget).setFocusOnClick(0);
@@ -387,7 +427,9 @@ pub const InputBar = struct {
         // for an empty editor. Keep the scrollbar and six-line growth limit.
         css.loadFromString(".station-input-bar { background-color: @window_bg_color; } .station-chat-target { outline: 2px solid @accent_color; outline-offset: -2px; } .station-chat-editor { background-color: @view_bg_color; border: 1px solid alpha(@theme_fg_color,0.2); border-radius: 4px; } .station-chat-editor textview { background-color: transparent; } .station-chat-editor scrollbar.vertical slider { min-height: 16px; }");
         gtk.StyleContext.addProviderForDisplay(host.as(gtk.Widget).getDisplay(), css.as(gtk.StyleProvider), gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 5);
-        self.* = .{ .inquiry_text=inquiry_text, .chat_tools=chat_tools, .refine_button=refine, .dictate_button=dictate_button, .dictate_menu=dictate_menu, .dictate_history=dictate_history, .idea_document=document, .idea_refs=idea_refs,.idea_attach=idea_attach,.inquiry_entry=inquiry_entry,.inquiry_popover=inquiry_popover,.owner = owner, .id = owned_id, .host = host, .container = outer, .body = body, .idea_row = idea_row,.idea_menu=idea_menu,.idea_files=idea_files, .idea_configuration=idea_configuration, .idea_configuration_menu=idea_configuration_menu,.idea_search_button=idea_search_button,.editor_overlay=overlay, .idea_search = idea_search, .idea_more = idea_more, .idea_overflow = idea_overflow, .idea_view_scroll = idea_view_scroll, .idea_theme = idea_theme, .idea_themes = idea_themes, .more = more, .toggle = toggle, .target = target, .status = status, .status_button = status_button, .mode_button = mode, .tools = tools, .hint = hint, .text = text, .editor_scroll = scroll, .send_button = send, .send_history = send_history, .send_history_popover = send_history_popover, .older = older, .retry = retry, .quote = quote, .modified = modified, .css = css };
+        self.* = .{ .attachmentButton=attachment_button, .pane_switch=switcher, .pane_icon=pane_icon, .pane_number=pane_number, .pane_menu=popup, .page_slot=page, .draft_grid=layout.root, .inquiry_text=inquiry_text, .chat_tools=chat_tools, .refine_button=refine, .dictate_button=dictate_button, .dictate_menu=dictate_menu, .dictate_history=dictate_history, .idea_document=document, .idea_refs=idea_refs,.idea_attach=idea_attach,.inquiry_entry=inquiry_entry,.inquiry_popover=inquiry_popover,.owner = owner, .id = owned_id, .host = host, .container = outer, .body = body, .idea_row = idea_row,.idea_menu=idea_menu,.idea_files=idea_files, .idea_configuration=idea_configuration, .idea_configuration_menu=idea_configuration_menu,.idea_search_button=idea_search_button,.editor_overlay=overlay, .idea_search = idea_search, .idea_more = idea_more, .idea_overflow = idea_overflow, .idea_view_scroll = idea_view_scroll, .idea_theme = idea_theme, .idea_themes = idea_themes, .more = more, .toggle = toggle, .target = target, .status = status, .status_button = status_button, .mode_button = mode, .tools = tools, .hint = hint, .text = text, .editor_scroll = scroll, .send_button = send, .send_history = send_history, .send_history_popover = send_history_popover, .older = older, .retry = retry, .quote = quote, .modified = modified, .css = css };
+        _ = gtk.DrawingArea.signals.resize.connect(draft_editor.slot, *InputBar, footerResized, self, .{});
+        _ = gtk.Widget.signals.show.connect(popup.as(gtk.Widget), *InputBar, showPanes, self, .{});
         // Keep all tree actions inside the one Idea menu.
         idea_files.append(idea_search_button.as(gtk.Widget));
         idea_files.append(idea_refs.as(gtk.Widget));
@@ -433,6 +475,8 @@ pub const InputBar = struct {
         _ = gtk.Button.signals.clicked.connect(older, *InputBar, olderClicked, self, .{});
         _ = gtk.Button.signals.clicked.connect(references, *InputBar, referencesClicked, self, .{});
         _ = gtk.Button.signals.clicked.connect(activity, *InputBar, activityClicked, self, .{});
+        AttachmentDraft.install(self);
+        _ = gtk.Button.signals.clicked.connect(attachment_button, *InputBar, AttachmentDraft.edit, self, .{});
         _ = gtk.Button.signals.clicked.connect(quote, *InputBar, quoteClicked, self, .{});
         _ = gtk.Button.signals.clicked.connect(retry, *InputBar, retryClicked, self, .{});
         _ = gtk.Entry.signals.activate.connect(search, *InputBar, searchActivated, self, .{});
@@ -489,6 +533,9 @@ pub const InputBar = struct {
         self.owner.input(.{.type="terminal_view_result",.window_id=self.id,.token=wait.token,.ready=ready,.@"error"=if(ready) @as(?[]const u8,null) else "Target terminal unavailable"});
     }
     pub fn destroy(self: *InputBar) void {
+        var drafts = self.attachmentDrafts.valueIterator();
+        while (drafts.next()) |draft| draft.*.destroy();
+        self.attachmentDrafts.deinit(self.owner.allocator);
         if(self.dictate_active_signal!=0)gobject.signalHandlerDisconnect(self.host.as(gobject.Object),self.dictate_active_signal);
         if(self.dictate_map_signal!=0)gobject.signalHandlerDisconnect(self.dictate_button.as(gobject.Object),self.dictate_map_signal);
         if(self.refine_mode_popup) |popup| popup.as(gtk.Widget).unparent();
@@ -507,6 +554,7 @@ pub const InputBar = struct {
         for (self.idea_bindings.items) |binding| { self.owner.allocator.free(binding.action); self.owner.allocator.free(binding.query); self.owner.allocator.destroy(binding); }
         self.idea_bindings.deinit(self.owner.allocator);
         self.updating = true;
+        if (self.width_source != 0) _ = glib.Source.remove(self.width_source);
         if (self.focus_source != 0) _ = glib.Source.remove(self.focus_source);
         if (self.picker) |picker| picker.destroy();
         if (self.metadata) |*value| value.deinit();
@@ -519,6 +567,113 @@ pub const InputBar = struct {
         self.owner.allocator.free(self.id);
         self.owner.allocator.destroy(self);
     }
+    // Reuse the GSK and Cairo types exposed by the pinned GTK bindings.
+    const IconPath = @typeInfo(@typeInfo(@TypeOf(gtk.Snapshot.appendStroke)).@"fn".param_types[1].?).pointer.child;
+    const CairoContext = @typeInfo(@typeInfo(gtk.DrawingAreaDrawFunc).pointer.child).@"fn".param_types[1].?;
+
+    pub fn paneIcon() *gtk.DrawingArea {
+        const area = gtk.DrawingArea.new();
+        area.setContentWidth(18);
+        area.setContentHeight(18);
+        area.as(gtk.Widget).setCanTarget(0);
+        return area;
+    }
+
+    pub fn setPaneIcon(area: *gtk.DrawingArea, path: [:0]const u8) void {
+        // Parsing takes ownership of the geometry before the projection arena expires.
+        // GTK calls the destroy notifier on both replacement and widget disposal.
+        area.setDrawFunc(drawPaneIcon, IconPath.parse(path.ptr), releasePaneIcon);
+    }
+
+    fn releasePaneIcon(data: ?*anyopaque) callconv(.c) void {
+        const path: *IconPath = @ptrCast(@alignCast(data orelse return));
+        path.unref();
+    }
+
+    fn drawPaneIcon(area: *gtk.DrawingArea, cr: CairoContext, width: c_int, height: c_int, data: ?*anyopaque) callconv(.c) void {
+        const path: *IconPath = @ptrCast(@alignCast(data orelse return));
+        const w: f64 = @floatFromInt(width);
+        const h: f64 = @floatFromInt(height);
+        const size = @min(w, h, 18.0);
+        var color: gdk.RGBA = undefined;
+        area.as(gtk.Widget).getColor(&color);
+        cr.translate((w - size) / 2, (h - size) / 2);
+        cr.scale(size / 20, size / 20);
+        cr.setSourceRgba(color.f_red, color.f_green, color.f_blue, color.f_alpha);
+        cr.setLineWidth(1.7);
+        cr.setLineCap(.round);
+        cr.setLineJoin(.round);
+        path.toCairo(cr);
+        cr.stroke();
+    }
+
+    fn showPanes(_: *gtk.Widget, self: *InputBar) callconv(.c) void {
+        var arena = std.heap.ArenaAllocator.init(self.owner.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const box = gtk.Box.new(.vertical, 3);
+        self.pane_menu.setChild(box.as(gtk.Widget));
+        const tab = @import("main.zig").footerPanes(self.host, a) catch return;
+        box.as(gtk.Widget).setName(a.dupeSentinel(u8,tab.id,0) catch return);
+        for (tab.rows) |row| {
+            const button = gtk.Button.new();
+            const line = gtk.Box.new(.horizontal,6);
+            const item = gtk.Label.new(a.dupeSentinel(u8,row.label,0) catch return);
+            item.setMaxWidthChars(55);
+            item.setEllipsize(.end);
+            item.setXalign(0);
+            item.as(gtk.Widget).setHexpand(1);
+            const icon = paneIcon();
+            setPaneIcon(icon, row.icon_path);
+            line.append(icon.as(gtk.Widget));
+            line.append(item.as(gtk.Widget));
+            if (std.mem.eql(u8,row.id,self.pane_id orelse "")) line.append(gtk.Image.newFromIconName("object-select-symbolic").as(gtk.Widget));
+            button.setChild(line.as(gtk.Widget));
+            button.as(gtk.Widget).setName(a.dupeSentinel(u8,row.id,0) catch return);
+            button.as(gtk.Widget).setTooltipText(a.dupeSentinel(u8,row.label,0) catch return);
+            button.as(gtk.Widget).addCssClass("flat");
+            _ = gtk.Button.signals.clicked.connect(button,*InputBar,choosePane,self,.{});
+            box.append(button.as(gtk.Widget));
+        }
+    }
+    fn choosePane(button: *gtk.Button,self: *InputBar) callconv(.c) void {
+        const allocator = self.owner.allocator;
+        const id = allocator.dupe(u8,std.mem.span(button.as(gtk.Widget).getName())) catch return;
+        defer allocator.free(id);
+        const parent = button.as(gtk.Widget).getParent() orelse return;
+        const tab = allocator.dupe(u8,std.mem.span(parent.getName())) catch return;
+        defer allocator.free(tab);
+        self.pane_menu.popdown();
+        self.commitDraft();
+        @import("main.zig").chooseFooterPane(self.host,tab,id);
+    }
+    fn updatePane(self: *InputBar, id: []const u8, page: bool) void {
+        self.draft_grid.as(gtk.Widget).setVisible(@intFromBool(!page));
+        self.page_slot.as(gtk.Widget).setVisible(@intFromBool(page));
+        if (self.page_slot.as(gtk.Widget).getFirstChild()) |old| self.page_slot.remove(old);
+        self.paintPaneLabel(id, page);
+    }
+
+    pub fn refreshPaneLabel(self: *InputBar) void {
+        self.paintPaneLabel(self.pane_id orelse return, false);
+    }
+
+    fn paintPaneLabel(self: *InputBar, id: []const u8, install_page_title: bool) void {
+        var arena = std.heap.ArenaAllocator.init(self.owner.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const tab = @import("main.zig").footerPanes(self.host,a) catch return;
+        for (tab.rows) |row| {
+            if (!std.mem.eql(u8,row.id,id)) continue;
+            self.pane_number.setText(std.fmt.allocPrintSentinel(a,"{d}",.{row.number},0) catch return);
+            self.pane_icon.as(gtk.Widget).setVisible(1);
+            setPaneIcon(self.pane_icon, row.icon_path);
+            self.pane_switch.as(gtk.Widget).setTooltipText(a.dupeSentinel(u8,row.label,0) catch return);
+            if (install_page_title) self.page_slot.append(gtk.Label.new(a.dupeSentinel(u8,row.title,0) catch return).as(gtk.Widget));
+            break;
+        }
+    }
+
     pub fn updateGeneric(self: *InputBar, view: Value) void {
         self.restoreInquiryEditor();self.inquiry_popover.popdown();self.inquiry_active=false;self.dictate_history.bindInput(self.text);self.text.setEditable(1);
         self.update(view);
@@ -528,11 +683,13 @@ pub const InputBar = struct {
             defer self.owner.allocator.free(label_);self.send_button.setLabel(label_);
         }
         self.setSendMode(self.owner.modified_send);
-        const label = self.owner.allocator.dupeSentinel(u8,string(view,"target_status") orelse string(view,"target_label") orelse "Terminal input", 0) catch return;
+        const label = self.owner.allocator.dupeSentinel(u8,string(view,"target_label") orelse "Terminal input", 0) catch return;
         defer self.owner.allocator.free(label);
         self.target.setLabel(label);
         self.more.as(gtk.Widget).setVisible(1);
-        const explanation=self.owner.allocator.dupeSentinel(u8,string(view,"unavailable") orelse string(view,"target_label") orelse "Terminal input", 0) catch return;
+        const detail = string(view,"unavailable") orelse string(view,"target_status") orelse "";
+        const hostname = string(view,"target_host") orelse "";
+        const explanation=std.fmt.allocPrintSentinel(self.owner.allocator,"{s}{s}{s}{s}{s}",.{label,if(hostname.len==0)"" else " · ",hostname,if(detail.len==0)"" else " · ",detail},0) catch return;
         defer self.owner.allocator.free(explanation);self.target.as(gtk.Widget).setTooltipText(explanation);
         setLabel(self.owner.allocator, self.hint, "Input…");
         self.retry.setLabel("↻");
@@ -542,6 +699,47 @@ pub const InputBar = struct {
         self.toggle.as(gtk.Widget).setVisible(0);
         self.expanded=true;
         self.body.as(gtk.Widget).setVisible(1);
+        self.quote.setLabel("❞");
+        self.quote.as(gtk.Widget).setTooltipText("Quote selection · Ctrl+Shift+G");
+        const policy = field(view,"bar") orelse return;
+        const file = @import("main.zig").filePane(self.host,self.pane_id orelse return);
+        self.quote.as(gtk.Widget).setSensitive(@intFromBool(boolean(policy,"quote")));
+        self.text.setEditable(@intFromBool(boolean(policy,"edit")));
+        self.refreshDictate();
+        self.attachmentButton.as(gtk.Widget).setVisible(1);
+        self.attachmentButton.as(gtk.Widget).setSensitive(0);
+        self.attachmentButton.setLabel("📎 0");
+        if (file) |browser| {
+            self.send_history.as(gtk.Widget).setSensitive(0);
+            if (browser.task_view.getActive()!=0) {
+                self.target.setLabel("Transfers");
+                setLabel(self.owner.allocator,self.hint,browser.taskStatus());
+                self.send_button.setLabel(browser.taskLabel() orelse "Send");
+                self.send_button.as(gtk.Widget).setSensitive(@intFromBool(browser.taskLabel()!=null));
+                return;
+            }
+        }
+        if (boolean(policy,"choose") or boolean(policy,"attach") or std.mem.eql(u8,string(policy,"mode") orelse "","history")) {
+            const lease = field(view,"generic_lease") orelse return;
+            const key = string(lease,"draft_key") orelse return;
+            const draft = AttachmentDraft.get(self,key) catch return;
+            self.attachments = draft;
+            self.attachmentButton.as(gtk.Widget).setVisible(1);
+            if (file) |browser| {
+                browser.setPolicy(policy);
+                setLabel(self.owner.allocator,self.hint,"File prompt");
+            }
+            draft.paint();
+        }
+    }
+    pub fn clearHistoryPrompt(self:*InputBar,prompt:[]const u8) void {
+        const buffer=self.text.getBuffer();
+        var start:gtk.TextIter=undefined;
+        var end:gtk.TextIter=undefined;
+        buffer.getBounds(&start,&end);
+        const text=buffer.getText(&start,&end,1);
+        defer glib.free(text);
+        if(std.mem.eql(u8,std.mem.span(text),prompt)) buffer.setText("",0);
     }
     fn updateSendHistory(self: *InputBar, history: ?Value) void {
         if (history == null) {
@@ -605,6 +803,9 @@ pub const InputBar = struct {
         self.container.as(gtk.Widget).getClipboard().setText(text);
     }
     pub fn update(self: *InputBar, effect: Value) void {
+        self.attachments = null;
+        self.text.setEditable(1);
+        self.attachmentButton.as(gtk.Widget).setVisible(0);
         self.updateSendHistory(field(effect, "send_history"));
         self.retry.setLabel("Reconnect");
         self.quote.as(gtk.Widget).setVisible(if (field(effect,"generic_lease") != null) 1 else 0);
@@ -623,6 +824,8 @@ pub const InputBar = struct {
         if (self.metadata) |*old| old.deinit();
         self.metadata = metadata;
         const id = string(effect, "pane_id") orelse return;
+        const history=@import("main.zig").historyBrowser(self.host,id);
+        self.updatePane(id,history==null and !@import("main.zig").hasFileBrowser(self.host,id) and std.mem.eql(u8,string(effect,"target_kind") orelse "","page"));
         const changed_target = self.pane_id == null or !std.mem.eql(u8, self.pane_id.?, id);
         if (changed_target) {
             self.clearNodeEditors();
@@ -662,7 +865,7 @@ pub const InputBar = struct {
         self.status_button.as(gtk.Widget).setVisible(0);
             self.send_button.as(gtk.Widget).setSensitive(@intFromBool(boolean(effect,"can_send")));
             const target_label=self.owner.allocator.dupeSentinel(u8,string(effect,"target_label") orelse "Bind Codex…", 0) catch return;
-            defer self.owner.allocator.free(target_label);self.target.setLabel(if(self.host.as(gtk.Widget).getWidth()<760) "Codex" else target_label);
+            defer self.owner.allocator.free(target_label);self.target.setLabel(target_label);
             const target_hint=std.fmt.allocPrintSentinel(self.owner.allocator,"{s} · {s}",.{string(effect,"target_label") orelse "Codex",@as([]const u8,string(effect,"status") orelse "")},0) catch return;
             defer self.owner.allocator.free(target_hint);self.target.as(gtk.Widget).setTooltipText(target_hint);
             self.updateReferences(effect);
@@ -677,7 +880,9 @@ pub const InputBar = struct {
         }
         const title = std.fmt.allocPrintSentinel(self.owner.allocator, "{s}  ›  {s}  ›  {s}  ▾", .{ string(effect, "target_title") orelse "Polar", channelTitle(effect), string(effect, "thread_title") orelse "Thread" }, 0) catch return;
         defer self.owner.allocator.free(title);
-        self.target.setLabel(title);
+        const thread = self.owner.allocator.dupeSentinel(u8,string(effect,"thread_title") orelse "Untitled conversation",0) catch return;
+        defer self.owner.allocator.free(thread);
+        self.target.setLabel(thread);
         self.target.as(gtk.Widget).setTooltipText(title);
         const hint = std.fmt.allocPrint(self.owner.allocator, "Message {s} · Chat target", .{string(effect, "thread_title") orelse "Thread"}) catch return;
         defer self.owner.allocator.free(hint);
@@ -724,6 +929,17 @@ pub const InputBar = struct {
         return 0;
     }
     pub fn clearSelection(self: *InputBar) void {
+        self.attachments = null;
+        self.attachmentButton.as(gtk.Widget).setSensitive(0);
+        self.attachmentButton.setLabel("📎 0");
+        self.quote.as(gtk.Widget).setSensitive(0);
+        self.pane_number.setText("–");
+        self.pane_icon.as(gtk.Widget).setVisible(0);
+        self.pane_switch.as(gtk.Widget).setTooltipText("Switch Pane");
+        self.target.as(gtk.Widget).setTooltipText("Choose a conversation");
+        self.target.as(gtk.Widget).setSensitive(1);
+        self.send_button.setLabel("Send");
+        self.text.as(gobject.Object).setData("station-dictate-scope", null);
         self.send_history.popdown();
         self.send_history.as(gtk.Widget).setVisible(0);
         if (self.focus_source!=0) {_ = glib.Source.remove(self.focus_source);self.focus_source=0;}
@@ -1045,6 +1261,21 @@ pub const InputBar = struct {
     fn ideaSearchActivated(entry: *gtk.Entry, self: *InputBar) callconv(.c) void {
         self.owner.input(.{ .type = "idea_action", .window_id = self.id, .action = "search", .query = std.mem.span(entry.as(gtk.Editable).getText()) });
     }
+    fn footerResized(_: *gtk.DrawingArea, _: c_int, _: c_int, self: *InputBar) callconv(.c) void {
+        if (self.width_source == 0) self.width_source = glib.idleAdd(layoutFooter, self);
+    }
+    fn layoutFooter(raw: ?*anyopaque) callconv(.c) c_int {
+        const self: *InputBar = @ptrCast(@alignCast(raw orelse return 0));
+        self.width_source = 0;
+        self.sizeFooter();
+        return 0;
+    }
+    fn sizeFooter(self: *InputBar) void {
+        const compact = self.host.as(gtk.Widget).getWidth() < 810;
+        self.target.as(gtk.Widget).setSizeRequest(if (compact) 76 else if (self.is_idea) 140 else 200, -1);
+        self.editor_overlay.as(gtk.Widget).setSizeRequest(if (compact) 80 else 120, -1);
+        self.idea_attach.setLabel(if (compact) "+" else "Insert node");
+    }
     fn setIdeaMode(self: *InputBar, value: bool) void {
         if(self.is_idea and !value) self.clearNodeEditors();
         if(value) {self.restoreInquiryEditor();self.inquiry_popover.popdown();self.inquiry_entry.as(gtk.Widget).setVisible(0);self.inquiry_active=false;self.dictate_history.bindInput(self.text);self.text.setEditable(1);}
@@ -1052,8 +1283,7 @@ pub const InputBar = struct {
         self.is_idea = value;
         self.chat_tools.as(gtk.Widget).setVisible(@intFromBool(!value and (if(self.metadata) |m| field(m.value,"generic_lease")==null else true)));
         if(!value) self.send_button.setLabel("Send");
-        self.target.as(gtk.Widget).setSizeRequest(if(self.host.as(gtk.Widget).getWidth()<760) 76 else if(value) 140 else 200,-1);
-        self.idea_attach.setLabel(if(self.host.as(gtk.Widget).getWidth()<760) "+" else "Insert node");
+        self.sizeFooter();
         if(value) {self.send_button.setLabel("Send");self.send_button.as(gtk.Widget).setTooltipText("Send · Ctrl+Enter");}
         if (!value) self.text.as(gtk.Widget).setTooltipText(if (self.owner.modified_send) "Ctrl+Enter sends; Enter inserts newline" else "Enter sends; Shift+Enter inserts newline");
         if (!value) {self.idea_more.popdown();self.idea_theme.popdown();if (self.idea_search_button.getPopover()) |popup| popup.popdown();}
@@ -1156,9 +1386,20 @@ pub const InputBar = struct {
         if (self.expanded) self.activate();
     }
     pub fn chooseClicked(_: *gtk.Button, self: *InputBar) callconv(.c) void {
+        if (self.attachments) |recipient| return recipient.choose(null);
         if (self.is_idea) {self.showIdeaSessions();return;}
-        if (self.picker == null) self.picker = Picker.create(self) catch return;
-        self.picker.?.present();
+        self.presentChat(self.pane_id);
+    }
+    pub fn presentChat(self: *InputBar, replace_pane: ?[]const u8) void {
+        // Each popup owns its GTK focus chain and its rows. Keep the request
+        // generation monotonic across dismissals so late replies stay stale.
+        const next = Picker.create(self) catch return;
+        if (self.picker) |previous| {
+            next.generation = previous.generation;
+            previous.destroy();
+        }
+        self.picker = next;
+        next.present(replace_pane);
     }
     fn dictateWindowActive(_: *gobject.Object,_: *gobject.ParamSpec,self:*InputBar) callconv(.c) void {if(self.host.as(gtk.Window).isActive()==0)self.dictate_send_held=false;if(self.host.as(gtk.Window).isActive()==0 and self.dictate_chord.reset()==.release)self.owner.dictateLocalShortcut(false);if(self.dictate_panel)|panel|panel.refresh();self.owner.dictate.updateRecordingNotification();}
     fn dictateMapped(_: *gtk.Widget,self:*InputBar) callconv(.c) void {if(self.dictate_panel)|panel|panel.refresh();}
@@ -1171,8 +1412,8 @@ pub const InputBar = struct {
         const english=if(self.pane_id) |id| dictate_module.boolean(modes,id) else false;
         if(english)self.refine_button.setLabel("EN") else self.refine_button.setIconName("document-edit-symbolic");
         self.refine_button.as(gtk.Widget).setTooltipText(if(english) "Refine + English — hold to choose mode" else "Refine — hold to choose mode");
-        self.refine_button.as(gtk.Widget).setSensitive(@intFromBool(state.enabled() and std.mem.eql(u8,dictate_module.string(presentation,"action"),"start")));
-        self.dictate_button.as(gtk.Widget).setSensitive(@intFromBool(state.enabled()));
+        self.refine_button.as(gtk.Widget).setSensitive(@intFromBool(state.enabled() and self.text.getEditable()!=0 and std.mem.eql(u8,dictate_module.string(presentation,"action"),"start")));
+        self.dictate_button.as(gtk.Widget).setSensitive(@intFromBool(state.enabled() and (self.text.getEditable()!=0 or std.mem.eql(u8,dictate_module.string(presentation,"action"),"stop"))));
         const microphone_state=dictate_module.string(state.view(),"microphone_state");
         self.dictate_button.setIconName(if (std.mem.eql(u8,microphone_state,"recording")) "media-playback-stop-symbolic" else if(std.mem.eql(u8,microphone_state,"unavailable")) "microphone-sensitivity-muted-symbolic" else "audio-input-microphone-symbolic");
         if(std.mem.eql(u8,microphone_state,"recording"))self.dictate_button.as(gtk.Widget).addCssClass("destructive-action") else self.dictate_button.as(gtk.Widget).removeCssClass("destructive-action");
@@ -1428,6 +1669,15 @@ pub const InputBar = struct {
         var start:gtk.TextIter=undefined;var end:gtk.TextIter=undefined;
         buffer.getBounds(&start,&end);
         const text=buffer.getText(&start,&end,1);defer glib.free(text);
+        const pane=self.pane_id orelse return false;
+        if (@import("main.zig").filePane(self.host,pane)) |file| {
+            if (file.task_view.getActive()!=0) {file.runTask();return true;}
+            if (self.attachments==null) return false;
+        }
+        if (self.attachments) |draft| {
+            if (draft.submit(std.mem.span(text))) |handled| return handled;
+            if (@import("main.zig").hasFileBrowser(self.host, pane)) return false;
+        }
         self.owner.input(.{ .type="input_action", .window_id=self.id,
             .pane_id=self.pane_id orelse return false,
             .action=.{ .kind="submit", .text=std.mem.span(text), .created_at_secs=@as(u64,@intCast(@max(1,std.Io.Timestamp.now(global.io(), .real).toSeconds()))) } });
@@ -1687,6 +1937,7 @@ pub const InputBar = struct {
         self.owner.input(.{ .type = "older", .pane_id = self.pane_id orelse return });
     }
     pub fn quoteClicked(_: *gtk.Button, self: *InputBar) callconv(.c) void {
+
         if(self.composing) return;
         const meta = if(self.metadata) |m| m.value else return;
         const lease = field(meta,"generic_lease") orelse return;
@@ -1737,7 +1988,7 @@ const Picker = struct {
     channel_search: *gtk.Entry,
     thread_search: *gtk.Entry,
     status: *gtk.Label,
-    new_pane: *gtk.CheckButton,
+    replace_pane: ?[]u8 = null,
     back: *gtk.Button,
     channel_column: *gtk.Box,
     thread_column: *gtk.Box,
@@ -1756,7 +2007,7 @@ const Picker = struct {
         const self = try a.create(Picker);
         errdefer a.destroy(self);
         const popover = gtk.Popover.new();
-        popover.as(gtk.Widget).setParent(composer.target.as(gtk.Widget));
+        popover.as(gtk.Widget).setParent(composer.container.as(gtk.Widget));
         popover.setPosition(.top);
         const root = gtk.Box.new(.vertical, 6);
         margins(root.as(gtk.Widget));
@@ -1791,13 +2042,11 @@ const Picker = struct {
             columns.append(column.as(gtk.Widget));
         }
         root.append(columns.as(gtk.Widget));
-        const new_pane = gtk.CheckButton.newWithLabel("Open in new Pane");
-        root.append(new_pane.as(gtk.Widget));
         const manage = gtk.Button.newWithLabel("Add Polar / Manage Connections…");
         root.append(manage.as(gtk.Widget));
         _ = gtk.Button.signals.clicked.connect(manage, *Picker, manageConnections, self, .{});
         popover.setChild(root.as(gtk.Widget));
-        self.* = .{ .composer = composer, .popover = popover, .columns = columns, .channels_box = channels, .threads_box = threads, .target_box = targets, .channel_search = cs, .thread_search = ts, .status = status, .new_pane = new_pane, .back = back, .channel_column = left, .thread_column = right, .target = try a.dupe(u8, ""), .node = try a.dupe(u8, ""), .channel = try a.dupe(u8, ""), .channels_arena = std.heap.ArenaAllocator.init(a), .threads_arena = std.heap.ArenaAllocator.init(a), .targets_arena = std.heap.ArenaAllocator.init(a) };
+        self.* = .{ .composer = composer, .popover = popover, .columns = columns, .channels_box = channels, .threads_box = threads, .target_box = targets, .channel_search = cs, .thread_search = ts, .status = status, .back = back, .channel_column = left, .thread_column = right, .target = try a.dupe(u8, ""), .node = try a.dupe(u8, ""), .channel = try a.dupe(u8, ""), .channels_arena = std.heap.ArenaAllocator.init(a), .threads_arena = std.heap.ArenaAllocator.init(a), .targets_arena = std.heap.ArenaAllocator.init(a) };
         _ = gtk.Editable.signals.changed.connect(cs.as(gtk.Editable), *Picker, filterChannels, self, .{});
         _ = gtk.Editable.signals.changed.connect(ts.as(gtk.Editable), *Picker, filterThreads, self, .{});
         _ = gtk.Entry.signals.activate.connect(cs, *Picker, activateChannel, self, .{});
@@ -1813,6 +2062,7 @@ const Picker = struct {
         self.channels_arena.deinit();
         self.threads_arena.deinit();
         self.targets_arena.deinit();
+        if (self.replace_pane) |id| self.composer.owner.allocator.free(id);
         const a = self.composer.owner.allocator;
         a.free(self.target);
         a.free(self.node);
@@ -1832,10 +2082,13 @@ const Picker = struct {
         a.free(value.*);
         value.* = copy;
     }
-    fn present(self: *Picker) void {
+    fn present(self: *Picker, pane: ?[]const u8) void {
         self.generation += 1;
         self.requested_threads = false;
-        self.new_pane.setActive(0);
+        const a = self.composer.owner.allocator;
+        const replacement = if (pane) |id| a.dupe(u8, id) catch return else null;
+        if (self.replace_pane) |id| a.free(id);
+        self.replace_pane = replacement;
         self.channel_search.as(gtk.Editable).setText("");
         self.thread_search.as(gtk.Editable).setText("");
         self.narrow = self.composer.host.as(gtk.Widget).getWidth() < 700;
@@ -1843,17 +2096,27 @@ const Picker = struct {
         self.channel_column.as(gtk.Widget).setVisible(1);
         self.thread_column.as(gtk.Widget).setVisible(@intFromBool(!self.narrow));
         self.back.as(gtk.Widget).setVisible(0);
-        if (self.composer.metadata) |metadata| if (field(metadata.value, "scope")) |scope_value| {
-            self.replace(&self.target, string(scope_value, "target_id") orelse "");
-            self.replace(&self.node, string(scope_value, "node_id") orelse "");
-            self.replace(&self.channel, string(metadata.value, "channel_id") orelse "");
-        };
+        self.replace(&self.target, "");
+        self.replace(&self.node, "");
+        self.replace(&self.channel, "");
+        clear(self.target_box, &self.targets_arena);
         clear(self.channels_box, &self.channels_arena);
         clear(self.threads_box, &self.threads_arena);
+        self.status.setText("Loading Polar instances…");
         self.popover.popup();
-        _ = self.thread_search.as(gtk.Widget).grabFocus();
-        self.composer.owner.input(.{ .type = "list_targets" });
-        if (self.target.len > 0) self.browse();
+        _ = self.channel_search.as(gtk.Widget).grabFocus();
+        self.composer.owner.input(.{ .type = "open_chat_picker", .context = self.context(), .replace_pane = self.replace_pane });
+    }
+    fn mark(self: *Picker, box: *gtk.Box, selected: []const u8) void {
+        const a = self.composer.owner.allocator;
+        var it = box.as(gtk.Widget).getFirstChild();
+        while (it) |child| : (it = child.getNextSibling()) {
+            const row: *Row = @ptrCast(@alignCast(child.as(gobject.Object).getData("station-picker-row") orelse continue));
+            const button = gobject.ext.cast(gtk.Button, child.as(gobject.Object)) orelse continue;
+            const label = std.fmt.allocPrintSentinel(a, "{s}{s}", .{ if (std.mem.eql(u8, row.id, selected)) "✓ " else "", row.label }, 0) catch return;
+            defer a.free(label);
+            button.setLabel(label);
+        }
     }
     fn browse(self: *Picker) void {
         self.requested_threads = false;
@@ -1869,15 +2132,17 @@ const Picker = struct {
     pub fn consume(self: *Picker, effect: Value) void {
         if (self.popover.as(gtk.Widget).getVisible() == 0) return;
         const kind = string(effect, "type") orelse return;
-        if (std.mem.eql(u8, kind, "targets")) {
-            const rows = array(field(effect, "items"));
-            if (rows.len > 0 and field(rows[0], "origin") == null) return;
-            clear(self.target_box, &self.targets_arena);
-            for (rows) |row| self.add(row, .target);
-            return;
-        }
         const ctx = field(effect, "context") orelse return;
         if (!std.mem.eql(u8, string(ctx, "window_id") orelse "", self.composer.id) or number(ctx, "generation") != self.generation) return;
+        if (std.mem.eql(u8, kind, "chat_picker_ready")) {
+            self.replace(&self.target, string(effect, "target_id") orelse "");
+            self.replace(&self.channel, string(effect, "channel_id") orelse "");
+            const rows = array(field(effect, "items"));
+            clear(self.target_box, &self.targets_arena);
+            for (rows) |row| self.add(row, .target);
+            if (self.target.len > 0) self.browse() else self.status.setText(if (rows.len == 0) "No Polar instances configured" else "Select a Polar instance");
+            return;
+        }
         if (std.mem.eql(u8, kind, "browse_error")) {
             setLabel(self.composer.owner.allocator, self.status, string(effect, "message") orelse "Cannot load conversations");
             return;
@@ -1902,7 +2167,7 @@ const Picker = struct {
             clear(self.threads_box, &self.threads_arena);
             const rows = array(field(effect, "items"));
             for (rows) |row| self.add(row, .thread);
-            self.status.setText(if (rows.len == 0) "No threads in this channel" else "Select a thread to switch this chat Pane");
+            self.status.setText(if (rows.len == 0) "No threads in this channel" else "Select a conversation");
             filterThreads(self.thread_search.as(gtk.Editable), self);
         }
     }
@@ -1964,6 +2229,12 @@ const Picker = struct {
             .target => {
                 self.generation += 1;
                 self.replace(&self.target, id);
+                self.mark(self.target_box, id);
+                self.channel_search.as(gtk.Editable).setText("");
+                self.thread_search.as(gtk.Editable).setText("");
+                self.channel_column.as(gtk.Widget).setVisible(1);
+                self.thread_column.as(gtk.Widget).setVisible(@intFromBool(!self.narrow));
+                self.back.as(gtk.Widget).setVisible(0);
                 self.replace(&self.node, "");
                 self.replace(&self.channel, "");
                 clear(self.channels_box, &self.channels_arena);
@@ -1973,6 +2244,7 @@ const Picker = struct {
             .channel => {
                 self.generation += 1;
                 self.replace(&self.channel, id);
+                self.mark(self.channels_box, id);
                 self.thread_search.as(gtk.Editable).setText("");
                 if (self.narrow) {
                     self.channel_column.as(gtk.Widget).setVisible(0);
@@ -1987,7 +2259,7 @@ const Picker = struct {
                 // Commit any native preedit to the old scope before replacing it.
                 _ = self.composer.target.as(gtk.Widget).grabFocus();
                 self.composer.commitDraft();
-                const replace_pane = if (self.new_pane.getActive() != 0) null else self.composer.pane_id;
+                const replace_pane = self.replace_pane;
                 self.popover.popdown();
                 owner.open(owner.context, self.composer.host, content, replace_pane) catch |err| {
                     owner.showError(@errorName(err));
@@ -2042,7 +2314,6 @@ const Picker = struct {
     fn keyPressed(_: *gtk.EventControllerKey, key: c_uint, _: c_uint, _: gdk.ModifierType, self: *Picker) callconv(.c) c_int {
         if (key == gdk.KEY_Escape) {
             self.popover.popdown();
-            self.composer.activate();
             return 1;
         }
         if (key == gdk.KEY_Down) {

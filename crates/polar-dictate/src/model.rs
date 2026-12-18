@@ -100,6 +100,8 @@ pub struct Recording {
     pub cleaned_prefix: String,
     #[serde(default = "crate::TranscriptionMode::legacy_recording")]
     pub transcription_mode: crate::TranscriptionMode,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub profile_selection: Option<Box<polar_voice_profile::Selection>>,
     #[serde(default)]
     pub glossary: String,
     pub id: String,
@@ -284,6 +286,9 @@ impl Recording {
             .reference_context(context,&self.reference)
     }
 
+    pub fn editing_profile(&self)->Option<(String,u64)> {
+        self.profile_selection.as_ref()?.editing.as_ref().map(|b|(b.id.clone(),b.revision))
+    }
     pub fn new(id: String, created_at_ms: u64, is_test: bool) -> Result<Self> {
         ensure!(identifier(&id), "dictate.invalid_id");
         Ok(Self {
@@ -293,6 +298,7 @@ impl Recording {
             cleaned_prefix_parts: 0,
             cleaned_prefix: String::new(),
             transcription_mode: crate::TranscriptionMode::Segmented,
+            profile_selection: None,
             glossary: String::new(),
             id,
             created_at_ms,

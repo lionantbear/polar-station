@@ -38,6 +38,8 @@ pub enum ConnectionsInput {
     RetrySetup { token: u64 },
     SshField { field: inline_form::Field, #[serde(default)] row: u64, #[serde(default)] value: String },
     SaveNameOnly,
+    SaveFidoHandle,
+    RestoreFidoHandle,
     ListKeys { source: polar_station_protocol::AgentSource },
     KeysResult { token:u64, #[serde(default)] keys:Vec<polar_station_protocol::AgentKey>, error:Option<String> },
     ChooseKey { identity:Option<polar_station_protocol::DeviceKey> },
@@ -130,6 +132,8 @@ pub enum ConnectionsEffect {
     SetupResult { token: u64, status: super::tool_preparation::SetupStatus },
     SavedHost { machine: polar_station_protocol::MachineConnectionV1 },
     ReadCreatedHardwareKey { token:u64, key:polar_ssh::HardwareKeyRequest },
+    SaveFidoHandle { token:u64, identity:polar_station_protocol::DeviceKey },
+    RestoreFidoHandle { token:u64 },
     ListKeys { token:u64, source:polar_station_protocol::AgentSource, destination:String },
     InspectSshConfiguration { token: u64, destination: String },
     ListHardwareKeyTypes { token: u64, source: polar_ssh::HardwareKeySource },
@@ -531,6 +535,8 @@ impl ConnectionsEngine {
                     p.complete(Some(source), setup.map(|setup| polar_station_protocol::SessionEditorResultV1::ToolsPrepared { setup }), error)
                 });
             }
+            ConnectionsInput::SaveFidoHandle => return self.transfer_handle(true),
+            ConnectionsInput::RestoreFidoHandle => return self.transfer_handle(false),
             ConnectionsInput::ListKeys { source } => return self.list_keys(source),
             ConnectionsInput::KeysResult { token, keys, error } => {
                 let reading=self.draft.as_ref().and_then(|d|d.key_editor.creation())

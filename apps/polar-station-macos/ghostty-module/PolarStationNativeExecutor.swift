@@ -128,8 +128,6 @@
             controller.titleOverride = "Polar Station — Open Workspace"
         }
         var catalogChanged: (@MainActor () -> Void)?
-        var nativeSelectionRequested: ((TerminalController) -> Void)?
-        var requestTabMove: ((TerminalController, NSWindow, @escaping (Bool) -> Void) -> Bool)?
         var tabMoveRecoveryFailed: ((NSWindow) -> Void)?
         var toggleTabFocus: (@MainActor (String) -> Void)?
         private var numberBadgesVisible = false
@@ -239,6 +237,7 @@
         var displayRetired: ((String) -> Void)? { didSet { surfaceCoordinator.displayRetired = displayRetired } }
         var displayInteraction: (() -> Void)? { didSet { surfaceCoordinator.displayInteraction = displayInteraction } }
         var displayActivated: ((String) -> Void)? { didSet { surfaceCoordinator.displayActivated = displayActivated } }
+        var inputPanePressed: ((NSWindow, String) -> Void)? { didSet { surfaceCoordinator.inputPanePressed = inputPanePressed } }
         var displaySelected: ((String) -> Void)? { didSet { surfaceCoordinator.displaySelected = displaySelected } }
         var setupSelected:((NSWindow,String)->Void)? {didSet {surfaceCoordinator.setupSelected=setupSelected}}
         var terminalSelected: ((NSWindow, String, String, String) -> Void)? { didSet { surfaceCoordinator.terminalSelected = terminalSelected } }
@@ -290,7 +289,7 @@
             }
         }
         func confirmSetupTermination() async -> Bool {await surfaceCoordinator.confirmSetupRetirement(retaining:[])}
-        func toggleFileBrowser(onError: @escaping @MainActor (Error) -> Void) {
+        func toggleFileBrowser(location: StationPaneContentV1.FileBrowserLocation? = nil, seed: @escaping @MainActor (String) -> Void, onError: @escaping @MainActor (Error) -> Void) {
             guard let workspace, let tabID = tabGroupCoordinator.selectedManagedTabID(),
                   let window = tabGroupCoordinator.controller(for: tabID)?.window,
                   fileBrowserToggleAvailable(in: window)
@@ -319,11 +318,13 @@
                 }
                 switch Int(polar_station_file_browser_toggle(!ordered.isEmpty, focused != nil)) {
                 case Int(STATION_FILE_BROWSER_OPEN):
-                    try await self.openConversation(.fileBrowser)
+                    let paneID = UUID().uuidString.lowercased()
+                    seed(paneID)
+                    try await self.performMutation(.openContent(tabID: tabID, paneID: paneID, content: .init(location: location)))
                 case Int(STATION_FILE_BROWSER_FOCUS):
                     if let first = ordered.first { try await self.performMutation(.activatePane(first)) }
                 case Int(STATION_FILE_BROWSER_CLOSE):
-                    if let focused { try await self.performMutation(.removePane(focused)) }
+                    if let existing = focused ?? ordered.first { try await self.performMutation(.removePane(existing)) }
                 default:
                     break
                 }
@@ -394,12 +395,6 @@
             }
             coordinator.terminalFocusSettled = { [weak self] paneID, surface in
                 self?.surfaceCoordinator.terminalFocusSettled(paneID, surface: surface)
-            }
-            coordinator.nativeSelectionRequested = { [weak self] controller in
-                self?.nativeSelectionRequested?(controller)
-            }
-            coordinator.nativeTransferRequested = { [weak self] controller, parent, dismissed in
-                self?.requestTabMove?(controller, parent, dismissed) ?? false
             }
             coordinator.nativeTransferRecoveryFailed = { [weak self] source in
                 self?.tabMoveRecoveryFailed?(source)
@@ -931,15 +926,11 @@
             guard var candidate = workspace, candidate.id == workspaceID, var candidateCatalog = catalog,
                   let tab = candidate.tabs.first(where: { $0.id == tabID })
             else { throw PolarStationNativeWorkspaceError.sessionDestinationUnavailable }
-            let otherTabs = candidateCatalog.sessionTabsOutside(workspaceID)
             let reserved = reservedSessionPanes.filter { $0.key != reservationID && $0.value.tabID == tabID }
                 .values.reduce(0) { $0 + $1.count }
             let placement = try candidate.panePlacement(sessions, in: tab, reserved: reserved)
             guard !placement.full else { throw PolarStationNativeWorkspaceError.sessionDestinationFull }
             let additions = placement.additions
-            guard additions.allSatisfy({ otherTabs[$0] == nil }) else {
-                throw PolarStationNativeWorkspaceError.sessionAlreadyOpen
-            }
             if !additions.isEmpty { try candidate.apply(.addSessions(tabID: tabID, sessions: additions)) }
             if focusSingle, sessions.count == 1, let session = sessions.first, candidate.selectedTabID == tabID {
                 guard let destination = candidate.tabs.first(where: { $0.id == tabID }),
@@ -1164,6 +1155,11 @@
             }
             guard var candidate = workspace else {
                 throw PolarStationNativeExecutorError.workspaceUnavailable
+            }
+            // Monitor clicks can change the active surface without a layout mutation.
+            if case let .openContent(tabID, _, content) = mutation, content.kind == .fileBrowser,
+               let source = quickCreateContext(tabID: tabID)?.source {
+                candidate.selectedPaneID = source.id
             }
             if case let .removePane(id) = mutation, let origin=surfaceCoordinator.setupPane(id)?.origin,
                let index=candidate.tabs.firstIndex(where: {$0.id==origin.tabID}), candidate.tabs[index].mainPaneID==id,
@@ -1906,6 +1902,7 @@
                         executionTargetID: pane.executionTargetID,
                         tmuxSessionID: pane.tmuxSessionID,
                         content: pane.content,
+                        originalAgentID: pane.source?.original_agent_id,
                         placement: placement
                     )
                 },
@@ -1956,6 +1953,60 @@
                   slot < tab.panes.count
             else { return nil }
             return tab.panes[slot].id
+        }
+
+        func bottomBarPanes(_ catalog: ControlCenterProjectionV1?) -> [StationPaneChoice] {
+            guard let workspace, let tabID = tabGroupCoordinator.selectedManagedTabID(),
+                  let tab = workspace.tabs.first(where: { $0.id == tabID }) else { return [] }
+            return StationPaneChoice.project(tab: tabID, panes: tab.panes.map {
+                .init(id: $0.id, target: $0.executionTargetID, session: $0.tmuxSessionID,
+                      thread: $0.source?.original_agent_id, content: $0.content)
+            }, sessions: catalog?.sessions.rows ?? [], agents: catalog?.agentSessions ?? [])
+        }
+
+        func selectInputPane(_ id: String, in window: NSWindow) {
+            guard let tab = tabGroupCoordinator.selectedManagedTabID(),
+                  tabGroupCoordinator.controller(for: tab)?.window === window,
+                  let panes = workspace?.tabs.first(where: { $0.id == tab })?.panes,
+                  panes.contains(where: { $0.content?.kind == .fileBrowser }),
+                  let pane = panes.first(where: { $0.id == id }) else { return }
+            let file = pane.content?.kind == .fileBrowser
+            // The terminal may still be the first responder after a click on
+            // empty space. Do not depend on another becomeFirstResponder edge.
+            surfaceCoordinator.selectRestoredInput(paneID: id, window: window)
+            let generation = windowGeneration
+            enqueueWork({ [weak self, weak window] in
+                guard let self, let window, self.windowGeneration == generation,
+                      self.tabGroupCoordinator.selectedManagedTabID() == tab,
+                      self.tabGroupCoordinator.controller(for: tab)?.window === window,
+                      let workspace = self.workspace, workspace.selectedPaneID != id,
+                      let current = workspace.tabs.first(where: { $0.id == tab })?.panes,
+                      current.contains(where: { $0.id == id }),
+                      file || current.contains(where: {
+                          $0.id == workspace.selectedPaneID && $0.content?.kind == .fileBrowser
+                      }) else { return }
+                try await self.performMutation(.selectPane(id))
+            }, true, tabID: tab, paneID: id) { [weak self] error in
+                if error != nil { self?.reconcileInputSelection() }
+            }
+        }
+
+        func chooseBottomPane(_ choice: StationPaneChoice, in window: NSWindow, completion: @escaping @MainActor (Error?) -> Void) {
+            let generation = windowGeneration
+            let original = workspaceID
+            enqueueWork({ [weak self, weak window] in
+                guard let self, let window, generation == self.windowGeneration, original == self.workspaceID,
+                      self.tabGroupCoordinator.selectedManagedTabID() == choice.tab,
+                      self.tabGroupCoordinator.controller(for: choice.tab)?.window === window,
+                      let tab = self.workspace?.tabs.first(where: { $0.id == choice.tab }),
+                      tab.panes.contains(where: { $0.id == choice.id }) else { return }
+                if choice.file {
+                    try await self.performMutation(.selectPane(choice.id))
+                    self.setupSelected?(window,choice.id)
+                } else {
+                    try await self.performMutation(.activatePane(choice.id))
+                }
+            }, true, tabID: choice.tab, paneID: choice.id, completion)
         }
 
         func numberedPaneTarget(_ number: Int) -> String? {
@@ -2023,7 +2074,7 @@
 
         @discardableResult
         func reconcileInputSelection(_ installed: PolarStationNativeWorkspace? = nil) {
-            guard let workspace = installed ?? workspace, let paneID = workspace.terminalFocusPaneID,
+            guard let workspace = installed ?? workspace, let paneID = workspace.inputPaneID,
                   let window = tabGroupCoordinator.controller(for: workspace.selectedTabID)?.window
             else { return }
             surfaceCoordinator.selectRestoredInput(paneID: paneID, window: window)
@@ -2084,7 +2135,7 @@
             // our own physical mutation must not become reverse user intents.
             tabGroupCoordinator.requestSelection(
                 tabID: logicalWorkspace.selectedTabID,
-                paneID: logicalWorkspace.terminalFocusPaneID,
+                paneID: logicalWorkspace.inputPaneID,
                 focusIfActive: focusIfActive,
                 preservePendingFocus: preservePendingFocus
             )

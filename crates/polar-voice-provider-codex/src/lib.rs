@@ -4,6 +4,10 @@
 //! provider-private Realtime/WebRTC details. Batch transcription, packet playout
 //! and streaming lifecycle have separate modules behind the shared Voice contracts.
 
+mod auth;
+use auth::{SnapshotAuth,VaultAuth};
+mod media;
+use media::{CleanupTasks,ProviderResources,ServerMediaPeer};
 pub mod dictate;
 pub mod realtime;
 mod jitter;
@@ -62,9 +66,7 @@ const OPUS_FRAME_DURATION: Duration = Duration::from_millis(20);
 const TRANSCRIPT_WAIT: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub struct CodexVoiceProvider {
-    auth_manager: Option<Arc<AuthManager>>,
-    vault_auth: Option<Arc<VaultAuth>>,
-    http_client_factory: HttpClientFactory,
+    auth: Arc<auth::VoiceAuth>,
     prepared: Arc<streaming::PreparedCalls>,
     cleanup: Arc<CleanupTasks>,
 }
@@ -113,9 +115,9 @@ impl CodexVoiceProvider {
         Self {
             prepared: Arc::default(),
             cleanup: Arc::default(),
-            auth_manager: Some(auth_manager),
+            auth:Arc::new(auth::VoiceAuth {auth_manager: Some(auth_manager),
             vault_auth: None,
-            http_client_factory,
+            http_client_factory,}),
         }
     }
 
@@ -128,7 +130,7 @@ impl CodexVoiceProvider {
         let provider = Self {
             prepared: Arc::default(),
             cleanup: Arc::default(),
-            auth_manager: None,
+            auth:Arc::new(auth::VoiceAuth {auth_manager: None,
             vault_auth: Some(Arc::new(VaultAuth {
                 vault,
                 scope,
@@ -137,48 +139,14 @@ impl CodexVoiceProvider {
                 rejected: std::sync::RwLock::new(None),
                 revision: std::sync::atomic::AtomicU64::new(0),
             })),
-            http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
+            http_client_factory: HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),}),
         };
-        provider.vault_auth.as_ref().unwrap().refresh().await;
+        provider.auth.vault_auth.as_ref().unwrap().refresh().await;
         provider
     }
 
     pub fn auth_manager(&self) -> Option<&Arc<AuthManager>> {
-        self.auth_manager.as_ref()
-    }
-
-    async fn current_auth(&self) -> Result<CodexAuth, VoiceError> {
-        let manager = self.auth_manager.as_ref().ok_or(VoiceError::AuthRequired)?;
-        let auth = manager.auth().await.ok_or(VoiceError::AuthRequired)?;
-        if !auth.uses_codex_backend() || manager.refresh_failure_for_auth(&auth).is_some() {
-            return Err(VoiceError::AuthRequired);
-        }
-        Ok(auth)
-    }
-
-    /// All Voice request paths share the same credential owner and rejection state.
-    async fn request_auth(&self) -> Result<Arc<SnapshotAuth>, VoiceError> {
-        if let Some(vault) = self.vault_auth.as_ref() {
-            vault.refresh().await;
-            let snapshot = vault
-                .snapshot
-                .read()
-                .unwrap()
-                .clone()
-                .ok_or(VoiceError::AuthRequired)?;
-            if vault.rejected.read().unwrap().as_ref() == Some(&snapshot) {
-                return Err(VoiceError::AuthRequired);
-            }
-            Ok(snapshot)
-        } else {
-            snapshot_auth_provider(&self.current_auth().await?)
-        }
-    }
-
-    fn reject_auth(&self, snapshot: Arc<SnapshotAuth>) {
-        if let Some(vault) = self.vault_auth.as_ref() {
-            *vault.rejected.write().unwrap() = Some(snapshot);
-        }
+        self.auth.auth_manager.as_ref()
     }
 
     async fn transcribe_complete_pcm(&self, audio: &[u8]) -> Result<String, VoiceError> {
@@ -213,7 +181,7 @@ impl CodexVoiceProvider {
         output: Option<Arc<realtime::AudioQueue>>,
         instructions: Option<&str>,
     ) -> Result<ProviderResources, VoiceError> {
-        let snapshot = self.request_auth().await?;
+        let snapshot = self.auth.request_auth().await?;
         self.connect_media_with_auth(request, output, instructions, snapshot, None).await
     }
 
@@ -229,7 +197,7 @@ impl CodexVoiceProvider {
         let call_provider = chatgpt_provider();
         let request_url = call_provider.url_for_path("realtime/calls");
         let http_client = default_client::create_client_for_route(
-            &self.http_client_factory,
+            &self.auth.http_client_factory,
             &request_url,
             ClientRouteClass::Api,
             default_client::ClientRedirectPolicy::Default,
@@ -277,7 +245,7 @@ impl CodexVoiceProvider {
             let mut sideband_headers = realtime_call_headers(&session_id, &thread_correlation_id);
             sideband_headers.extend(auth_provider.to_auth_headers().map_err(|_| VoiceError::AuthRequired)?);
             let sideband =
-                RealtimeWebsocketClient::new(sideband_provider(), self.http_client_factory.clone())
+                RealtimeWebsocketClient::new(sideband_provider(), self.auth.http_client_factory.clone())
                     .connect_webrtc_sideband(
                         session,
                         &call.call_id,
@@ -312,7 +280,7 @@ impl CodexVoiceProvider {
             Ok(()) => Ok(resources),
             Err(error) => {
                 if error == VoiceError::AuthRequired {
-                    self.reject_auth(snapshot);
+                    self.auth.reject_auth(snapshot);
                 }
                 resources.close_all().await;
                 Err(error)
@@ -389,26 +357,26 @@ fn provider_correlation_id() -> String {
 #[async_trait::async_trait]
 impl polar_voice::VoiceReadinessProvider for CodexVoiceProvider {
     async fn refresh_readiness(&self) {
-        if let Some(vault) = self.vault_auth.as_ref() {
+        if let Some(vault) = self.auth.vault_auth.as_ref() {
             vault.refresh().await;
         }
     }
     fn readiness_revision(&self) -> u64 {
-        if let Some(vault) = self.vault_auth.as_ref() {
+        if let Some(vault) = self.auth.vault_auth.as_ref() {
             vault.revision.load(std::sync::atomic::Ordering::Acquire)
         } else {
-            self.auth_manager
+            self.auth.auth_manager
                 .as_ref()
                 .map(|m| *m.auth_change_receiver().borrow())
                 .unwrap_or(0)
         }
     }
     fn readiness(&self) -> polar_voice::VoiceReadiness {
-        let usable = if let Some(vault) = self.vault_auth.as_ref() {
+        let usable = if let Some(vault) = self.auth.vault_auth.as_ref() {
             let snapshot = vault.snapshot.read().unwrap();
             snapshot.is_some() && *snapshot != *vault.rejected.read().unwrap()
         } else {
-            self.auth_manager.as_ref().is_some_and(|manager| {
+            self.auth.auth_manager.as_ref().is_some_and(|manager| {
                 manager.auth_cached().is_some_and(|auth| {
                     auth.uses_codex_backend() && manager.refresh_failure_for_auth(&auth).is_none()
                 })
@@ -425,87 +393,6 @@ impl polar_voice::VoiceReadinessProvider for CodexVoiceProvider {
 
 
 
-
-struct VaultAuth {
-    vault: Arc<polar_vault::PolarVault>,
-    scope: String,
-    name: String,
-    snapshot: std::sync::RwLock<Option<Arc<SnapshotAuth>>>,
-    rejected: std::sync::RwLock<Option<Arc<SnapshotAuth>>>,
-    revision: std::sync::atomic::AtomicU64,
-}
-impl VaultAuth {
-    async fn refresh(&self) {
-        let next = match self
-            .vault
-            .get_secret_material(&self.scope, &self.name)
-            .await
-        {
-            Ok(Some(raw)) => parse_vault_auth(&zeroize::Zeroizing::new(raw)).map(Arc::new),
-            _ => None,
-        };
-        let mut current = self.snapshot.write().unwrap();
-        if *current != next {
-            *current = next;
-            self.revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-    }
-}
-fn parse_vault_auth(raw: &str) -> Option<SnapshotAuth> {
-    let document: codex_login::AuthDotJson = serde_json::from_str(raw).ok()?;
-    let mut tokens = document.tokens?;
-    tokens.refresh_token.zeroize();
-    if tokens.access_token.trim().is_empty() {
-        return None;
-    }
-    Some(SnapshotAuth {
-        token: tokens.access_token,
-        account_id: tokens.account_id,
-        fedramp: tokens.id_token.is_fedramp_account(),
-    })
-}
-
-#[derive(PartialEq, Eq)]
-struct SnapshotAuth {
-    token: String,
-    account_id: Option<String>,
-    fedramp: bool,
-}
-
-impl Drop for SnapshotAuth {
-    fn drop(&mut self) {
-        self.token.zeroize();
-        if let Some(account_id) = self.account_id.as_mut() {
-            account_id.zeroize();
-        }
-    }
-}
-
-impl AuthProvider for SnapshotAuth {
-    fn add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
-        let token = HeaderValue::from_str(&format!("Bearer {}", self.token))
-            .map_err(|_| AuthError::Build("invalid bearer header".into()))?;
-        let account = self.account_id.as_deref().map(HeaderValue::from_str).transpose()
-            .map_err(|_| AuthError::Build("invalid account header".into()))?;
-        headers.insert(http::header::AUTHORIZATION, token);
-        if let Some(account) = account {
-            headers.insert("ChatGPT-Account-ID", account);
-        }
-        if self.fedramp {
-            headers.insert("X-OpenAI-Fedramp", HeaderValue::from_static("true"));
-        }
-        Ok(())
-    }
-}
-
-fn snapshot_auth_provider(auth: &CodexAuth) -> Result<Arc<SnapshotAuth>, VoiceError> {
-    Ok(Arc::new(SnapshotAuth {
-        token: auth.get_token().map_err(|_| VoiceError::AuthRequired)?,
-        account_id: auth.get_account_id(),
-        fedramp: auth.is_fedramp_account(),
-    }))
-}
 
 fn voice_failure(stage: &str, error: VoiceError) -> VoiceError {
     if std::env::var_os("POLAR_VOICE_STAGE_DIAGNOSTICS").is_some() {
@@ -570,276 +457,6 @@ fn provider_api_failure(
         error
     }
 }
-
-#[derive(Default)]
-struct CleanupTasks(std::sync::Mutex<tokio::task::JoinSet<()>>);
-impl CleanupTasks {
-    fn spawn(&self, future: impl std::future::Future<Output=()> + Send + 'static) {
-        let mut tasks = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        while tasks.try_join_next().is_some() {}
-        tasks.spawn(future);
-    }
-}
-
-struct ProviderResources {
-    trace: tracing::Span,
-    cleanup: Arc<CleanupTasks>,
-    auth_scope: Option<Arc<SnapshotAuth>>,
-    stream_instructions: Option<String>,
-    stream_input: serde_json::Value,
-    peer: Option<ServerMediaPeer>,
-    sideband: Option<RealtimeWebsocketConnection>,
-    slot: Option<tokio::sync::OwnedSemaphorePermit>,
-}
-
-impl ProviderResources {
-    fn new(peer: ServerMediaPeer, cleanup: Arc<CleanupTasks>) -> Self {
-        Self {
-            trace: if media_diagnostics::enabled() {
-                tracing::info_span!(target: "polar_dictate::latency", "voice_session", attempt_id=%provider_correlation_id())
-            } else {
-                tracing::Span::none()
-            },
-            cleanup,
-            auth_scope: None,
-            stream_instructions: None,
-            stream_input: serde_json::Value::Null,
-            peer: Some(peer),
-            sideband: None,
-            slot: None,
-        }
-    }
-
-    /// Inspect only already-queued protocol events; never wait or poll on a timer.
-    async fn prepared_usable(&self, auth: &Arc<SnapshotAuth>, instructions: Option<&str>) -> bool {
-        if self.stream_instructions.as_deref() != instructions || self.auth_scope.as_ref()!=Some(auth) || self.peer().peer.connection_state()!=RTCPeerConnectionState::Connected {
-            return false;
-        }
-        loop {
-            let event=tokio::select! {
-                biased;
-                event=self.sideband().next_event()=>Some(event),
-                _=std::future::ready(())=>None,
-            };
-            match event {
-                None=>return true,
-                Some(Ok(Some(RealtimeEvent::SessionUpdated{..})))=>{},
-                _=>return false, // Never carry prior audio/text or an ended session into capture.
-            }
-        }
-    }
-
-    fn peer(&self) -> &ServerMediaPeer {
-        match self.peer.as_ref() {
-            Some(peer) => peer,
-            None => unreachable!("Polar Voice media peer already closed"),
-        }
-    }
-
-    fn install_sideband(&mut self, sideband: RealtimeWebsocketConnection) {
-        self.sideband = Some(sideband);
-    }
-
-    fn sideband(&self) -> &RealtimeWebsocketConnection {
-        match self.sideband.as_ref() {
-            Some(sideband) => sideband,
-            None => unreachable!("Polar Voice sideband not installed"),
-        }
-    }
-
-    fn schedule_close(&mut self) -> tokio::sync::oneshot::Receiver<()> {
-        let sideband = self.sideband.take();
-        let peer = self.peer.take();
-        let slot = self.slot.take();
-        let (done, completion) = tokio::sync::oneshot::channel();
-        // The provider owns the task even when the caller's wait is cancelled.
-        self.cleanup.spawn(async move {
-            tokio::join!(
-                async {
-                    if let Some(sideband) = sideband {
-                        match tokio::time::timeout(Duration::from_secs(5), sideband.close()).await {
-                            Ok(Ok(_)) => {},
-                            _ => tracing::error!("Voice sideband close failed or timed out"),
-                        }
-                    }
-                },
-                async {
-                    if let Some(peer) = peer {
-                        let closing = peer.close();
-                        tokio::pin!(closing);
-                        let result = tokio::select! {
-                            result = &mut closing => result,
-                            _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                                // Timing out must not drop cleanup while WebRTC still
-                                // owns a gathering task that can create new sockets.
-                                tracing::error!("Voice media close is slow; retaining cleanup ownership");
-                                closing.await
-                            }
-                        };
-                        if let Err(error) = result {
-                            tracing::error!(?error, "Voice media close failed");
-                        }
-                    }
-                },
-            );
-            drop(slot);
-            let _ = done.send(());
-        });
-        completion
-    }
-
-    async fn close_all(&mut self) {
-        let _ = self.schedule_close().await;
-    }
-}
-
-impl Drop for ProviderResources {
-    fn drop(&mut self) {
-        if (self.sideband.is_some() || self.peer.is_some()) && tokio::runtime::Handle::try_current().is_ok() {
-            drop(self.schedule_close());
-        }
-    }
-}
-
-struct ServerMediaPeer {
-    peer: Arc<webrtc::peer_connection::RTCPeerConnection>,
-    track: Arc<TrackLocalStaticSample>,
-    state: watch::Receiver<RTCPeerConnectionState>,
-    rtcp_task: tokio::task::JoinHandle<()>,
-    gathering_task: Mutex<Option<tokio::task::JoinHandle<Result<String, webrtc::Error>>>>,
-}
-
-impl Drop for ServerMediaPeer {
-    fn drop(&mut self) { self.rtcp_task.abort(); }
-}
-
-impl ServerMediaPeer {
-    async fn new_with_channels(channels: u16) -> Result<Self, webrtc::Error> {
-        let mut media_engine = MediaEngine::default();
-        media_engine.register_default_codecs()?;
-        let registry = rtcp::registry(&mut media_engine)?;
-        let api = APIBuilder::new()
-            .with_media_engine(media_engine)
-            .with_interceptor_registry(registry)
-            .build();
-        Self::new_with_api(api, channels).await
-    }
-
-    async fn new_with_api(api: webrtc::api::API, channels: u16) -> Result<Self, webrtc::Error> {
-        let peer = Arc::new(api.new_peer_connection(RTCConfiguration::default()).await?);
-        let track = Arc::new(TrackLocalStaticSample::new(
-            RTCRtpCodecCapability {
-                mime_type: "audio/opus".to_string(),
-                clock_rate: OPUS_SAMPLE_RATE_HZ,
-                channels,
-                ..Default::default()
-            },
-            "polar-voice-audio".to_string(),
-            "polar-voice".to_string(),
-        ));
-        let sender = peer
-            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal + Send + Sync>)
-            .await?;
-        let rtcp_task = tokio::spawn(async move {
-            let mut buffer = vec![0_u8; 1_500];
-            while sender.read(&mut buffer).await.is_ok() {}
-        });
-
-        let (state_tx, state) = watch::channel(RTCPeerConnectionState::New);
-        peer.on_peer_connection_state_change(Box::new(move |state| {
-            state_tx.send_replace(state);
-            Box::pin(async {})
-        }));
-
-        Ok(Self {
-            peer,
-            track,
-            state,
-            rtcp_task,
-            gathering_task: Mutex::new(None),
-        })
-    }
-
-    async fn create_offer(&self) -> Result<String, webrtc::Error> {
-        let mut task = self.gathering_task.lock().await;
-        let peer = self.peer.clone();
-        // webrtc 0.17 starts an internal gathering task that close() does not
-        // join or reliably cancel. Keep the whole offer operation alive across
-        // caller cancellation, then join it before closing the media peer.
-        *task = Some(tokio::spawn(async move {
-            let offer = peer.create_offer(None).await?;
-            let mut gathering_complete = peer.gathering_complete_promise().await;
-            peer.set_local_description(offer).await?;
-            let _ = gathering_complete.recv().await;
-            peer.local_description().await
-                .map(|description| description.sdp)
-                .ok_or(webrtc::Error::ErrConnectionClosed)
-        }));
-        let result = task.as_mut().expect("offer task installed").await;
-        task.take();
-        result.map_err(|_| webrtc::Error::ErrConnectionClosed)?
-    }
-
-    async fn apply_answer(&self, sdp: String) -> Result<(), webrtc::Error> {
-        self.peer
-            .set_remote_description(RTCSessionDescription::answer(sdp)?)
-            .await
-    }
-
-    async fn wait_until_connected(&self) -> Result<(), VoiceError> {
-        let mut state = self.state.clone();
-        tokio::time::timeout(Duration::from_secs(10), wait_for_peer(&mut state, true))
-            .await
-            .map_err(|_| voice_failure("peer_connect", VoiceError::AudioConnectionTimeout))?
-            .map_err(|_| voice_failure("peer_connect_terminal", VoiceError::AudioConnectionLost))
-    }
-
-    async fn replay_pcm(&self, pcm: &[u8]) -> Result<(), String> {
-        let mut frames = pcm16le_to_opus_frames(pcm)?;
-        let silence = vec![0_i16; OPUS_SAMPLES_PER_FRAME * 15];
-        frames.extend(opus_frames_from_48k_samples(&silence)?);
-        self.write_opus_packets(&frames).await
-    }
-
-    async fn write_opus_packets(&self, packets: &[Vec<u8>]) -> Result<(), String> {
-        for packet in packets {
-            self.write_opus_packet(packet).await?;
-            tokio::time::sleep(OPUS_FRAME_DURATION).await;
-        }
-        Ok(())
-    }
-
-    async fn write_opus_packet(&self, packet: &[u8]) -> Result<(), String> {
-        self.track
-            .write_sample(&Sample {
-                data: Bytes::copy_from_slice(packet),
-                duration: OPUS_FRAME_DURATION,
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    async fn close(&self) -> Result<(), webrtc::Error> {
-        if let Some(task) = self.gathering_task.lock().await.take() {
-            let _ = task.await;
-        }
-        self.peer.close().await
-    }
-}
-
-async fn wait_for_peer(state: &mut watch::Receiver<RTCPeerConnectionState>, ready: bool) -> Result<(), ()> {
-    loop {
-        match *state.borrow_and_update() {
-            RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => return Err(()),
-            RTCPeerConnectionState::Connected if ready => return Ok(()),
-            _ => {}
-        }
-        state.changed().await.map_err(|_| ())?;
-    }
-}
-
-
 
 pub fn upsample_pcm16_16k_to_48k(input: &[i16]) -> Vec<i16> {
     input

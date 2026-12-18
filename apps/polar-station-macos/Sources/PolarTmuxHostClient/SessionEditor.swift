@@ -10,6 +10,8 @@ public struct ToolSetupLaunchV1:Codable,Equatable,Sendable {
     public let command:String
 }
 public struct CodexRunOptionsV1: Codable, Equatable, Sendable {
+    public var profile_name: String?
+    public var expected_profile_revision: String?
     public var model_provider: String?
     public var model: String?
     public var reasoning_effort: String?
@@ -57,12 +59,22 @@ public struct SSHHardwareKeyRequest: Codable, Equatable, Sendable {
     }
 }
 
+public struct StationRecoverySelection: Codable, Equatable, Sendable {
+    public let reference: String
+    public let revision: String
+}
 public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
+    case listRecoverable(String, String?)
+    case resumeSelected(String, String, [StationRecoverySelection])
+    case readRecoveryReceipt(String, String)
     case inspectTools(target:String)
+    case sessionsVisible
     case listSshAliases
     case listSshSetups
     case noteSshSetup(String,String)
     case listKeys(String, String)
+    case saveFidoHandle(SSHDeviceKey)
+    case restoreFidoHandle
     case prepareDeviceKey
     case hardwareKeyTypes(String)
     case prepareHardwareKey(SSHHardwareKeyRequest)
@@ -76,6 +88,7 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
     case applySshHost(MachineConnectionV1, revision: String, confirmation: PolarTmuxJSONValue?)
     case prepareSshLogin(String, WorkspaceSSHTargetRouteProfileV1? = nil, SSHDeviceKey? = nil, trustOnly: Bool = false)
     case prepareTools(target:String, tmux:Bool, codex:Bool, codexService:Bool, claude:Bool = false, claudeLogin:Bool = false, delivery:ToolSetupDeliveryV1 = .externalTerminal)
+    case readRunProfiles(target: String, endpoint: String, provider: String, cwd: String, thread: String?)
     case readRunCatalog(target: String, endpoint: String, provider: String?)
     case listCodexTemplates
     case saveCodexTemplate(CodexSessionTemplateV1)
@@ -83,6 +96,7 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
     case checkEndpoint(target: String, endpoint: String)
     case ensureLocalCodex(endpoint: String)
     case history(target: String, endpoint: String, cursor: String?, search: String?, archived: Bool, subagents: Bool)
+    case upgradeHistory(target: String, endpoint: String, thread: String, revision: String)
     case historyDetail(target: String, endpoint: String, thread: String)
     case launchContext(target: String, sourceSession: String?)
     case browseDirectory(target: String, path: String, endpoint: String?)
@@ -90,7 +104,8 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
     case previewCodexRestart(SessionRowProjectionV1.Identity)
     case previewEndAgent(target: String, owner: String, endpoint: String, thread: String)
     enum CodingKeys: String, CodingKey {
-        case model_provider, template, key, expected_revision, fingerprint, host_id, machine, confirmation
+        case operation_id, selections
+        case cwd, model_provider, template, key, expected_revision, fingerprint, host_id, machine, confirmation
         case provider = "source"
         case type, phase, setup_id, trust_only, identity, destination, route_profile, path, cursor, threads, detail, yolo, tmux, codex, codex_service, claude, claude_login, delivery
         case search = "search_term", archived, subagents = "include_subagents"
@@ -135,6 +150,11 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
             try c.encodeIfPresent(profile, forKey: .route_profile)
             try c.encode("probe_ssh_destination", forKey: .type)
             try c.encode(destination, forKey: .destination)
+        case .saveFidoHandle(let key):
+            try c.encode("save_fido_handle", forKey: .type)
+            try c.encode(key, forKey: .identity)
+        case .restoreFidoHandle:
+            try c.encode("restore_fido_handle", forKey: .type)
         case .listKeys(let destination, let source):
             try c.encode("list_ssh_keys", forKey:.type)
             try c.encode(source,forKey:.provider)
@@ -157,7 +177,21 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
             try c.encode(id,forKey:.setup_id)
             try c.encode(phase,forKey:.phase)
         case .listSshSetups: try c.encode("list_ssh_setups",forKey:.type)
+        case .sessionsVisible: try c.encode("sessions_visible", forKey: .type)
         case .listSshAliases: try c.encode("list_ssh_aliases", forKey: .type)
+        case let .listRecoverable(target, cursor):
+            try c.encode("list_recoverable", forKey: .type)
+            try c.encode(target, forKey: .target)
+            try c.encodeIfPresent(cursor, forKey: .cursor)
+        case let .resumeSelected(target, operation, selections):
+            try c.encode("resume_selected", forKey: .type)
+            try c.encode(target, forKey: .target)
+            try c.encode(operation, forKey: .operation_id)
+            try c.encode(selections, forKey: .selections)
+        case let .readRecoveryReceipt(target, operation):
+            try c.encode("read_recovery_receipt", forKey: .type)
+            try c.encode(target, forKey: .target)
+            try c.encode(operation, forKey: .operation_id)
         case let .inspectTools(target):
             try c.encode("inspect_tools", forKey:.type); try c.encode(target,forKey:.target)
         case let .prepareTools(target, tmux, codex, service, claude, claudeLogin, delivery):
@@ -176,6 +210,13 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
         case let .ensureLocalCodex(endpoint):
             try c.encode("ensure_local_codex", forKey: .type)
             try c.encode(endpoint, forKey: .endpoint)
+        case let .readRunProfiles(target, endpoint, provider, cwd, thread):
+            try c.encode("read_run_profiles", forKey: .type)
+            try c.encode(target, forKey: .target)
+            try c.encode(endpoint, forKey: .endpoint)
+            try c.encode(provider, forKey: .model_provider)
+            try c.encode(cwd, forKey: .cwd)
+            try c.encodeIfPresent(thread, forKey: .thread)
         case let .readRunCatalog(target, endpoint, provider):
             try c.encode("read_run_catalog", forKey: .type); try c.encode(target, forKey: .target); try c.encode(endpoint, forKey: .endpoint)
             try c.encodeIfPresent(provider, forKey: .model_provider)
@@ -187,6 +228,12 @@ public enum SessionEditorRequestV1: Encodable, Equatable, Sendable {
             try c.encode("history", forKey: .type); try c.encode(target, forKey: .target); try c.encode(endpoint, forKey: .endpoint)
             try c.encodeIfPresent(cursor, forKey: .cursor); try c.encodeIfPresent(search, forKey: .search)
             try c.encode(archived, forKey: .archived); try c.encode(subagents, forKey: .subagents)
+        case let .upgradeHistory(target, endpoint, thread, revision):
+            try c.encode("upgrade_history", forKey: .type)
+            try c.encode(target, forKey: .target)
+            try c.encode(endpoint, forKey: .endpoint)
+            try c.encode(thread, forKey: .thread)
+            try c.encode(revision, forKey: .expected_revision)
         case let .historyDetail(target, endpoint, thread):
             try c.encode("history_detail", forKey: .type); try c.encode(target, forKey: .target)
             try c.encode(endpoint, forKey: .endpoint); try c.encode(thread, forKey: .thread)
@@ -281,6 +328,8 @@ public enum SessionEditorResultV1: Decodable, Equatable, Sendable {
     case sshKeyReleased
     case sshAuthorizationChanged
     case sshConfiguration(SshConfigurationSummary)
+    case recovery(PolarTmuxJSONValue)
+    case sessionsVisibilityNoted
     case sshSetupNoted
     case sshSetups([MachineConnectionV1])
     case sshKeys([SSHAgentKey])
@@ -289,7 +338,9 @@ public enum SessionEditorResultV1: Decodable, Equatable, Sendable {
     case sshHostKeyDiscovered(PolarTmuxJSONValue)
     case sshHostKeyChanged(PolarTmuxJSONValue)
     case history([CodexHistoryThreadV1], String?)
+    case historyCommandOpened(SessionRowProjectionV1.Identity)
     case historyDetail(CodexHistoryDetailV1)
+    case runProfiles(PolarTmuxJSONValue)
     case runCatalog(CodexRunCatalogV1)
     case codexTemplates([CodexSessionTemplateV1])
     case launchContext(SessionDirectoryV1, String?, Bool, [SessionTargetToolsV1]?, [CodexEndpointSettingsV1]?)
@@ -301,11 +352,13 @@ public enum SessionEditorResultV1: Decodable, Equatable, Sendable {
     case directory(SessionDirectoryV1)
     case endPreview(SessionEndPreviewV1)
     case codexRestartPreview(CodexRestartPreviewV1)
-    enum CodingKeys: String, CodingKey { case type, summary, aliases, keys, kinds, machines, machine, connected_address, used_key_fingerprint, host_identity, previous_host_identity, apply_state, change, observation, directory, notice, preview, threads, detail, next_cursor, yolo, tools, codex_endpoints, execution_target_id, setup, catalog, templates }
+    enum CodingKeys: String, CodingKey { case type, session, summary, aliases, keys, kinds, machines, machine, connected_address, used_key_fingerprint, host_identity, previous_host_identity, apply_state, change, observation, directory, notice, preview, threads, detail, next_cursor, yolo, tools, codex_endpoints, execution_target_id, setup, catalog, templates }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .type) {
         case "ssh_setups": self = try .sshSetups(c.decode([MachineConnectionV1].self,forKey:.machines))
+        case "recoverable_page", "recovery_receipt": self = try .recovery(PolarTmuxJSONValue(from: decoder))
+        case "sessions_visibility_noted": self = .sessionsVisibilityNoted
         case "ssh_setup_noted": self = .sshSetupNoted
         case "ssh_key_released": self = .sshKeyReleased
         case "ssh_authorization_changed": self = .sshAuthorizationChanged
@@ -318,8 +371,10 @@ public enum SessionEditorResultV1: Decodable, Equatable, Sendable {
         case "ssh_host_key_changed": self = try .sshHostKeyChanged(c.decode(PolarTmuxJSONValue.self, forKey: .change))
         case "tools": self = try .tools(c.decode([SessionTargetToolsV1].self, forKey:.tools))
         case "history": self = try .history(c.decode([CodexHistoryThreadV1].self, forKey: .threads), c.decodeIfPresent(String.self, forKey: .next_cursor))
+        case "run_profiles": self = try .runProfiles(PolarTmuxJSONValue(from: decoder))
         case "run_catalog": self = try .runCatalog(c.decode(CodexRunCatalogV1.self, forKey: .catalog))
         case "codex_templates": self = try .codexTemplates(c.decode([CodexSessionTemplateV1].self, forKey: .templates))
+        case "history_command_opened": self = try .historyCommandOpened(c.decode(SessionRowProjectionV1.Identity.self, forKey:.session))
         case "history_detail": self = try .historyDetail(c.decode(CodexHistoryDetailV1.self, forKey: .detail))
         case "launch_context": self = try .launchContext(c.decode(SessionDirectoryV1.self, forKey: .directory), c.decodeIfPresent(String.self, forKey: .notice), c.decodeIfPresent(Bool.self, forKey: .yolo) ?? true, c.decodeIfPresent([SessionTargetToolsV1].self, forKey:.tools), c.decodeIfPresent([CodexEndpointSettingsV1].self,forKey:.codex_endpoints))
         case "tools_prepared": self = try .toolsPrepared(c.decode(ToolSetupLaunchV1.self,forKey:.setup))

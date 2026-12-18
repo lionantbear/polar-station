@@ -61,6 +61,7 @@ impl CodexControlService {
     pub(super) async fn receive_telegram(
         &self,
         bot_id: i64,
+        polled_offset: Option<u64>,
         batch: TelegramUpdateBatch,
     ) -> ControlResult<Vec<CodexSubmissionRow>> {
         if bot_id <= 0 || batch.updates.len() > 100 {
@@ -76,6 +77,11 @@ impl CodexControlService {
         let offset = i64::try_from(offset).map_err(|_| "invalid_telegram_cursor")?;
         if batch.updates.iter().any(|u| u.update_id >= offset as u64) {
             return Err("invalid_telegram_cursor");
+        }
+        // An idle poll echoes its offset. Provider filtering may leave
+        // updates empty while the cursor still needs to advance.
+        if batch.updates.is_empty() && polled_offset == batch.next_offset {
+            return Ok(vec![]);
         }
         let mut ids = Vec::new();
         {
@@ -106,9 +112,13 @@ impl CodexControlService {
                 }
                 rows.push(row);
             }
+            let cursor_only = topics.is_empty() && rows.is_empty();
             self.ledger
                 .accept_connector_telegram_batch(bot_id, offset, now_ms(), topics, rows)
                 .map_err(|_| "ledger_unavailable")?;
+            if cursor_only {
+                return Ok(vec![]);
+            }
         }
         let mut changed = Vec::new();
         for id in ids {
@@ -199,9 +209,11 @@ impl CodexControlService {
                 .metadata
                 .reply_to_message_id
                 .ok_or("notification_unknown")?;
+            let reference=polar_connector_runtime::notify::TelegramReference::new(bot_id,message.chat_id,reply)
+                .ok_or("notification_unknown")?;
             let notice = self
                 .ledger
-                .telegram_notification(bot_id, message.chat_id, i64::from(reply))
+                .telegram_notification(reference.bot, reference.chat, i64::from(reference.message))
                 .map_err(|_| "ledger_unavailable")?
                 .ok_or("notification_unknown")?;
             if notice.expires_at_ms <= now {

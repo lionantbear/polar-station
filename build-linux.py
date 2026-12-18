@@ -128,7 +128,7 @@ def main():
         if output.exists():
             shutil.rmtree(output)
         shutil.copytree(ghostty / 'zig-out', output)
-        shutil.copy2(rust_target / profile / 'polar-tmux', output / 'bin')
+        shutil.copy2(rust_target / profile / 'polar-tmux', output / 'bin' / 'polar-station-host')
         shutil.copytree(graphics, output / 'bin/graphics')
         shutil.copytree(root / 'apps/polar-station-linux/gnome-extension',
                         output / 'share/polar-station/gnome-shortcuts')

@@ -10,11 +10,13 @@ pub use control_connection::{TmuxControlConnection, TmuxControlEpoch};
 mod error;
 mod parser;
 mod session_observation;
+mod command_restore;
+pub use command_restore::TmuxCommandRestore;
 mod target;
 mod terminal_attach;
 mod client_status;
 pub use client_status::TmuxStatusClient;
-pub use session_observation::TmuxSessionObservation;
+pub use session_observation::{TmuxLaunchPane, TmuxObservedPane, TmuxSessionObservation};
 
 use std::{
     collections::HashMap,
@@ -37,8 +39,8 @@ pub use polar_tmux_types::{
     PendingContentTransition, TmuxPane,
 };
 pub use control_mode::{
-    expand_target_subscription, target_subscription_commands, ControlModeDecodeError,
-    ControlModeDecoder, TmuxControlEvent, TmuxControlLifecycleEvent, TmuxControlPlan,
+    expand_target_subscription, ControlModeDecodeError,
+    ControlModeDecoder, TmuxActivePanes, TmuxControlEvent, TmuxControlLifecycleEvent, TmuxControlPlan,
     CONTROL_MODE_AGENT_EVENT_OPTION,
 };
 pub use error::{TmuxError, TmuxErrorKind, TmuxResult};
@@ -48,6 +50,7 @@ pub use terminal_attach::{TmuxSessionBinding, TmuxTerminalAttachPlan, TmuxTermin
 const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_FORMAT: &str =
     "#{session_id}\t#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_created}";
+const CLIENT_FORMAT: &str = "#{client_name}\t#{client_tty}\t#{session_id}\t#{client_pid}\t#{client_created}\t#{client_last_session}\t#{client_readonly}\t#{client_control_mode}";
 const WINDOW_FORMAT: &str = "#{window_id}\t#{session_id}\t#{window_index}\t#{window_name}\t#{window_active}\t#{window_panes}\t#{window_layout}";
 const WINDOW_ACTIVITY_FORMAT: &str = "#{window_id}\t#{session_id}\t#{window_activity}";
 const PANE_FORMAT: &str = "#{pane_id}\t#{window_id}\t#{pane_index}\t#{pane_title}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_active}\t#{pane_dead}\t#{pane_pid}\t#{pane_tty}";
@@ -108,6 +111,11 @@ pub trait TmuxRemoteExecutor: std::fmt::Debug + Send + Sync {
         timeout: Duration,
         max_output_bytes: usize,
     ) -> Pin<Box<dyn Future<Output = std::io::Result<std::process::Output>> + Send + '_>>;
+    fn execute_with_input(
+        &self, _command: String, _input: Vec<u8>, _timeout: Duration, _max_output_bytes: usize,
+    ) -> Pin<Box<dyn Future<Output = std::io::Result<std::process::Output>> + Send + '_>> {
+        Box::pin(async { Err(std::io::ErrorKind::Unsupported.into()) })
+    }
     fn start_control(&self, command: String) -> TmuxControlConnection;
 }
 
@@ -136,6 +144,17 @@ enum BoundInput<'a> {
     Text { value: &'a str, enter: bool },
     Key(&'a str),
     Wheel { steps: i8, column: u16, row: u16 },
+}
+
+/// tmux starts with an unset option. Only confirmed writes advance this proof.
+pub fn next_input_generation(previous: &str) -> TmuxResult<u64> {
+    let value = if previous.is_empty() {
+        0
+    } else {
+        previous.parse::<u64>()
+            .map_err(|_| TmuxError::invalid_input("invalid pane input generation"))?
+    };
+    value.checked_add(1).ok_or_else(|| TmuxError::invalid_input("pane input generation exhausted"))
 }
 
 impl TmuxClient {
@@ -229,7 +248,7 @@ impl TmuxClient {
         self.control_mode_plan_inner(&binding.session_id, Some(binding), false)
     }
 
-    /// Target-wide subscriptions are executed in the initial guarded command.
+    /// One native event stream. No format subscriptions or periodic server evaluations.
     pub fn target_control_mode_plan(
         &self,
         session_id: &str,
@@ -280,11 +299,7 @@ impl TmuxClient {
             session_id.to_owned(),
         ]);
         if bootstrap_target {
-            let command = format!(
-                "{} ; display-message -p {}",
-                target_subscription_commands().join(" ; "),
-                control_connection::BOOTSTRAP_MARKER
-            );
+            let command = format!("display-message -p {}", control_connection::BOOTSTRAP_MARKER);
             tmux_args.extend([
                 ";".into(),
                 "if-shell".into(),
@@ -309,7 +324,7 @@ impl TmuxClient {
         }
         if matches!(self.target, TmuxTarget::Ssh { .. }) {
             if !bootstrap_target {
-                return Err(TmuxError::invalid_input("managed Control Mode requires target subscriptions"));
+                return Err(TmuxError::invalid_input("managed Control Mode requires guarded bootstrap"));
             }
             return Ok(TmuxControlPlan {
                 program: String::new(),
@@ -350,6 +365,16 @@ impl TmuxClient {
     pub fn with_remote_executor(mut self, executor: Arc<dyn TmuxRemoteExecutor>) -> Self {
         self.remote_executor = Some(executor);
         self
+    }
+
+    pub fn socket_label(&self) -> &str { self.socket_name.as_deref().unwrap_or("default") }
+
+    pub async fn execute_remote_script_with_input(
+        &self, script: &str, input: Vec<u8>, timeout: Duration, max_output_bytes: usize,
+    ) -> std::io::Result<std::process::Output> {
+        let executor = self.remote_executor.as_ref().ok_or(std::io::ErrorKind::NotConnected)?;
+        let command = format!("/bin/sh -c {}", polar_ssh::quote_posix(script));
+        executor.execute_with_input(command, input, timeout, max_output_bytes).await
     }
 
     pub async fn execute_remote_script(
@@ -447,8 +472,7 @@ impl TmuxClient {
     }
 
     pub async fn list_clients(&self) -> TmuxResult<Vec<TmuxClientInfo>> {
-        let format = "#{client_name}\t#{client_tty}\t#{session_id}\t#{client_pid}\t#{client_created}\t#{client_last_session}\t#{client_readonly}\t#{client_control_mode}";
-        let output = self.run_listing(["list-clients", "-F", format]).await?;
+        let output = self.run_listing(["list-clients", "-F", CLIENT_FORMAT]).await?;
         parser::parse_clients(&output)
     }
 
@@ -457,44 +481,53 @@ impl TmuxClient {
     /// Privacy-preserving desktop and Companion paths use this method so
     /// client/TTY/process facts are never collected merely to be discarded.
     pub async fn topology_snapshot(&self) -> TmuxResult<TmuxTopologySnapshot> {
-        let sessions = self.list_sessions().await?;
-        let mut windows = Vec::new();
-        let mut panes = Vec::new();
-
-        for session in &sessions {
-            let session_windows = self.list_windows(&session.id).await?;
-            for window in &session_windows {
-                panes.extend(self.list_topology_panes(&window.id).await?);
-            }
-            windows.extend(session_windows);
-        }
-
+        let [sessions, windows, panes, _] = self.snapshot_rows(false).await?;
         Ok(TmuxTopologySnapshot {
-            sessions,
-            windows,
-            panes,
+            sessions: parser::parse_sessions(&sessions)?,
+            windows: parser::parse_windows(&windows)?,
+            panes: parser::parse_topology_panes(&panes)?,
         })
     }
 
     pub async fn snapshot(&self) -> TmuxResult<TmuxSnapshot> {
-        let sessions = self.list_sessions().await?;
-        let mut windows = Vec::new();
-        let mut panes = Vec::new();
-        for session in &sessions {
-            let session_windows = self.list_windows(&session.id).await?;
-            for window in &session_windows {
-                panes.extend(self.list_panes(&window.id).await?);
-            }
-            windows.extend(session_windows);
-        }
-        let clients = self.list_clients().await?;
-
+        let [sessions, windows, panes, clients] = self.snapshot_rows(true).await?;
         Ok(TmuxSnapshot {
-            sessions,
-            windows,
-            panes,
-            clients,
+            sessions: parser::parse_sessions(&sessions)?,
+            windows: parser::parse_windows(&windows)?,
+            panes: parser::parse_panes(&panes)?,
+            clients: parser::parse_clients(&clients)?,
         })
+    }
+
+    // A single tmux queue, independent of session/window count. Tag rows
+    // because there may be zero results for any of the listings.
+    async fn snapshot_rows(&self, full: bool) -> TmuxResult<[String; 4]> {
+        let pane = if full { PANE_FORMAT } else { TOPOLOGY_PANE_FORMAT };
+        let mut commands = vec![
+            vec!["list-sessions".into(), "-F".into(), format!("S\t{SESSION_FORMAT}")],
+            vec!["list-windows".into(), "-a".into(), "-F".into(), format!("W\t{WINDOW_FORMAT}")],
+            vec!["list-panes".into(), "-a".into(), "-F".into(), format!("P\t{pane}")],
+        ];
+        if full {
+            commands.push(vec!["list-clients".into(), "-F".into(), format!("C\t{CLIENT_FORMAT}")]);
+        }
+        let mut rows = <[String; 4]>::default();
+        let output = match self.run_checked_batch(commands).await {
+            Err(error) if error.kind() == TmuxErrorKind::NoServer => return Ok(rows),
+            result => result?,
+        };
+        for line in output.lines().filter(|line| !line.is_empty()) {
+            let (bucket, row) = match line.split_once('\t') {
+                Some(("S", value)) => (0, value),
+                Some(("W", value)) => (1, value),
+                Some(("P", value)) => (2, value),
+                Some(("C", value)) if full => (3, value),
+                _ => return Err(TmuxError::parse_failed("invalid tmux snapshot row")),
+            };
+            rows[bucket].push_str(row);
+            rows[bucket].push('\n');
+        }
+        Ok(rows)
     }
 
     pub async fn create_session(
@@ -555,7 +588,7 @@ impl TmuxClient {
         let mut create = format!("new-session -d -P -F {} -s {}", quote(&format!("created:{SESSION_FORMAT}")), quote(name));
         if let Some(path) = working_directory { create.push_str(&format!(" -c {}", quote(path))); }
         if let Some(command) = command { create.push_str(&format!(" {}", quote(command))); }
-        create.push_str(&format!(" ; set-option -t {destination} {MANAGED_SESSION_MARKER} {} ; set-option -w -t {destination} remain-on-exit on", quote(marker)));
+        create.push_str(&format!(" ; set-option -t {destination} {MANAGED_SESSION_MARKER} {} ; set-option -w -t {destination} remain-on-exit off", quote(marker)));
         let output = self.run_checked_batch(vec![vec!["start-server".into()], vec!["if-shell".into(), "-F".into(),
             format!("#{{!=:{ids},}}"), format!("list-sessions -F {} -f {}", quote(SESSION_FORMAT), quote(&filter)), create]]).await?;
         let output = output.trim();
@@ -770,11 +803,21 @@ impl TmuxClient {
 
     /// End only the original observed Session inside tmux's command queue.
     pub async fn kill_bound_session(&self, binding: &TmuxSessionBinding) -> TmuxResult<()> {
+        self.kill_matching_session(binding, binding.condition()?).await
+    }
+
+    /// An unattended exit must never close a user's extra windows or panes.
+    pub async fn kill_bound_single_pane_session(&self, binding: &TmuxSessionBinding) -> TmuxResult<()> {
+        let single = "#{&&:#{==:#{session_windows},1},#{==:#{window_panes},1}}";
+        self.kill_matching_session(binding, format!("#{{&&:{},{single}}}", binding.condition()?)).await
+    }
+
+    async fn kill_matching_session(&self, binding: &TmuxSessionBinding, condition: String) -> TmuxResult<()> {
         self.ensure_mutation_target()?;
         let gate = self.mutation_gate();
         let _guard = gate.lock().await;
         let output = self.run_checked_owned(vec!["if-shell".into(), "-F".into(), "-t".into(),
-            binding.session_id.clone(), binding.condition()?,
+            binding.session_id.clone(), condition,
             format!("kill-session -t '{}'", binding.session_id),
             "display-message -p POLAR_SESSION_IDENTITY_CHANGED".into()]).await?;
         if output.trim() == "POLAR_SESSION_IDENTITY_CHANGED" {
@@ -995,19 +1038,6 @@ impl TmuxClient {
         Ok(())
     }
 
-    /// Read the pane-local input generations in one existing tmux listing.
-    pub async fn pane_input_generations(&self) -> TmuxResult<HashMap<String, String>> {
-        let rows = self.run_listing(["list-panes", "-a", "-F",
-            "#{pane_id}\t#{@polar_station_input_generation}\t."]).await?;
-        rows.lines().filter(|row| !row.is_empty()).map(|row| {
-            let (pane, generation) = row.split_once('\t')
-                .ok_or_else(|| TmuxError::parse_failed("invalid pane input generation"))?;
-            let generation = generation.strip_suffix("\t.")
-                .ok_or_else(|| TmuxError::parse_failed("invalid pane input generation"))?;
-            Ok((pane.to_owned(), generation.to_owned()))
-        }).collect()
-    }
-
     /// Input only while the observed Session and live Pane incarnation still
     /// match inside tmux's command queue. No active-pane/name lookup is used.
     /// `false` confirms the identity condition rejected input. Errors can occur
@@ -1073,11 +1103,9 @@ impl TmuxClient {
     ) -> TmuxResult<bool> {
         self.ensure_mutation_target()?;
         let pid = pane.pid.unwrap_or(0);
+        let active = u8::from(pane.active);
         let pane = pane.id.as_str();
-        let next_generation = if expected_input_generation.is_empty() { 0 } else {
-            expected_input_generation.parse::<u64>()
-                .map_err(|_| TmuxError::invalid_input("invalid pane input generation"))?
-        }.checked_add(1).ok_or_else(|| TmuxError::invalid_input("pane input generation exhausted"))?;
+        let next_generation = next_input_generation(expected_input_generation)?;
         if pane
             .strip_prefix('%')
             .and_then(|v| v.parse::<u64>().ok())
@@ -1092,6 +1120,9 @@ impl TmuxClient {
             binding.condition()?
         );
         let condition = format!("#{{&&:{condition},#{{==:#{{@polar_station_input_generation}},{expected_input_generation}}}}}");
+        // Preserve explicit inactive addressing, but fence a change of focus
+        // or window even if it races the caller's point observation.
+        let condition = format!("#{{&&:{condition},#{{&&:#{{window_active}},#{{==:#{{pane_active}},{active}}}}}}}");
         let mut command = format!("set-option -p -t '{pane}' @polar_station_input_generation {next_generation}");
         match input {
             BoundInput::Key(key) => command.push_str(&format!(
@@ -1272,32 +1303,44 @@ impl TmuxClient {
         .await
     }
 
-    /// Validate a stable session ID against the selected tmux server and
-    /// return a platform-ready argv plan. The returned plan is data, never a
-    /// shell fragment supplied by a client.
+    /// Resolve a single session without allowing prefix/default-target fallback.
+    /// Read the marker in the same operation as the physical ID.
+    pub async fn exact_session(
+        &self,
+        reference: &str,
+    ) -> TmuxResult<Option<(String, Option<String>)>> {
+        validate_target(reference, "session reference")?;
+        let by_id = validate_stable_session_id(reference).is_ok();
+        let target = if by_id {
+            format!("{reference}:")
+        } else {
+            validate_session_name(reference)?;
+            format!("={reference}:")
+        };
+        let format = format!("#{{session_id}}\t#{{session_name}}\t#{{{MANAGED_SESSION_MARKER}}}");
+        let output = self.run_listing(["display-message", "-p", "-t", &target, &format]).await?;
+        let mut lines = output.lines();
+        let Some(row) = lines.next() else { return Ok(None) };
+        let mut fields = row.split('\t');
+        let (Some(id), Some(name), Some(marker), None, None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), lines.next())
+        else {
+            return Err(TmuxError::parse_failed("invalid session identity"));
+        };
+        if id.is_empty() || (if by_id { id } else { name }) != reference {
+            return Ok(None);
+        }
+        validate_stable_session_id(id)?;
+        Ok(Some((id.to_owned(), (!marker.is_empty()).then(|| marker.to_owned()))))
+    }
+
+    /// Validate a stable ID and return a platform-ready argv plan.
     pub async fn prepare_attach(&self, session: &str) -> TmuxResult<TmuxAttachPlan> {
         validate_stable_session_id(session)?;
-        let exists = self
-            .list_sessions()
-            .await?
-            .into_iter()
-            .any(|candidate| candidate.id == session);
-        if !exists {
-            return Err(TmuxError::target_not_found(
-                "tmux attach session was not found",
-            ));
+        if self.exact_session(session).await?.is_none() {
+            return Err(TmuxError::target_not_found("tmux attach session was not found"));
         }
-
-        let mut args = Vec::new();
-        if let Some(socket_name) = &self.socket_name {
-            args.extend(["-L".to_string(), socket_name.clone()]);
-        }
-        args.extend([
-            "attach-session".to_string(),
-            "-t".to_string(),
-            session.to_string(),
-        ]);
-        self.target.attach_plan(&self.tmux_executable, &args)
+        self.prepare_attach_known_session(session)
     }
 
     /// Build an attach plan for a stable session identity already selected

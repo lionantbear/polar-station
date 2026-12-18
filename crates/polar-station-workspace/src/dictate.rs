@@ -165,6 +165,8 @@ pub struct Entry {
     pub reference: String,
     #[serde(default)]
     pub transcription_mode: Option<polar_dictate::TranscriptionMode>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub editing_profile: Option<(String,u64)>,
     #[serde(default)]
     pub output_mode: Option<polar_dictate::DictateOutputMode>,
     #[serde(default)]
@@ -198,6 +200,7 @@ impl Entry {
             .as_ref()
             .filter(|_| self.refined)
             .map(|text| polar_transcreation::learning::Refinement {
+                editor:self.editing_profile.clone(),
                 original: self.raw.clone(),
                 refined: text.clone(),
                 english: self.output_mode == Some(polar_dictate::DictateOutputMode::Transcreate),
@@ -733,6 +736,7 @@ impl Engine {
             output_mode: Some(recording.output_mode()),
             reference: recording.reference.clone(),
             transcription_mode: Some(recording.transcription_mode),
+            editing_profile:recording.editing_profile(),
             created_at_ms: Some(recording.created_at_ms),
             host_recording: true,
             edited: was_edited,
@@ -775,6 +779,7 @@ impl Engine {
                 output_mode: Some(record.output_mode()),
                 reference: record.reference.clone(),
                 transcription_mode: Some(record.transcription_mode),
+            editing_profile:record.editing_profile(),
                 created_at_ms: Some(record.created_at_ms),
                 operation_id: record.id.clone(),
                 phase: Phase::Review,
@@ -810,6 +815,7 @@ impl Engine {
                     created_at_ms: record.created_at_ms,
                     reference: String::new(),
                     transcription_mode: None,
+                    editing_profile:None,
                     output_mode: Some(if record.mode == polar_transcreation::RefineMode::English {
                         polar_dictate::DictateOutputMode::Transcreate
                     } else {
@@ -855,6 +861,7 @@ impl Engine {
             output_mode: None,
             reference: record.reference.clone(),
             transcription_mode: Some(record.transcription_mode),
+            editing_profile:record.editing_profile(),
             operation_id: record.id.clone(),
             phase: Phase::Failed,
             target: None,
@@ -1177,6 +1184,7 @@ impl Engine {
                     output_mode: Some(polar_dictate::DictateOutputMode::Refine),
                     reference: String::new(),
                     transcription_mode: None,
+                    editing_profile:None,
                     created_at_ms: None,
                     operation_id,
                     target: Some(target),
@@ -1282,6 +1290,7 @@ impl Engine {
                     output_mode: None,
                     reference,
                     transcription_mode: None,
+                    editing_profile:None,
                     created_at_ms: None,
                     host_recording: true,
                     edited: false,
@@ -1556,6 +1565,10 @@ impl Engine {
                 target.context.clear();
             }
             entry.phase = match entry.phase {
+                Phase::Pending => {
+                    entry.target = None;
+                    Phase::Review
+                }
                 Phase::Delivering | Phase::Submitting => Phase::Unknown,
                 Phase::Copying => {
                     if valid_text(&entry.raw) {
