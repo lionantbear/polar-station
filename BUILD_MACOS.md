@@ -1,5 +1,11 @@
 # Build on macOS
 
+On the first build, Git fetches the pinned OpenAI Codex revision. The build
+script applies the runtime patches in `patches/codex` and verifies the resulting
+tree and commit before running Cargo. The `file:///polar/codex.git` URL is
+mapped to your Cargo cache for this build only. No system directory or
+global Git configuration is required. Use the Python entry below for setup.
+
 Apple Silicon and macOS 15 or later are required. Install Xcode, Rust (the
 repository's `rust-toolchain.toml` selects the version), Zig 0.17.0, Python 3.11+,
 rsync and Graphviz/gettext. The Zig build needs a compatible macOS 15 SDK; select the

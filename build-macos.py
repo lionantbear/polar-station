@@ -110,6 +110,10 @@ def main():
     target.mkdir(exist_ok=True)
     (target / 'deps').mkdir(exist_ok=True)
     env = rust_cache_environment(os.environ.copy())
+    if (root / 'patches/codex/prepare.py').is_file():
+        import runpy
+        setup = runpy.run_path(str(root / 'patches/codex/prepare.py'))
+        env = setup['configure'](root, env)
     if env.get('RUSTC_WRAPPER'):
         print('STATION_RUSTC_WRAPPER=' + env['RUSTC_WRAPPER'], flush=True)
     env.update(SDKROOT=str(args.sdk.resolve()), MACOSX_DEPLOYMENT_TARGET='15.0')

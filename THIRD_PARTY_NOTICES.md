@@ -49,7 +49,7 @@
   Source/evidence: https://codeberg.org/Lonami/grammers; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.
 - `https://github.com/helix-editor/nucleo.git@4253de9faabb4e5c6d81d946a5e35a90f87347ee`: MPL-2.0.
   Source/evidence: https://github.com/helix-editor/nucleo/blob/master/LICENSE; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.
-- `https://github.com/leoricshcn/codex.git@7eea594e1264e37e08f029633f2f476f03fbda6c`: Upstream Codex Apache-2.0; fork's pinned source to verify.
+- `https://github.com/openai/codex.git@def35dcf1e9d26e96d542cbe87d9db15d088cb6b`: Codex (Apache-2.0), modified by the runtime patches in `patches/codex`.
   Source/evidence: https://github.com/openai/codex; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.
 - `https://github.com/microsoft/mxc@6cd3d58f05d3447e67109cfb75e042803b843ca4`: MIT.
   Source/evidence: https://github.com/microsoft/mxc; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.

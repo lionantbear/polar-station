@@ -13,19 +13,19 @@ bip39 = { version = "=2.2.0", default-features = false, features = ["zeroize"] }
 blake3 = "1"
 chacha20poly1305 = "0.10"
 clap = { version = "4", features = ["derive"] }
-codex-api = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-app-server-client = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-app-server-protocol = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-arg0 = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-config = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-core = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-features = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-feedback = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-http-client = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-login = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-models-manager = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-protocol = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
-codex-utils-rustls-provider = { git = "file:///polar/codex.git", rev = "997eaed898697a71ecbe8fa6783ef8e73215da2b" }
+codex-api = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-app-server-client = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-app-server-protocol = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-arg0 = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-config = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-core = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-features = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-feedback = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-http-client = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-login = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-models-manager = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-protocol = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
+codex-utils-rustls-provider = { git = "file:///polar/codex.git", rev = "759c2533ef3b047698ced83321617bc0585d2617" }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 hkdf = "0.12"

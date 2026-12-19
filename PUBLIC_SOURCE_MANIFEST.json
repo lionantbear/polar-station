@@ -1,14 +1,15 @@
 {
+  "build_inputs_revision": "f8899332f8c0149d1490a99dad1b8488924b7551",
   "cargo_lock_normalization": "passed",
   "cargo_lock_provenance": {
-    "after_sha256": "b0480f453b74c7849e47dbce617d8667ca526d221d0fc0e1c7a10619b11c3a65",
-    "before_sha256": "b6e0dd27ac16d929fb354e9fee0fdba08c22397e2553b319570717f3a473239b",
+    "after_sha256": "dffbf07e4c9a630cbb08fb7ecb066f6219a6f699b397cd89dabcd1abf3704548",
+    "before_sha256": "dffbf07e4c9a630cbb08fb7ecb066f6219a6f699b397cd89dabcd1abf3704548",
     "method": "offline_metadata_then_locked_all_features_metadata",
     "new_identities_checksums_or_edges": false,
     "packages_after": 1589,
-    "packages_before": 2501,
-    "packages_removed": 912,
-    "resolved_graph_sha256": "97fbf42042a6adef6d879f27a9fb4f9ce183605b584d370fce80798240b8753b",
+    "packages_before": 1589,
+    "packages_removed": 0,
+    "resolved_graph_sha256": "a4db0fd769e965edf319c9bb5eae884cecd9877cda9a85e45e49bf73362653e0",
     "status": "passed",
     "toolchain": "1.100.1",
     "tools": {
@@ -2100,6 +2101,11 @@
     "licenses/pinned/tungstenite-rs/LICENSE-APACHE": "100644",
     "licenses/pinned/tungstenite-rs/LICENSE-MIT": "100644",
     "licenses/third-party-policy.json": "100644",
+    "patches/codex/prepare.py": "100644",
+    "patches/codex/rust-v0.179.0/0001-independent-auth-home.patch": "100644",
+    "patches/codex/rust-v0.179.0/0002-frameless-session-closed.patch": "100644",
+    "patches/codex/rust-v0.179.0/0003-embedded-unix-listener.patch": "100644",
+    "patches/codex/rust-v0.179.0/0004-retire-rpc-waiters.patch": "100644",
     "rust-toolchain.toml": "100644",
     "vendor/bip0032/Cargo.toml": "100644",
     "vendor/bip0032/LICENSE": "100644",
@@ -2199,13 +2205,13 @@
   "files": {
     ".github/workflows/release.yml": "f0e3ee575aa8c163e8a0884a0c9cf179628c50b52fa49d8521ec4b1d00414997",
     ".gitignore": "8631fb165c7f6231a297a739cf68fa1a531a1fea2aabe652c6285a67caad0ec5",
-    "BUILD_LINUX.md": "60ba29de23784e6d21742bb2ad1c2c5e0a08d222295197f582f612964886b77e",
-    "BUILD_MACOS.md": "f80d1ac2cfb81dc6cee23a11713fd66cc56e5158c8440c3f2fa3828905e14c56",
-    "Cargo.lock": "b0480f453b74c7849e47dbce617d8667ca526d221d0fc0e1c7a10619b11c3a65",
-    "Cargo.toml": "2178ab2a6ebd498e1e739d50f523051b7b4533d1426f761c127a932b6ca52186",
+    "BUILD_LINUX.md": "1cd5c8caf2b45188c5ecef0ccc333068869b669edf84c0c624beeadd6c95c9b7",
+    "BUILD_MACOS.md": "e07bbdf2dd3d15e94155025c18b1c31c9f77049961e3747bee1ecbecddb58c2b",
+    "Cargo.lock": "dffbf07e4c9a630cbb08fb7ecb066f6219a6f699b397cd89dabcd1abf3704548",
+    "Cargo.toml": "445757f443187e226b2a1209f635ccdbc39cdb3229dca0e3bd39a10197633618",
     "LICENSE": "0d96a4ff68ad6d4b6f1f30f713b18d5184912ba8dd389f86aa7710db079abcb0",
     "README.md": "331b1c2406df6a260a45c49940c739b609917e4ff1b8664bd0453b87a70f87b9",
-    "THIRD_PARTY_NOTICES.md": "7d4d446948431365ab9f69c44a8a4663069af6761296fa844e469b38c2f438a2",
+    "THIRD_PARTY_NOTICES.md": "737e9747b3906c39df4fa73380d13b0f7c52bb0a7d6da98b4832c35110c8bc43",
     "apps/polar-graphics-native/godot-modules/gtk_surface/SCsub": "e32fd9bed1b8c5261b39987e4ab314a578a0d2b0a6a5654a3c502f0667618dd3",
     "apps/polar-graphics-native/godot-modules/gtk_surface/config.py": "3ed7448fd9dd79fbaf768ce5af67c7ef81bba90ccb2b54b4314e70dbb055fe0d",
     "apps/polar-graphics-native/godot-modules/gtk_surface/engine_thread.h": "fe6a774a295866cebd89cec4851801e9182f82dd652ba9efa0c43c844a64c422",
@@ -2487,8 +2493,8 @@
     "apps/polar-tmux-shared/ghostty/station-terminal-mailbox.patch": "f14205cf1d141a3728ff1c6dbb1993a7e580ebe8e3aa7882a89e3efc9dc5e19c",
     "apps/polar-tmux-shared/ghostty/station-terminal-view.patch": "433d866d0d23eac250b9bbf747516c19204c0218fd2a7d7c484f26017955854d",
     "apps/polar-tmux-shared/ghostty/station-terminal.patch": "00c1adfc0be4734cd8c03db0fee89ffc6a0ce7c64b6319137f9aff459b51937e",
-    "build-linux.py": "861f0be3d451a2375eff3fd14fcce4b9ebfc6c07165a9a7466d29dee081597c9",
-    "build-macos.py": "d76a5454959112a097230b83a44a4162559dd02c05a0a939b110f54726e4818e",
+    "build-linux.py": "8efb9e8ccaec992af404af5969c76641ed484c1aefa24a9c9cabbb6d49a76993",
+    "build-macos.py": "250c386dfea94843639c67f37a8eb2c59cb5003b32ababf5604f57199998831c",
     "crates/polar-cas-local/Cargo.toml": "28d470244edf8c6867139829c3834657e9e422fde9005bb4b58f77bce66ea799",
     "crates/polar-cas-local/src/admission.rs": "87bb8f2bfbf0a89d9031d4171e89dee2805012bf4acde6b07a5ac46edb2f6db7",
     "crates/polar-cas-local/src/admission/backend.rs": "10eae8f4d54c6668d9f354f685a2e60ff42e2984f4d1b60da2238a98b0016f19",
@@ -3486,7 +3492,7 @@
     "crates/polar-wire/src/transport_material.rs": "aaf3d71d923565220c85adee0e2b18d2d6532125b6ab9704283cf87cf841f94d",
     "crates/polar-wire/src/window.rs": "2d1f46875b5a19179f92873daa94810b05133dd4299387ed0fea573b40932031",
     "licenses/cargo-archive-integrity.json": "6013453ea8ca7a87d3829e6b5ff15154ed334fbc4cb6b2a593d1b7be1b6d8bfe",
-    "licenses/cargo-evidence.json": "9228b68effe14c56a270326f9585ae453b49b5606f5a6665194db9c958c74816",
+    "licenses/cargo-evidence.json": "e24004a1906412acf7c4ca2635a71521a6d48a2931d86716042b379cfdc19828",
     "licenses/cargo-texts/000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824.txt": "000cbb5bea6f21829c8f0d9e1fe87410bd5ef0453412ffc017845982a3e19824",
     "licenses/cargo-texts/002c2696d92b5c8cf956c11072baa58eaf9f6ade995c031ea635c6a1ee342ad1.txt": "002c2696d92b5c8cf956c11072baa58eaf9f6ade995c031ea635c6a1ee342ad1",
     "licenses/cargo-texts/0034712d5e97a4f5b900a160a5c19d582b740d8e0638b4e44fd07e7b492dcd13.txt": "0034712d5e97a4f5b900a160a5c19d582b740d8e0638b4e44fd07e7b492dcd13",
@@ -4165,7 +4171,7 @@
     "licenses/native-source-texts/f2c40fe3bc42c588e282ce36d339357d65190f78f160d5eb719fdee740a2629d.txt": "f2c40fe3bc42c588e282ce36d339357d65190f78f160d5eb719fdee740a2629d",
     "licenses/native-source-texts/fa6f36630bb1e0c571d34b2bbdf188d08495c9dbf58f28cac112f303fc1f58fb.txt": "fa6f36630bb1e0c571d34b2bbdf188d08495c9dbf58f28cac112f303fc1f58fb",
     "licenses/native-source-texts/fcb423209a3a3909f41e629a4973eab3995ceb93136dd72485fb12ad3de29dfc.txt": "fcb423209a3a3909f41e629a4973eab3995ceb93136dd72485fb12ad3de29dfc",
-    "licenses/pinned-evidence.json": "dd5021bc7c42515bcb3e663d9cc6f506109594dbbdb65048978f9900b99c9180",
+    "licenses/pinned-evidence.json": "f91ceda3ab4381fb44f31f66cec7ae4548b8a5e35173725b2ad60b90abc96093",
     "licenses/pinned/codex/LICENSE": "d17f227e4df5da1600391338865ce0f3055211760a36688f816941d58232d8dc",
     "licenses/pinned/codex/NOTICE": "9d71575ecfd9a843fc1677b0efb08053c6ba9fd686a0de1a6f5382fd3c220915",
     "licenses/pinned/ghostty/LICENSE": "386211873e5b7a02f663ae4d7adf96285999f91608f8f9f31fecfd0f4095e6f1",
@@ -4184,7 +4190,12 @@
     "licenses/pinned/tungstenite-rs/Cargo.toml": "92a8c8a6000f8bb74079e39cd19827aa53756ea2f15c1dd04016c97dde4bd283",
     "licenses/pinned/tungstenite-rs/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "licenses/pinned/tungstenite-rs/LICENSE-MIT": "7fea0ee51a4ca5d5cea7464135fd55e8b09caf3a61da3d451ac8a22af95c033f",
-    "licenses/third-party-policy.json": "fb4eb521fba2bccf2f55ea1f08e14ab23ba612bd800aa73d5df87bc16a884d8b",
+    "licenses/third-party-policy.json": "76975af570fe9a50afa1875343478fbe80639a811611cde68d5a2f616b814e44",
+    "patches/codex/prepare.py": "91097f4d4ef7a76e65c5d47261c5ee405d70992f1cceb816ca8452a6dc60fa5c",
+    "patches/codex/rust-v0.179.0/0001-independent-auth-home.patch": "fd637aefc02e84a6c1fab1e24cb5c4565482c6294b7202e00c06c127b136e6b2",
+    "patches/codex/rust-v0.179.0/0002-frameless-session-closed.patch": "7886bfd982143e06f5f3468c5ce38331bb84d66274de009f1c349c8135bfe0c6",
+    "patches/codex/rust-v0.179.0/0003-embedded-unix-listener.patch": "e881f4e19034bbaa8d176ec4dc57038f84fd17341e6b1f35b9bb423c6b4fb5d5",
+    "patches/codex/rust-v0.179.0/0004-retire-rpc-waiters.patch": "2dea8a9250914272e934405c323803d42fca190a8032445e970372cbeb1c9739",
     "rust-toolchain.toml": "ec108ad2855e51fc9a3ea2860a5c150125de57221ecdc53586cc0d1944cd9597",
     "vendor/bip0032/Cargo.toml": "4af4708524150a64d45d7b0ef44a5c3b307461c48e517198a4165a40160a3ab9",
     "vendor/bip0032/LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
@@ -4299,11 +4310,6 @@
   "symlinks": {
     "apps/polar-ideacave-godot/addons/polar_graphics": "../../../crates/polar-graphics-godot/godot/addons/polar_graphics"
   },
-  "syntax_cleanup": {
-    "changed_files": 481,
-    "status": "passed"
-  },
-  "third_party_license_audit": "pending",
   "sync_managed_paths": [
     ".github/workflows/release.yml",
     ".gitignore",
@@ -6389,5 +6395,10 @@
     "vendor/ssh-key-0.7.0-rc.13/src/public/ssh_format.rs",
     "vendor/ssh-key-0.7.0-rc.13/src/signature.rs",
     "vendor/ssh-key-0.7.0-rc.13/src/sshsig.rs"
-  ]
+  ],
+  "syntax_cleanup": {
+    "changed_files": 481,
+    "status": "passed"
+  },
+  "third_party_license_audit": "pending"
 }

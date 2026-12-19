@@ -98,6 +98,10 @@ def main():
             cargo.append('--release')
         # Keep Host and frontend feature resolution separate.
         rust_env = rust_cache_environment(os.environ.copy())
+        if (root / 'patches/codex/prepare.py').is_file():
+            import runpy
+            setup = runpy.run_path(str(root / 'patches/codex/prepare.py'))
+            rust_env = setup['configure'](root, rust_env)
         run(*cargo, '-p', 'polar-tmux', '--bin', 'polar-tmux', env=rust_env)
         run(*cargo, '-p', 'polar-station-desktop-ffi', '-p', 'polar-station-client', '--lib', env=rust_env)
         run(*cargo, '-p', 'polar-graphics-godot', '--lib', env=rust_env)

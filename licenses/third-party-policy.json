@@ -54,9 +54,9 @@
       "evidence_manifest": "licenses/pinned-evidence.json"
     },
     {
-      "repository": "https://github.com/leoricshcn/codex.git",
-      "commit": "7eea594e1264e37e08f029633f2f476f03fbda6c",
-      "license_claim": "Upstream Codex Apache-2.0; fork's pinned source to verify",
+      "repository": "https://github.com/openai/codex.git",
+      "commit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+      "license_claim": "Codex (Apache-2.0), modified by the runtime patches in `patches/codex`",
       "evidence": "https://github.com/openai/codex",
       "pin_license_state": "exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify",
       "evidence_manifest": "licenses/pinned-evidence.json"

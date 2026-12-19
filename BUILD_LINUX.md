@@ -1,5 +1,11 @@
 # Build on Linux
 
+On the first build, Git fetches the pinned OpenAI Codex revision. The build
+script applies the runtime patches in `patches/codex` and verifies the resulting
+tree and commit before running Cargo. The `file:///polar/codex.git` URL is
+mapped to your Cargo cache for this build only. No system directory or
+global Git configuration is required. Use the Python entry below for setup.
+
 For FIDO2 security keys install the libfido2 runtime (Debian and Ubuntu package `libfido2-1` version 1.9.0 or later).
 
 The current frontend targets Linux x86_64 with Wayland. Install Rust (version in
