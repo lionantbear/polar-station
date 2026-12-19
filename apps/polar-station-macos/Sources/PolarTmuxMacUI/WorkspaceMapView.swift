@@ -1065,9 +1065,15 @@ public struct WorkspaceMapView: View {
         _ pane: WorkspacePaneProjectionV1,
         in tab: WorkspaceTabProjectionV1
     ) -> some View {
-        let choice = choices[tab.id]?[pane.id]
-        let details = choice.map { paneDetails($0, pane: pane, tab: tab) } ?? ["Unavailable"]
-        return GeometryReader { proxy in
+        let choice: StationPaneChoice? = choices[tab.id]?[pane.id]
+        let details: [String] = choice.map { paneDetails($0, pane: pane, tab: tab) } ?? ["Unavailable"]
+        var labelParts = details
+        if let preview = choice?.preview {
+            labelParts.append("Thread preview")
+            labelParts.append(preview)
+        }
+        let label = labelParts.joined(separator: ", ")
+        let face = GeometryReader { proxy in
             if let choice {
                 paneFace(choice, pane: pane, size: proxy.size)
             } else {
@@ -1095,7 +1101,8 @@ public struct WorkspaceMapView: View {
                 hoveredPaneID = nil
             }
         }
-        .accessibilityLabel((details + (choice?.preview.map { ["Thread preview", $0] } ?? [])).joined(separator: ", "))
+
+        let accessibleFace = face.accessibilityLabel(label)
         .accessibilityAddTraits(.isButton)
         .accessibilityAddTraits(pane.selected ? .isSelected : [])
         .accessibilityAction {
@@ -1111,7 +1118,8 @@ public struct WorkspaceMapView: View {
                 operation: .activatePane(paneID: pane.id)
             ))
         }
-        .background {
+
+        let clickableFace = accessibleFace.background {
             GeometryReader { geometry in
                 PaneClickArbitrationView(
                     visualFrame: geometry.frame(in: .global),
@@ -1148,13 +1156,16 @@ public struct WorkspaceMapView: View {
                 )
             }
         }
-        .overlay {
+
+        let dropTarget = clickableFace.overlay {
             GeometryReader { geometry in
                 PaneDropDestinationView(
                     visualFrame: geometry.frame(in: .global),
                     canAccept: { payload in
-                        payload.mapID == mapID && payload.paneID != pane.id
-                            && renderedTabs.first(where: { $0.id == payload.sourceTabID })?.panes.contains(where: { $0.id == payload.paneID }) == true
+                        guard payload.mapID == mapID, payload.paneID != pane.id,
+                              let source = renderedTabs.first(where: { $0.id == payload.sourceTabID })
+                        else { return false }
+                        return source.panes.contains { $0.id == payload.paneID }
                     },
                     onDrop: { payload, after in
                         let visual = nativeView?.tab(tab.id)?.visualPaneIDs ?? tab.panes.map(\.id)
@@ -1171,7 +1182,8 @@ public struct WorkspaceMapView: View {
                 )
             }
         }
-        .contextMenu {
+
+        let tile = dropTarget.contextMenu {
             if draftBindings == nil {
                 if !readOnly, let restartCodex, let clicked = nativeView?.tab(tab.id)?.panes.first(where: { $0.paneID == pane.id }),
                    clicked.content == nil, let target = clicked.executionTargetID, let session = clicked.tmuxSessionID,
@@ -1191,7 +1203,8 @@ public struct WorkspaceMapView: View {
                 }
             }
         }
-        .background {
+
+        return tile.background {
             RoundedRectangle(cornerRadius: 8)
                 .fill(
                     pane.selected

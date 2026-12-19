@@ -2452,7 +2452,7 @@
     "apps/polar-station-macos/Sources/PolarTmuxMacUI/ToolSetupPresentation.swift": "8910e2d9ef21762608f1dcc176d8831b6813af6363a0b8e1fdc10dda7a7df039",
     "apps/polar-station-macos/Sources/PolarTmuxMacUI/VoiceSettingsView.swift": "a9c020d8372f6bce9f38532f96b478402e918d141f72abc8061e4f8b2a3b5fd2",
     "apps/polar-station-macos/Sources/PolarTmuxMacUI/WorkspaceChooserView.swift": "34a1644c96173fb17ccd68c069c580c8bbd8f64eabe274dd5a5c28232dcfb6f1",
-    "apps/polar-station-macos/Sources/PolarTmuxMacUI/WorkspaceMapView.swift": "a9109b3e2920bb483c46115d269d873b2b1ad643402231ee10d84e4b6d839ae3",
+    "apps/polar-station-macos/Sources/PolarTmuxMacUI/WorkspaceMapView.swift": "8756d45c8470cdeb23fdc56a1bba3a5215f362159455180c06dbd2cb9fccb862",
     "apps/polar-station-macos/ghostty-module/ControlCenterStore.swift": "4d7b7a7b4c6bbe77b4f758c8d61fadb7751a96da99b4f1c1a5c998bc10474ef0",
     "apps/polar-station-macos/ghostty-module/ControlCenterWidthPreferences.swift": "4fd58094feaf1275e14c8a9b1e39a0e2183a2b6908dbeb17e4a72ca662721053",
     "apps/polar-station-macos/ghostty-module/ManagedApplicationPresentationState.swift": "73a51c2a62f227acff27bcd0500c8bb8d88b9320c7507b75665eb724da05d630",
@@ -4296,6 +4296,7 @@
   "missing_inputs": [],
   "native_linux_build": "not_run",
   "native_macos_build": "not_run",
+  "pane_tile_revision": "0ef215de9b67c4f5b09f570da66d3ff24ea51018",
   "product": "polar-station",
   "schema_version": 1,
   "source_provenance": {
