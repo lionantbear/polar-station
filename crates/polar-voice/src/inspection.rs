@@ -1,6 +1,9 @@
 //! Optional, request-scoped observation. Never serialized into a provider request.
 use serde_json::Value;
 use std::{future::Future, pin::Pin, sync::Arc};
+pub fn audio_digest(encoded: &[u8]) -> String {
+    blake3::hash(encoded).to_hex().to_string()
+}
 pub type InputObserver = Arc<
     dyn Fn(String, String, String, Value) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
 >;

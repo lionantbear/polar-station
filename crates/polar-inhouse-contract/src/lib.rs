@@ -80,9 +80,9 @@ impl InhouseProviderAttemptGateHandle {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodexRuntimeBackend {
-    Stdio,
     #[default]
     InProcess,
+    UnixSocket,
 }
 
 /// Native Codex home coordination, not resumable conversation state. Matches
@@ -1055,24 +1055,6 @@ pub struct InhouseBackendCapabilities {
 }
 
 impl InhouseBackendCapabilities {
-    /// Historical native-Adam declaration. Not a runtime probe or the
-    /// requirements of an ordinary turn; kept for persisted-contract fixtures.
-    pub const fn adam() -> Self {
-        Self {
-            supports_prompt_envelope: true,
-            supports_tool_bridge: true,
-            supports_llama_slot_control: true,
-            supports_kv_residency: true,
-            // Snapshot actions are optional physical llama capabilities. The
-            // Adam runtime fills them from a live endpoint probe; a generic
-            // Adam request must not claim or require them statically.
-            supports_kv_snapshot_save: false,
-            supports_kv_snapshot_load: false,
-            supports_cache_affinity: true,
-            supports_runtime_evidence: true,
-        }
-    }
-
     pub const fn codex() -> Self {
         Self::conversation()
     }

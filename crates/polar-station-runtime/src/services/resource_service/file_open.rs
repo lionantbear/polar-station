@@ -1,16 +1,24 @@
 //! Stateless composition of source facts, pure parsing, probing and access
 //! planning. The durable-in-flight UI lifecycle remains in FileOpenFlow.
 use super::*;
+use polar_station_store_sqlite::DownloadCodexSession;
 use polar_station_resources::{
     FileOpenContext, FileOpenFailure, FileOpenResolution, FileOpenStage, FileReferenceInput,
     ResolvedFile, ResolvedFileSource, SourcePath,
 };
 
+pub(super) struct VerifiedFiles {
+    pub(super) source: ResolvedFileSource,
+    pub(super) files: Vec<polar_station_resources::FileReference>,
+    pub(super) context: FileOpenContext,
+    pub(super) session: Option<DownloadCodexSession>,
+}
+
 impl ResourceService {
     pub(super) async fn resolve_file_open(
         &self,
         request: ResourcesRequestEnvelopeV1,
-        source: Result<ResolvedFileSource, FileOpenFailure>,
+        source: Result<(ResolvedFileSource, Option<DownloadCodexSession>), FileOpenFailure>,
         input: FileReferenceInput,
     ) -> ResourcesResponseEnvelopeV1 {
         let resolution = self
@@ -25,35 +33,109 @@ impl ResourceService {
 
     async fn resolve_open_operations(
         &self,
-        source: Result<ResolvedFileSource, FileOpenFailure>,
+        source: Result<(ResolvedFileSource, Option<DownloadCodexSession>), FileOpenFailure>,
         input: FileReferenceInput,
     ) -> Result<FileOpenResolution, FileOpenFailure> {
+        let captured = input.text().to_owned();
+        let VerifiedFiles { source, files, context, session } =
+            self.verify_open_files(source, input).await?;
+        if files.len() > 1 {
+            return Ok(FileOpenResolution::Choices { source, files });
+        }
+        let reference = files.into_iter().next().expect("verified nonempty candidates");
+        self.access_resolution_with_session(ResolvedFile { source, reference }, session)
+            .await.map_err(|mut failure| {
+                failure.captured_text = Some(captured);
+                failure.with_context(context)
+            })
+    }
+
+    /// Probe once before a desktop launcher or the paired Files service selects
+    /// its delivery mechanism. Probing never publishes a remote copy.
+    pub(super) async fn verify_open_files(
+        &self,
+        source: Result<(ResolvedFileSource, Option<DownloadCodexSession>), FileOpenFailure>,
+        input: FileReferenceInput,
+    ) -> Result<VerifiedFiles, FileOpenFailure> {
         let captured_text = input.text().to_owned();
-        let source = source.map_err(|mut failure| { failure.captured_text = Some(captured_text.clone()); failure })?;
+        let (source, download_session) = source.map_err(|mut failure| { failure.captured_text = Some(captured_text.clone()); failure })?;
         let mut context = FileOpenContext {
             origin: source.origin.clone(),
             paths: vec![],
             local_path: None,
+            checked_path: None,
+            additional_checked_paths: Vec::new(),
+            checked_alternate_path: None,
         };
         let result = async {
             self.check_file_source(&source)?;
-            let recognized = polar_station_resources::recognize_file_input(&input, source.flavor)?;
-            context.paths = vec![recognized.reference.path.clone()];
-            let references = resolve_references(&source, vec![recognized.reference])?;
+            let input = polar_station_resources::recognize_file_capture(input, source.flavor)?;
+            let recognized: Vec<_> = input.recognized_references().cloned().collect();
+            context.paths = recognized.iter().map(|reference| reference.path.clone()).collect();
+            let references = resolve_references(&source, recognized)?;
             for reference in &references {
                 if !context.paths.contains(&reference.path) { context.paths.push(reference.path.clone()); }
             }
-            let files = self.existing_candidate_files(&source.origin.execution_target_id, &references)
-                .await.map_err(|e| FileOpenFailure::new(FileOpenStage::Verify, "source_file_check_failed", e))?;
-            let reference = files.into_iter().next().ok_or_else(|| FileOpenFailure::new(
-                FileOpenStage::Verify, "file_not_found", "The recognized file does not exist on the source machine."))?;
-            self.access_resolution(ResolvedFile { source, reference }).await
+            let target = &source.origin.execution_target_id;
+            let mut pending = Vec::new();
+            let mut files = Vec::new();
+            let check_error = |e: super::candidate_files::ProbeError| FileOpenFailure::new(FileOpenStage::Verify, e.code, e.message);
+            for mut reference in references {
+                if let Some(anchor) = reference.anchor.as_mut().filter(|a| a.literal_first) {
+                    let literal = polar_station_resources::FileReference {
+                        path: format!("{}#{}", reference.path, anchor.section), location: None, anchor: None,
+                    };
+                    context.record_check(&literal.path);
+                    let found = self.existing_candidate_paths(target, &[literal], false).await.map_err(check_error)?;
+                    if !found.is_empty() {
+                        files.extend(found);
+                        continue;
+                    }
+                    anchor.literal_first = false;
+                }
+                pending.push(reference);
+            }
+            for reference in &pending { context.record_check(&reference.path); }
+            for file in self.existing_candidate_paths(target, &pending, true).await.map_err(check_error)? {
+                if !files.contains(&file) { files.push(file); }
+            }
+            if let FileReferenceInput::Recognized { correction: Some(saved), .. } = &input {
+                if saved.source == source && saved.source.origin.cwd.is_some()
+                    && SourcePath::new(source.flavor, &saved.reference.path)
+                        .is_ok_and(|p| p.form() == polar_station_resources::PathForm::Absolute) {
+                    context.record_check(&saved.reference.path);
+                    match self.existing_candidate_paths(target, std::slice::from_ref(&saved.reference), true).await {
+                        Ok(mut found) => {
+                            if let Some(verified) = found.pop() {
+                                files.retain(|file| *file != verified);
+                                files.insert(0, verified);
+                            }
+                        }
+                        Err(error) if files.is_empty() => return Err(check_error(error)),
+                        // A stale correction cannot block an independently verified file.
+                        Err(_) => {}
+                    }
+                }
+            }
+            self.check_file_source(&source)?;
+            if files.is_empty() {
+                return Err(FileOpenFailure::new(
+                    FileOpenStage::Verify, "file_not_found", if context.checked_alternate_path.is_none() {
+                        "The recognized path does not point to a readable file or supported directory on the source machine."
+                    } else {
+                        "No checked path points to a readable file on the source machine."
+                    }));
+            }
+            Ok(files)
         }
         .await;
-        result.map_err(|mut failure| {
-            failure.captured_text = Some(captured_text);
-            failure.with_context(context)
-        })
+        match result {
+            Ok(files) => Ok(VerifiedFiles { source, files, context, session: download_session }),
+            Err(mut failure) => {
+                failure.captured_text = Some(captured_text);
+                Err(failure.with_context(context))
+            }
+        }
     }
 
     pub(super) async fn replan_file_access(
@@ -73,23 +155,33 @@ impl ResourceService {
                     "The source machine is unavailable.",
                 ));
             }
+            let context = FileOpenContext {
+                origin: file.source.origin.clone(),
+                paths: vec![file.reference.path.clone()],
+                local_path: None,
+                checked_path: Some(file.reference.path.clone()),
+                additional_checked_paths: Vec::new(),
+                checked_alternate_path: None,
+            };
             let files = self
-                .existing_candidate_files(
+                .existing_candidate_paths(
                     &file.source.origin.execution_target_id,
                     std::slice::from_ref(&file.reference),
+                    true,
                 )
                 .await
                 .map_err(|e| {
-                    FileOpenFailure::new(FileOpenStage::Verify, "source_file_check_failed", e)
+                    FileOpenFailure::new(FileOpenStage::Verify, e.code, e.message)
+                        .with_context(context.clone())
                 })?;
             if files.is_empty() {
                 return Err(FileOpenFailure::new(
                     FileOpenStage::Verify,
                     "file_not_found",
                     "The source file is no longer available.",
-                ));
+                ).with_context(context));
             }
-            self.access_resolution(file).await
+            self.access_resolution(file).await.map_err(|failure| failure.with_context(context))
         }
         .await
         .unwrap_or_else(|failure| FileOpenResolution::Failure { failure });
@@ -100,15 +192,40 @@ impl ResourceService {
         &self,
         file: ResolvedFile,
     ) -> Result<FileOpenResolution, FileOpenFailure> {
+        self.access_resolution_with_session(file, None).await
+    }
+
+    async fn access_resolution_with_session(
+        &self,
+        file: ResolvedFile,
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        download_session: Option<DownloadCodexSession>,
+    ) -> Result<FileOpenResolution, FileOpenFailure> {
         self.check_resolved_file(&file)?;
         let catalog = self.catalog.lock().await.clone();
         let statuses = self.statuses.lock().await.clone();
         let local =
             file.source.origin.execution_target_id == crate::target_registry::LOCAL_TARGET_ID;
-        let access_plan = polar_station_resources::plan_file_access(&file, &catalog, &statuses, local)
-            .map_err(|e| {
-                FileOpenFailure::new(FileOpenStage::Access, "file_access_unavailable", e)
-            })?;
+        let mapped_access = || polar_station_resources::plan_file_access(&file, &catalog, &statuses, local)
+            .map_err(|e| FileOpenFailure::new(FileOpenStage::Access, "file_access_unavailable", e));
+        #[cfg(unix)]
+        let access_plan = if !local && self.downloads.is_some() {
+            if file.reference.path.ends_with('/') && file.reference.location.is_none() && file.reference.anchor.is_none() {
+                polar_station_resources::FileAccessPlan::BrowseRemote {
+                    location: polar_station_resources::RemoteFileLocation {
+                        target_id: file.source.origin.execution_target_id.clone(), path: file.reference.path.clone(),
+                    },
+                }
+            } else {
+                polar_station_resources::FileAccessPlan::NativeLocal {
+                    local_path: self.download_file(&file, download_session).await?.local_path,
+                }
+            }
+        } else {
+            mapped_access()?
+        };
+        #[cfg(not(unix))]
+        let access_plan = mapped_access()?;
         let access_plan = materialize_local_access(access_plan).map_err(|message| {
             FileOpenFailure::new(
                 FileOpenStage::Access,
@@ -116,7 +233,7 @@ impl ResourceService {
                 message,
             )
         })?;
-        self.verify_ready_file_access(&access_plan, &catalog, &statuses).await.map_err(|failure| {
+        self.verify_ready_file_access(&access_plan, &catalog, &statuses, local && file.reference.location.is_none() && file.reference.anchor.is_none()).await.map_err(|failure| {
             let local_path = match &access_plan {
                 polar_station_resources::FileAccessPlan::NativeLocal { local_path }
                 | polar_station_resources::FileAccessPlan::MappedReady { local_path, .. } => Some(local_path.clone()),
@@ -126,6 +243,9 @@ impl ResourceService {
                 origin: file.source.origin.clone(),
                 paths: vec![file.reference.path.clone()],
                 local_path,
+                checked_path: Some(file.reference.path.clone()),
+                additional_checked_paths: Vec::new(),
+                checked_alternate_path: None,
             })
         })?;
         self.check_resolved_file(&file)?;
@@ -137,6 +257,7 @@ impl ResourceService {
         plan: &polar_station_resources::FileAccessPlan,
         catalog: &ResourceCatalog,
         statuses: &BTreeMap<ResourceId, ResourceRuntimeStatus>,
+        allow_local_directories: bool,
     ) -> Result<(), FileOpenFailure> {
         use polar_station_resources::FileAccessPlan;
         let path = match plan {
@@ -156,11 +277,10 @@ impl ResourceService {
             }
         }
         // Validate the provider before touching a possibly offline mount.
-        // Reuse the original regular-file and read-open probe, including for
-        // native local files, rather than accepting a cached access plan.
-        let found = self.existing_candidate_files(crate::target_registry::LOCAL_TARGET_ID,
-            &[polar_station_resources::FileReference {path:path.clone(),location:None}]).await
-            .map_err(|message| FileOpenFailure::new(FileOpenStage::Access,"desktop_file_check_failed",message))?;
+        // Recheck the desktop path after validating the provider.
+        let found = self.existing_candidate_paths(crate::target_registry::LOCAL_TARGET_ID,
+            &[polar_station_resources::FileReference {anchor: None,path:path.clone(),location:None}], allow_local_directories).await
+            .map_err(|message| FileOpenFailure::new(FileOpenStage::Access,"desktop_file_check_failed",message.message))?;
         if found.is_empty() {
             return Err(FileOpenFailure::new(FileOpenStage::Access,"desktop_file_unavailable",
                 "The file is unavailable at the desktop path. Check the file and, for remote files, reconnect its Resource mapping."));
@@ -189,7 +309,7 @@ impl ResourceService {
         }
         Ok(())
     }
-    fn check_resolved_file(&self, file: &ResolvedFile) -> Result<(), FileOpenFailure> {
+    pub(super) fn check_resolved_file(&self, file: &ResolvedFile) -> Result<(), FileOpenFailure> {
         self.check_file_source(&file.source)?;
         if file.source.flavor != polar_station_resources::PathFlavor::Posix {
             return Err(FileOpenFailure::new(
@@ -275,6 +395,7 @@ pub(super) fn legacy_access(
     use polar_station_resources::{FileAccess, FileAccessPlan};
     match plan {
         FileAccessPlan::NativeLocal { local_path } => FileAccess::LocalFile { local_path },
+        FileAccessPlan::BrowseRemote { location } => FileAccess::BrowseRemote { location },
         FileAccessPlan::MappedReady {
             resource_id,
             local_path,

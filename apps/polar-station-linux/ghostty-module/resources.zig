@@ -242,6 +242,10 @@ pub fn encodePlanFileAccess(allocator:std.mem.Allocator,request_id:[]const u8,fi
     return encodeRead(allocator,request_id,.{.type="plan_file_access",.file=file});
 }
 
+pub fn encodeFileBrowser(allocator: std.mem.Allocator, request_id: []const u8, request: std.json.Value) ![]u8 {
+    return encodeRead(allocator, request_id, .{ .type = "file_browser", .request = request });
+}
+
 pub fn encodeGetProjection(
     allocator: std.mem.Allocator,
     request_id: []const u8,

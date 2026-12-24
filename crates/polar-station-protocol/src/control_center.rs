@@ -3,7 +3,7 @@
 //! Product decisions are projected by `polar-station-workspace`. These types only
 //! carry the resulting native-renderer contract across the local IPC boundary.
 
-use std::{collections::BTreeSet, net::Ipv4Addr};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,6 +60,7 @@ impl ControlCenterRequestEnvelopeV1 {
 pub enum ControlCenterCommandV1 {
     HostTransfer { request: crate::HostTransferRequestV1 },
     GetProjection,
+    PrepareSessionPlacements { sessions: Vec<SessionReplacementV1> },
     SessionEditor { request: crate::SessionEditorRequestV1 },
     SubmitIntent { intent: ControlCenterIntentV1 },
 }
@@ -69,6 +70,12 @@ impl ControlCenterCommandV1 {
         match self {
             Self::HostTransfer { request } => request.validate(),
             Self::GetProjection => Ok(()),
+            Self::PrepareSessionPlacements { sessions } => {
+                if sessions.is_empty() || sessions.len() > 9 {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                sessions.iter().try_for_each(SessionReplacementV1::validate)
+            }
             Self::SessionEditor { request } => request.validate(),
             Self::SubmitIntent { intent } => intent.validate(),
         }
@@ -165,8 +172,8 @@ impl WorkspaceStructureSnapshotV1 {
 
         let mut tab_ids = BTreeSet::new();
         let mut workspace_pane_ids = BTreeSet::new();
-        let mut session_bindings = BTreeSet::new();
         for tab in &self.tabs {
+            let mut session_bindings = BTreeSet::new();
             tab.validate()?;
             if !tab_ids.insert(tab.id.as_str()) {
                 return Err(ProtocolValidationError::InvalidControlCenterCommand);
@@ -265,15 +272,17 @@ pub enum StationPaneContentV1 {
     Unavailable { reference: Box<crate::PortableContentV1> },
     LgpText { target_id: String, node_id: String, owner: String, thread: String, actor: String },
     IdeaTree { view_id: String },
+    FileBrowser { #[serde(default, skip_serializing_if = "Option::is_none")] location: Option<polar_station_resources::RemoteFileLocation> },
     LocalDiagnostics {},
     RemoteHosts {},
-    SettingsText { field: polar_station_settings::VoicePromptField },
+    SettingsPane {},
+    SettingsText { field: polar_station_settings::SettingsPromptField },
     /// Restored attempts are informational; launch commands are never persisted.
     ToolSetup { setup_id: String, execution_target_id: String },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum StationPaneContentKindV1 { Unavailable, LgpText, IdeaTree, LocalDiagnostics, RemoteHosts, SettingsText, ToolSetup }
+pub enum StationPaneContentKindV1 { Unavailable, LgpText, IdeaTree, FileBrowser, LocalDiagnostics, RemoteHosts, SettingsPane, SettingsText, ToolSetup }
 impl StationPaneContentV1 {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         match self {
@@ -286,7 +295,11 @@ impl StationPaneContentV1 {
                 validate_stable_identifier(execution_target_id, "setup target identity")?;
             }
             Self::IdeaTree { view_id } => validate_stable_identifier(view_id, "Idea Tree view identity")?,
-            Self::LocalDiagnostics {} | Self::RemoteHosts {} | Self::SettingsText { .. } => {},
+            Self::FileBrowser { location: Some(location) } => {
+                validate_stable_identifier(&location.target_id, "SSH target")?;
+                location.validate_browser().map_err(|_| ProtocolValidationError::InvalidIdentifier("browser directory"))?;
+            }
+            Self::FileBrowser { location: None } | Self::LocalDiagnostics {} | Self::RemoteHosts {} | Self::SettingsPane {} | Self::SettingsText { .. } => {},
         }
         Ok(())
     }
@@ -302,6 +315,13 @@ impl StationPaneContentV1 {
                 for value in [target_id, node_id, owner, thread, actor] { hash_component(hash, value); }
             }
             Self::IdeaTree { view_id } => { hash_component(hash, "idea_tree"); hash_component(hash, view_id); }
+            Self::FileBrowser { location } => {
+                hash_component(hash, "file_browser");
+                if let Some(location) = location {
+                    hash_component(hash, &location.target_id);
+                    hash_component(hash, &location.path);
+                }
+            }
             Self::LocalDiagnostics {} => hash_component(hash, "local_diagnostics"),
             Self::RemoteHosts {} => hash_component(hash, "remote_hosts"),
             Self::ToolSetup { setup_id, execution_target_id } => {
@@ -309,12 +329,10 @@ impl StationPaneContentV1 {
                 hash_component(hash, setup_id);
                 hash_component(hash, execution_target_id);
             }
+            Self::SettingsPane {} => hash_component(hash, "settings_pane"),
             Self::SettingsText { field } => {
                 hash_component(hash, "settings_text");
-                hash_component(hash, match field {
-                    polar_station_settings::VoicePromptField::Cleanup => "cleanup",
-                    polar_station_settings::VoicePromptField::English => "english",
-                });
+                hash_component(hash, field.as_str());
             }
         }
     }
@@ -375,6 +393,8 @@ pub enum ControlCenterIntentV1 {
         working_directory: Option<String>,
         #[serde(default)]
         yolo: bool,
+        #[serde(default, skip_serializing_if = "crate::CodexRunOptionsV1::is_empty")]
+        codex_options: crate::CodexRunOptionsV1,
     },
     /// Owns the original agent identity; only Claude's current CLI fallback
     /// creates a tmux operation plane as part of this action.
@@ -396,6 +416,8 @@ pub enum ControlCenterIntentV1 {
         open_local_cli: bool,
         #[serde(default)]
         open_terminal: bool,
+        #[serde(default, skip_serializing_if = "crate::CodexRunOptionsV1::is_empty")]
+        codex_options: crate::CodexRunOptionsV1,
     },
     CreateSession {
         execution_target_id: String,
@@ -415,6 +437,18 @@ pub enum ControlCenterIntentV1 {
     RestartSession {
         execution_target_id: String,
         tmux_session_id: String,
+    },
+    RestartCodex {
+        execution_target_id: String,
+        tmux_session_id: String,
+        endpoint_id: String,
+        thread_id: String,
+        confirmation_id: String,
+        interrupt: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_confirmation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "crate::CodexRunOptionsV1::is_empty")]
+        options: crate::CodexRunOptionsV1,
     },
     EndAgentSession { owner_host_id: String, endpoint_id: String, thread_id: String, confirmation_id: String },
     RenameAgentSession { owner_host_id: String, endpoint_id: String, thread_id: String, name: String },
@@ -492,13 +526,25 @@ impl ControlCenterIntentV1 {
                 }
                 Ok(())
             }
-            Self::CreateCodexSession { execution_target_id, endpoint_id, name, working_directory, .. } => {
+            Self::CreateCodexSession { execution_target_id, endpoint_id, name, working_directory, codex_options, .. } => {
+                codex_options.validate().map_err(|_| ProtocolValidationError::InvalidControlCenterCommand)?;
+                if codex_options.fork { return Err(ProtocolValidationError::InvalidControlCenterCommand); }
                 validate_stable_identifier(execution_target_id, "execution target ID")?;
                 validate_stable_identifier(endpoint_id, "Codex endpoint")?;
                 validate_display_label(name, "tmux session name")?;
                 validate_optional_session_input(working_directory, "working directory", 4096)
             }
-            Self::CreateAgentSession { execution_target_id, provider, mode, name, working_directory, endpoint_id, session_id, session_ids, yolo, open_local_cli, .. } => {
+            Self::CreateAgentSession { execution_target_id, provider, mode, name, working_directory, endpoint_id, session_id, session_ids, yolo, open_local_cli, codex_options, .. } => {
+                codex_options.validate().map_err(|_| ProtocolValidationError::InvalidControlCenterCommand)?;
+                if *provider != AgentProviderV1::Codex && !codex_options.is_empty() {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                if codex_options.fork && (*mode != AgentStartModeV1::Resume || session_ids.len() > 1) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                if session_ids.len() > 1 && (codex_options.model.is_some() || codex_options.reasoning_effort.is_some()) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
                 if !session_ids.is_empty() {
                     if session_ids.len() > 9 || *provider != AgentProviderV1::Codex || *mode != AgentStartModeV1::Resume { return Err(ProtocolValidationError::InvalidControlCenterCommand); }
                     let mut unique = std::collections::BTreeSet::new();
@@ -545,7 +591,7 @@ impl ControlCenterIntentV1 {
             Self::EndAgentSession { owner_host_id, endpoint_id, thread_id, confirmation_id } => {
                 validate_stable_identifier(owner_host_id, "owner Host")?;
                 validate_stable_identifier(confirmation_id, "confirmation")?;
-                crate::CodexCommandV1::OpenThread { endpoint_id:endpoint_id.clone(), thread_id:thread_id.clone(), yolo:false }.validate()
+                crate::CodexCommandV1::OpenThread { endpoint_id:endpoint_id.clone(), thread_id:thread_id.clone(), yolo:false, options:Default::default() }.validate()
             }
             Self::RenameAgentSession { owner_host_id, endpoint_id, thread_id, name } => {
                 validate_stable_identifier(owner_host_id, "owner Host ID")?;
@@ -571,6 +617,23 @@ impl ControlCenterIntentV1 {
                 execution_target_id,
                 tmux_session_id,
             } => validate_session_identity(execution_target_id, tmux_session_id),
+            Self::RestartCodex {
+                execution_target_id, tmux_session_id, endpoint_id, thread_id, confirmation_id,
+                server_confirmation_id, options, ..
+            } => {
+                validate_session_identity(execution_target_id, tmux_session_id)?;
+                validate_stable_identifier(confirmation_id, "confirmation ID")?;
+                if let Some(id) = server_confirmation_id {
+                    validate_stable_identifier(id, "server confirmation ID")?;
+                }
+                if options.fork || options.model_provider.is_some() {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                crate::CodexCommandV1::OpenThread {
+                    endpoint_id: endpoint_id.clone(), thread_id: thread_id.clone(),
+                    yolo: false, options: options.clone(),
+                }.validate()
+            }
             Self::AcknowledgeSessionSummary {
                 execution_target_id,
                 tmux_session_id,
@@ -601,14 +664,8 @@ fn validate_session_identity(target: &str, session: &str) -> Result<(), Protocol
 /// The native clients edit and submit this value as part of the target record;
 /// they must not reconstruct it from a separate local configuration file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SshRouteProfileV1 {
-    pub lan_address: String,
-    pub lan_port: u16,
-    pub wan_host: String,
-    pub wan_port: u16,
-    pub doh_providers: Vec<String>,
-}
+#[serde(transparent)]
+pub struct SshRouteProfileV1(pub polar_ssh::SshRouteProfile);
 
 fn deserialize_present_optional_route_profile<'de, D>(
     deserializer: D,
@@ -620,37 +677,20 @@ where
 }
 
 impl SshRouteProfileV1 {
-    pub fn validate(&self) -> Result<(), ProtocolValidationError> {
-        if self.lan_address.parse::<Ipv4Addr>().is_err()
-            || self.lan_port == 0
-            || !valid_route_host(&self.wan_host)
-            || self.wan_port == 0
-            || self.doh_providers.is_empty()
-            || self.doh_providers.len() > 2
-            || self
-                .doh_providers
-                .iter()
-                .any(|provider| !matches!(provider.as_str(), "google" | "cloudflare"))
-            || self.doh_providers.windows(2).any(|pair| pair[0] == pair[1])
-        {
-            return Err(ProtocolValidationError::InvalidControlCenterCommand);
-        }
-        Ok(())
+    pub fn is_list(&self)->bool {matches!(self.0, polar_ssh::SshRouteProfile::Addresses{..})}
+    /// Identifies the first invalid editable field in display order.
+    pub fn field_problem(&self) -> Option<(&'static str, &'static str)> {
+        self.0.field_problem()
     }
-}
-
-fn valid_route_host(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 253
-        && value.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
+    pub fn connection_problem(&self, destination: &str) -> Option<(&'static str, &'static str)> {
+        self.0.connection_problem(destination)
+    }
+    pub fn validate(&self) -> Result<(), ProtocolValidationError> {
+        match self.field_problem() {
+            Some(_) => Err(ProtocolValidationError::InvalidControlCenterCommand),
+            None => Ok(()),
+        }
+    }
 }
 
 fn validate_optional_session_input(
@@ -676,6 +716,75 @@ pub struct ControlCenterResponseEnvelopeV1 {
 }
 
 impl ControlCenterResponseEnvelopeV1 {
+    pub fn adapt_ssh_onboarding(&mut self, supported: bool) {
+        if supported { return; }
+        match &mut self.result {
+            ControlCenterResultV1::Projection { projection }
+            | ControlCenterResultV1::SessionCreated { projection, .. }
+            | ControlCenterResultV1::SessionBatchCreated { projection, .. }
+            | ControlCenterResultV1::IntentAccepted { projection }
+            | ControlCenterResultV1::Error { projection: Some(projection), .. } => {
+                projection.connections.named_hosts = None;
+                projection.connections.previous_ssh_keys.clear();
+                for status in &mut projection.connections.machine_statuses { status.waiting_for_key = false; }
+                for machine in &mut projection.connections.machines { machine.identity = None; }
+            }
+            ControlCenterResultV1::HostTransfer { result: crate::HostTransferResponseV1::Exported { bundle } | crate::HostTransferResponseV1::ContentExported { bundle, .. } }
+                if bundle.hosts.iter().any(|h| matches!(h.connection, crate::PortableHostConnectionV1::Named | crate::PortableHostConnectionV1::Ssh { identity:Some(_), .. })) => {
+                    self.result = ControlCenterResultV1::Error { error: ControlCenterErrorV1 { resume:None, code:"ssh_onboarding_upgrade_required".into(), message:"Update Polar Station to export this host configuration.".into() }, projection:None };
+                }
+            _ => {}
+        }
+    }
+
+    /// Old clients can still use the host and its panes. They cannot flatten a
+    /// saved address list via the old two-address form or export a partial bundle.
+    pub fn adapt_ssh_address_lists(&mut self, supported: bool) {
+        if supported {
+            return;
+        }
+        let projection = match &mut self.result {
+            ControlCenterResultV1::Projection { projection }
+            | ControlCenterResultV1::SessionCreated { projection, .. }
+            | ControlCenterResultV1::SessionBatchCreated { projection, .. }
+            | ControlCenterResultV1::IntentAccepted { projection }
+            | ControlCenterResultV1::Error { projection: Some(projection), .. } => projection,
+            ControlCenterResultV1::HostTransfer { result:crate::HostTransferResponseV1::Exported {bundle} | crate::HostTransferResponseV1::ContentExported {bundle,..} }
+                if bundle.hosts.iter().any(|host| matches!(&host.connection,crate::PortableHostConnectionV1::Ssh {route_profile:Some(p),..} if p.is_list())) => {
+                self.result=ControlCenterResultV1::Error { error:ControlCenterErrorV1 {resume:None,code:"ssh_addresses_upgrade_required".into(),message:"Update Polar Station to export a host with multiple SSH addresses.".into()},projection:None };
+                return
+            }
+            _ => return,
+        };
+        projection.connections.ssh_address_lists = false;
+        for machine in &mut projection.connections.machines {
+            if machine
+                .route_profile
+                .as_ref()
+                .is_some_and(SshRouteProfileV1::is_list)
+            {
+                machine.route_profile = None;
+                if let Some(row) = projection
+                    .connections
+                    .machine_statuses
+                    .iter_mut()
+                    .find(|r| r.id == machine.id)
+                {
+                    row.connection.accessibility_label =
+                        "Update Polar Station to manage this host’s SSH addresses.".into();
+                }
+            }
+        }
+        let editor = &mut projection.header.ssh_target_editor;
+        if editor
+            .route_profile
+            .as_ref()
+            .is_some_and(SshRouteProfileV1::is_list)
+        {
+            editor.route_profile = None;
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         if self.protocol_version != PROTOCOL_VERSION {
             return Err(ProtocolValidationError::UnsupportedProtocolVersion(
@@ -764,8 +873,12 @@ impl ControlCenterErrorV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlCenterProjectionV1 {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_aliases: Vec<SessionTerminalAliasV1>,
     #[serde(default)]
     pub target_tools_inspection: bool,
+    /// At least one available target can have changes not covered by native events.
+    pub check_session_structure: bool,
     #[serde(default)]
     pub agent_sessions: Vec<AgentSessionCatalogRowV1>,
     pub schema_version: u16,
@@ -818,8 +931,14 @@ pub struct AgentSessionResumeV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSessionCatalogRowV1 {
+    /// Observed running presentations eligible for direct Columbus focus.
+    /// `terminals` below also includes saved associations awaiting recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live_terminals: Vec<SessionIdentityV1>,
     #[serde(default)]
     pub terminals: Vec<SessionIdentityV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminal_aliases: Vec<SessionTerminalAliasV1>,
     #[serde(default)]
     pub metadata: crate::CodexThreadMetadataV1,
     pub execution_target_id: String,
@@ -829,6 +948,12 @@ pub struct AgentSessionCatalogRowV1 {
     pub display_name: String,
     pub status: String,
     pub loaded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTerminalAliasV1 {
+    pub session: SessionIdentityV1,
+    pub runtime_tmux_session_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1136,11 +1261,16 @@ impl SessionReplacementV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionRowProjectionV1 {
+    /// Present only while explicit admission of a live terminal is required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration: Option<SessionReplacementV1>,
     pub identity: SessionIdentityV1,
     #[serde(default)]
     pub session_kind: SessionKindV1,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_restart_codex: bool,
     pub display_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail_label: Option<String>,
@@ -1168,6 +1298,7 @@ pub struct SessionRowProjectionV1 {
 pub enum SessionKindV1 {
     #[default]
     Terminal,
+    Command,
     CodexPlane,
     ClaudePlane,
 }
@@ -1201,6 +1332,13 @@ pub enum ControlSessionSectionV1 {
 impl SessionRowProjectionV1 {
     fn validate(&self) -> Result<(), ProtocolValidationError> {
         self.identity.validate()?;
+        if let Some(registration) = &self.registration {
+            registration.validate()?;
+            if registration.execution_target_id != self.identity.execution_target_id ||
+                registration.tmux_session_id != self.identity.tmux_session_id {
+                return Err(ProtocolValidationError::InvalidControlCenterCommand);
+            }
+        }
         validate_display_label(&self.display_name, "tmux session display name")?;
         if let Some(detail_label) = &self.detail_label {
             validate_display_label(detail_label, "tmux session detail label")?;
@@ -1275,6 +1413,8 @@ pub enum SessionAttentionSourceV1 {
     PaneTitle,
     AgentHook,
     AiClassification,
+    /// OSC 7501 display hint, never an authorization or notification.
+    ProgramStatus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

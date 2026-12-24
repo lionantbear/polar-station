@@ -38,6 +38,21 @@ pub struct PcmTranscriptionJob {
     audio: Option<(Zeroizing<Vec<u8>>, VoiceOpusRecording)>,
     stream: Option<String>,
 }
+/// A constant full-scale rail is a capture defect. Quiet or briefly clipped speech is valid.
+fn stuck_input(pcm: &[u8]) -> bool {
+    let count = pcm.len() / 2;
+    if count < 16_000 { return false; }
+    let (mut low, mut high) = (0usize, 0usize);
+    for sample in pcm.as_chunks::<2>().0 {
+        match i16::from_le_bytes(*sample) {
+            i16::MIN => low += 1,
+            i16::MAX => high += 1,
+            _ => {}
+        }
+    }
+    count - low.max(high) <= count / 1000
+}
+
 impl PcmTranscriptionJob {
     pub async fn wait(mut self) -> Result<VoiceTranscribeResult, VoiceError> {
         if let Some(stream) = self.stream.clone() {
@@ -50,6 +65,7 @@ impl PcmTranscriptionJob {
             return result.map(|r| VoiceTranscribeResult { text: r.text });
         }
         let (mut pcm, opus) = self.audio.take().ok_or(VoiceError::InvalidAudio)?;
+        if stuck_input(&pcm) { return Err(VoiceError::InputSignalStuck); }
         let padded = pcm.len().max(crate::MINIMUM_AUDIO_BYTES);
         pcm.resize(padded, 0);
         self.runtime
@@ -295,3 +311,5 @@ impl PcmTranscriptionSession {
         Ok(())
     }
 }
+
+

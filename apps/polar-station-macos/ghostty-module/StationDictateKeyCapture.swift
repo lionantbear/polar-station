@@ -6,13 +6,6 @@ final class StationDictateKeyCapture {
     private var held = false
     private var globeHeld = false
     func reset() { held = false; globeHeld = false }
-    /// A missing setting uses an OS-dependent default; it is not proof that
-    /// the Globe short-tap action has been disabled. Never write this domain.
-    static var systemGlobeActionDisabled: Bool {
-        _ = CFPreferencesAppSynchronize("com.apple.HIToolbox" as CFString)
-        return (CFPreferencesCopyAppValue("AppleFnUsageType" as CFString,
-            "com.apple.HIToolbox" as CFString) as? NSNumber)?.intValue == 0
-    }
     func handle(_ event: NSEvent, binding text: String, emit: (UInt32) -> Void) -> Bool {
         let binding = Self.binding(text) ?? (63, NSEvent.ModifierFlags.function)
         let modifiers = event.modifierFlags.intersection([.control, .option, .shift, .command, .function])

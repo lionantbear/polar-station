@@ -7,6 +7,9 @@ public enum ControlCenterTab: Equatable, Sendable {
 
 public enum ControlCenterPresentationAction: Equatable, Sendable {
     case selectTab(ControlCenterTab)
+    case pressLayout
+    case showCompactLayout
+    case expandLayout
     case toggleSessions
     case resize(width: CGFloat, commit: Bool)
 }
@@ -14,6 +17,7 @@ public enum ControlCenterPresentationAction: Equatable, Sendable {
 /// Native geometry only; the existing page owners retain their content/drafts.
 public struct ControlCenterBodyPresentation: Equatable, Sendable {
     public fileprivate(set) var selectedTab: ControlCenterTab
+    public fileprivate(set) var focusedInboxMessageID: String?
     public fileprivate(set) var sessionsVisible: Bool
     public fileprivate(set) var mapWidth: CGFloat
 
@@ -24,11 +28,12 @@ public struct ControlCenterBodyPresentation: Equatable, Sendable {
         self.mapWidth = ControlCenterWidthPolicy.clampMapWidth(mapWidth)
     }
     public var layoutMapVisible: Bool { selectedTab == .layout }
+    public var isCompactLayout: Bool { selectedTab == .layout && !sessionsVisible }
     public var inboxVisible: Bool { selectedTab == .inbox }
-    public var dividerVisible: Bool { selectedTab == .layout && sessionsVisible }
+    public var dividerVisible: Bool { false }
     public var preferredWidth: CGFloat {
         ControlCenterWidthPolicy.controllerWidth(tab: selectedTab, mapWidth: mapWidth,
-            sessionsVisible: sessionsVisible)
+            sessionsVisible: false)
     }
 }
 
@@ -63,6 +68,11 @@ public final class ControlCenterPresentationState: ObservableObject {
         }
     }
 
+    public func focusInboxMessage(_ messageID: String) {
+        guard body.inboxVisible, !messageID.isEmpty else { return }
+        body.focusedInboxMessageID = messageID
+    }
+
     @discardableResult
     public func send(_ action: ControlCenterPresentationAction,
                      availableWidth: CGFloat = .greatestFiniteMagnitude) -> Bool {
@@ -70,7 +80,18 @@ public final class ControlCenterPresentationState: ObservableObject {
         switch action {
         case let .selectTab(tab):
             next.selectedTab = tab
+            if tab != .layout { next.sessionsVisible = false }
+        case .pressLayout:
+            next.sessionsVisible = next.selectedTab == .layout && !next.sessionsVisible
+            next.selectedTab = .layout
+        case .showCompactLayout:
+            next.selectedTab = .layout
+            next.sessionsVisible = false
+        case .expandLayout:
+            next.selectedTab = .layout
+            next.sessionsVisible = true
         case .toggleSessions:
+            next.selectedTab = .layout
             next.sessionsVisible.toggle()
         case let .resize(width, _):
             let requested = min(width, availableWidth - 321)
@@ -78,11 +99,15 @@ public final class ControlCenterPresentationState: ObservableObject {
                     ? ControlCenterWidthPolicy.sessionsWidth + ControlCenterWidthPolicy.dividerWidth : 0
             next.mapWidth = ControlCenterWidthPolicy.clampMapWidth(requested - extra)
         }
-        guard next.preferredWidth + 321 <= availableWidth else { return false }
+        guard action == .showCompactLayout || next.preferredWidth + 321 <= availableWidth else { return false }
         switch action {
-        case .selectTab: restoredTab = true
-        case let .resize(_, commit): resizing = !commit
-        case .toggleSessions: break
+        case .selectTab, .pressLayout, .showCompactLayout, .expandLayout:
+            restoredTab = true
+            next.focusedInboxMessageID = nil
+        case let .resize(_, commit):
+            resizing = !commit
+        case .toggleSessions:
+            next.focusedInboxMessageID = nil
         }
         body = next
         return true

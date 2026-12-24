@@ -1,10 +1,11 @@
 //! Execute terminal input effects through the existing authenticated Session client.
 //! Scheduling belongs to DesktopClient; this adapter owns no queue or UI state.
-use crate::session_client::{Request, SessionClient};
+use crate::session_client::SessionClient;
+use polar_station_session::InputRequest as Request;
 use polar_station_session::SessionBackend;
 use std::path::PathBuf;
 
-pub use polar_station_session::SessionJob as DesktopSessionRequest;
+pub use polar_station_session::InputJob as DesktopSessionRequest;
 
 pub async fn execute(
     job: DesktopSessionRequest,
@@ -13,8 +14,10 @@ pub async fn execute(
     let client = SessionClient::new(socket_path, crate::local_ipc::effective_uid(), None);
     let result: anyhow::Result<serde_json::Value> = async {
         match job.request {
-            Request::Show { principal, input } => Ok(serde_json::to_value(client.show(&principal, input).await?)?),
-            Request::List { input } => Ok(serde_json::to_value(client.list(input).await?)?),
+            Request::ResolveInput { input } => {
+                input.validate_desktop()?;
+                Ok(serde_json::to_value(client.resolve_input(input).await?)?)
+            }
             Request::Send { principal, input } => {
                 Ok(serde_json::to_value(client.send(&principal, input).await?)?)
             }

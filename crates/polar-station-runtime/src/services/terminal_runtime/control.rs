@@ -29,11 +29,28 @@ pub struct TerminalControl {
     pub deadline: Option<tokio::time::Instant>,
     eligible: bool,
     claim_needed: bool,
+    recovery_used: bool,
     eligibility_uncertain: bool,
     passive_epoch: Arc<AtomicU64>,
 }
 
 impl TerminalControl {
+    // Mobile and desktop must both carry the registry epoch into guarded
+    // SSH viewport commands. The instance belongs to the trusted bridge.
+    pub(super) async fn select_intent(
+        &mut self,
+        registry: &TerminalConsumerRegistry,
+        consumer: &str,
+        generation: u64,
+        intent: TerminalControlIntentV1,
+    ) -> bool {
+        let Some(epoch) = registry.select(
+            &intent.native_instance_id, intent.sequence, consumer, generation, intent.focused,
+        ).await else { return false };
+        self.epoch = Some(epoch);
+        self.accept(intent)
+    }
+
     pub fn accept(&mut self, intent: TerminalControlIntentV1) -> bool {
         if self.intent.as_ref().is_some_and(|old| {
             old.native_instance_id == intent.native_instance_id
@@ -47,6 +64,7 @@ impl TerminalControl {
             old.native_instance_id != intent.native_instance_id || old.sequence != intent.sequence
         });
         if selection {
+            self.recovery_used = false;
             self.passive_epoch.fetch_add(1, Ordering::AcqRel);
         }
         if selection || !intent.focused {
@@ -101,6 +119,7 @@ impl TerminalControl {
         self.deadline = None;
         self.events = None;
         self.eligible = false;
+        self.recovery_used = false;
         self.claim_needed = self.intent.as_ref().is_some_and(|intent| intent.focused);
         self.status.phase = Phase::Deferred;
         self.status.geometry = None;
@@ -151,6 +170,7 @@ impl TerminalControl {
             .control_sequence
             .store(self.status.sequence, Ordering::Release);
         if changed && self.eligible && self.pending.is_none() {
+            self.recovery_used = false;
             self.status.phase = Phase::Applied;
             self.deadline = Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
         }
@@ -200,10 +220,9 @@ impl TerminalControl {
                     self.observed();
                 }
             }
-            Err(_) => {
-                self.status.phase = Phase::Failed;
-                self.deadline = None;
-                tracing::info!(target: "polar_station_operation", component="Host", consumer_id=self.trace_consumer_id.as_str(), operation_id=format!("{}-{}", self.trace_consumer_id, self.status.sequence), event="terminal_control_failed", sequence=self.status.sequence);
+            Err(error) => {
+                tracing::info!(target: "polar_station_operation", component="Host", consumer_id=self.trace_consumer_id.as_str(), operation_id=format!("{}-{}", self.trace_consumer_id, self.status.sequence), event="terminal_control_failed", sequence=self.status.sequence, reason=%error);
+                self.failed();
             }
         }
     }
@@ -250,10 +269,41 @@ impl TerminalControl {
         self.status != before
     }
 
-    pub fn timed_out(&mut self) {
+    // Only an active mobile takeover gets one corrective claim after a
+    // previously confirmed window drifts. Never loop against another client.
+    pub(super) fn reclaim_mobile_viewport(&mut self) -> bool {
+        if self.status.phase != Phase::Applied || self.recovery_used
+            || self.deadline.is_some() || self.pending.is_some()
+            || !self.epoch.as_ref().is_some_and(|epoch| epoch.is_current())
+            || !self.intent.as_ref().is_some_and(|intent| intent.focused)
+        {
+            return false;
+        }
+        self.claim_needed = true;
+        self.recovery_used = true;
+        true
+    }
+
+    // Reuse the attachment loop. One retry per foreground handoff.
+    fn failed(&mut self) {
         self.pending = None;
         self.deadline = None;
-        self.status.phase = Phase::Failed;
+        if self.epoch.as_ref().is_some_and(|epoch| !epoch.is_current()) {
+            self.blur();
+            return;
+        }
+        self.claim_needed = !self.recovery_used
+            && self.intent.as_ref().is_some_and(|intent| intent.focused);
+        self.recovery_used = true;
+        self.status.phase = if self.claim_needed { Phase::Deferred } else { Phase::Failed };
+    }
+
+    pub fn retry_pending(&self) -> bool {
+        self.claim_needed && self.recovery_used
+    }
+
+    pub fn timed_out(&mut self) {
+        self.failed();
         tracing::info!(target: "polar_station_operation", component="Host", consumer_id=self.trace_consumer_id.as_str(), operation_id=format!("{}-{}", self.trace_consumer_id, self.status.sequence), event="terminal_control_observation_timeout", sequence=self.status.sequence);
     }
     pub fn retry_on_activity(&mut self) {
@@ -268,6 +318,16 @@ impl TerminalControl {
         self.status.phase = Phase::Observed;
         tracing::info!(target: "polar_station_operation", component="Host", consumer_id=self.trace_consumer_id.as_str(), operation_id=format!("{}-{}", self.trace_consumer_id, self.status.sequence), event="terminal_control_observed", sequence=self.status.sequence);
     }
+}
+
+async fn viewport_client(fallback: TmuxClient, provider: SizeClientProvider) -> Result<TmuxClient> {
+    let Some((target, ssh, generation)) = provider else {
+        return Ok(fallback);
+    };
+    let client = target.wait_for_control_client(generation.as_ref())
+        .instrument(tracing::info_span!(target: "polar_station_operation", "terminal_control_channel_wait", component="Host")).await?;
+    anyhow::ensure!(generation == ssh.transport_generation(target.id()).await, "terminal transport changed");
+    Ok(client)
 }
 
 fn claim(
@@ -292,12 +352,7 @@ fn claim(
                     identity.changed().await.context("terminal identity closed")?;
                 }
             }.instrument(tracing::info_span!(target: "polar_station_operation", "terminal_control_identity_wait", component="Host")).await?;
-            let client = if let Some((target, ssh, generation)) = provider {
-                let client = target.wait_for_control_client(generation.as_ref())
-                    .instrument(tracing::info_span!(target: "polar_station_operation", "terminal_control_channel_wait", component="Host")).await?;
-                anyhow::ensure!(generation == ssh.transport_generation(target.id()).await, "terminal transport changed");
-                client
-            } else { fallback };
+            let client = viewport_client(fallback, provider).await?;
             let events = client.terminal_control_events();
             let geometry = client.claim_terminal_size_guarded(&receipt, &session, enable, epoch, binding.as_ref()).await?;
             Ok::<_, anyhow::Error>(Applied::Foreground { geometry, events })
@@ -330,17 +385,7 @@ fn release(
                         .await
                         .context("terminal identity closed")?;
                 };
-                let client = if let Some((target, ssh, generation)) = provider {
-                    let client = target.wait_for_control_client(generation.as_ref()).await?;
-                    anyhow::ensure!(
-                        generation == ssh.transport_generation(target.id()).await,
-                        "terminal transport changed"
-                    );
-                    client
-                } else {
-                    fallback
-                };
-                client
+                viewport_client(fallback, provider).await?
                     .release_terminal_size_guarded(&receipt, &session, epoch, binding.as_ref())
                     .await?;
                 Ok(Applied::Passive)

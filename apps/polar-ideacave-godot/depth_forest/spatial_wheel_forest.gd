@@ -63,7 +63,7 @@ var studio_fill: OmniLight3D
 var _world_ready:=false
 var visible_nodes: Dictionary={}
 var reading_keys: Array=[]
-var cached_source_layouts: Dictionary={}
+var source_node_ids: Dictionary={}
 var reading_rect:=Rect2()
 var star_atlas
 var source_reading_keys: Dictionary={}
@@ -169,7 +169,7 @@ func set_forest(model, sources: Array) -> void:
 	_clear_ports()
 	input_model=model;source_order=sources.duplicate();_clear_nodes(keep_attached)
 	plaques_3d.clear();source_plaques.clear();source_offsets.clear();source_bounds.clear();source_by_node.clear()
-	visible_nodes.clear();reading_keys.clear();cached_source_layouts.clear();source_reading_keys.clear();_route_cache.clear();_bridge_curves.clear();detail_route_layouts.clear();cross_segments.clear();cross_parts.clear();cross_segment_alpha.clear();_cross_alpha.clear()
+	visible_nodes.clear();reading_keys.clear();source_node_ids.clear();source_reading_keys.clear();_route_cache={};_bridge_curves.clear();detail_route_layouts.clear();cross_segments.clear();cross_parts.clear();cross_segment_alpha.clear();_cross_alpha.clear()
 	# Reuse the existing definition projection for unresolved endpoints. Local
 	# file loading deliberately does not insert these into the domain records.
 	last_build_timing["retire_ms"]=(Time.get_ticks_usec()-phase)/1000.0;phase=Time.get_ticks_usec()
@@ -180,6 +180,7 @@ func set_forest(model, sources: Array) -> void:
 	if not prepared.last_route_error.is_empty():last_route_error=prepared.last_route_error;push_error(last_route_error);return
 	for field in Geometry.FIELDS:
 		if field!="geometry_leases":set(field,prepared.get(field).duplicate(true))
+	_route_cache=prepared._route_cache
 	full_relations=prepared.full_relations;projected_node_count=prepared.projected_node_count
 	reading_keys=prepared.reading_keys.duplicate()
 	if not geometry_leases.has(prepared.get_instance_id()):route_build_count+=prepared.route_build_count
@@ -192,19 +193,18 @@ func set_forest(model, sources: Array) -> void:
 		_make_card(str(id),records[id]);visible_nodes[id]=true
 	_sync_reference_cards()
 	for source in sources:
-		var root:=str(source.id);var group:Dictionary=cached_source_layouts[root]
+		var root:=str(source.id)
 		var complete_bounds:Rect2=source_full_bounds[root]
 		var marker:=Label3D.new();marker.font=ThemeDB.fallback_font;marker.font_size=48;marker.fixed_size=true
-		marker.text=str(source.title).replace("\n"," ")+"  /  "+str(group.ids.size())+" nodes"
+		marker.text=str(source.title).replace("\n"," ")+"  /  "+str(source_node_ids[root].size())+" nodes"
 		marker.position=source_offsets[root]+_world_point(Vector2(complete_bounds.get_center().x,complete_bounds.position.y-120),0)
 		marker.modulate=source.accent;marker.outline_size=0;marker.no_depth_test=true;marker.render_priority=3;marker.billboard=BaseMaterial3D.BILLBOARD_ENABLED
 		world.add_child(marker);source_labels[root]=marker
 	last_build_timing["nodes_ms"]=(Time.get_ticks_usec()-phase)/1000.0;phase=Time.get_ticks_usec()
-	for ordinal in full_relations.size():
-		var relation: Dictionary=full_relations[ordinal];var a:=str(relation.from);var b:=str(relation.to)
+	for relation:Dictionary in full_relations:
+		var a:=str(relation.from);var b:=str(relation.to)
 		if not points.has(a) or not points.has(b):continue
 		var key:=_slot_key(relation)
-		if not _route_cache.has(key):_route_cache[key]=_relation_path(a,b,ordinal)
 		var path: PackedVector3Array=_route_cache[key]
 		var edge:Dictionary={"from":a,"to":b,"points":path,"kind":"tree" if bool(relation.composition) or bool(relation.get("display_reference",false)) else "semantic","relations":[relation]}
 		if source_by_node.get(a)!=source_by_node.get(b):
@@ -213,7 +213,7 @@ func set_forest(model, sources: Array) -> void:
 		edge_paths.append(edge)
 	last_build_timing["routes_ms"]=(Time.get_ticks_usec()-phase)/1000.0;phase=Time.get_ticks_usec()
 	for i in sources.size():
-		var root:=str(sources[i].id);var card=PlaqueMesh.new();card.dimensions=Vector2(2.1,.82);card.continuous_context_materials=true
+		var root:=str(sources[i].id);var card=PlaqueMesh.new();card.dimensions=PlaqueMesh.SOURCE_SIZE;card.continuous_context_materials=true
 		card.title=str(sources[i].title);card.glyph_kind=int(sources[i].glyph);card.accent=sources[i].accent
 		world.add_child(card);_track_card(card);source_plaques[root]=card
 		card.title_label.pixel_size=.0041
@@ -336,7 +336,7 @@ func _sync_reference_cards()->void:
 	for key in plaques_3d.keys():
 		if record_for(str(key)).has("group_reference"):
 			plaques_3d[key].free();plaques_3d.erase(key);labels.erase(key);meshes.erase(key);visible_nodes.erase(key)
-	for id in cached_source_layouts[group].ids:
+	for id in source_node_ids[group]:
 		if record_for(str(id)).has("group_reference"):
 			_make_card(str(id),records[id]);visible_nodes[id]=true
 	_edge_dirty=true;_label_dirty=true
@@ -400,42 +400,6 @@ func _track_card(card)->void:
 			viewport_3d.render_target_update_mode=SubViewport.UPDATE_ONCE)
 		card.tree_exiting.connect(func():_animated_cards.erase(id))
 	if card.animating():_animated_cards[id]=true
-
-func _port(id: String,relation: Dictionary,outgoing: bool,side: float) -> Vector3:
-	if detail_active and id==get_parent().detail_sheet.focus_id:
-		return get_parent().detail_sheet.reader_port(relation,outgoing)
-	var slots: Array=out_slots.get(id,[]) if outgoing else in_slots.get(id,[])
-	var index:=slots.find(_slot_key(relation))
-	var y: float=((float(index)+1)/float(slots.size()+1)-.5)*bounds[id].y*.70
-	var half: Vector2=bounds[id]*.5
-	var x:=side*(half.x-minf(half.y*.4,.16)*absf(y)/half.y)
-	return plaques_3d[id].skin.to_global(Vector3(x,y,PlaqueMesh.FRONT_Z+.012))
-
-func _relation_path(a: String,b: String,ordinal: int) -> PackedVector3Array:
-	route_build_count+=1
-	var relation: Dictionary=full_relations[ordinal] if ordinal<full_relations.size() else {}
-	if relation.is_empty():return PackedVector3Array([points[a],points[b]])
-	var side:=1.0 if points[b].x>=points[a].x else -1.0
-	var start:=_port(a,relation,true,side);var end:=_port(b,relation,false,-side)
-	if detail_active:
-		var detour: PackedVector3Array=get_parent().detail_sheet.avoid_reader(start,end)
-		if not detour.is_empty():return detour
-	if source_by_node.get(a)!=source_by_node.get(b):
-		var bridge:=SpaceBridge.build(start,end,side,minf(bounds[a].x,bounds[b].x))
-		bridge.get_baked_length() # Godot caches camera-travel samples once here.
-		_bridge_curves[_slot_key(relation)]=bridge
-		return bridge.tessellate(5,2.0)
-	var offset:=1.2+float(ordinal%7)*.12
-	var clearance:=-1.0 if source_by_node.get(a)!=source_by_node.get(b) else .7
-	# The former four control points were drawn as three straight segments,
-	# producing the conspicuous angular spikes. Godot bakes the actual cubic
-	# while preserving ports, direction and distinct original slot lanes.
-	var curve:=Curve3D.new();curve.bake_interval=.25
-	var handle:=minf(2.0,maxf(.02,absf(end.x-start.x)*.45)) if detail_active else 2.0
-	if detail_active:offset=0;clearance=0
-	curve.add_point(start,Vector3.ZERO,Vector3(side*handle,offset,clearance))
-	curve.add_point(end,Vector3(-side*handle,offset,clearance),Vector3.ZERO)
-	return curve.get_baked_points()
 
 func bridge_between(a:String,b:String)->Dictionary:
 	for edge in edge_paths:
@@ -910,7 +874,7 @@ func visual_level(id: String) -> Array:
 	var positions: Dictionary=get_parent().detail_sheet.base_points if detail_active else points
 	var result: Array=[]
 	if source.is_empty() or not points.has(id):return result
-	for candidate in cached_source_layouts[source].ids:
+	for candidate in source_node_ids[source]:
 		if absf(positions[candidate].x-positions[id].x)<.05:result.append(candidate)
 	result.sort_custom(func(a,b):
 		return positions[a].y>positions[b].y if not is_equal_approx(positions[a].y,positions[b].y) else str(a)<str(b))

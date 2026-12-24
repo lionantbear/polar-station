@@ -40,11 +40,16 @@ static func node_size(title: String) -> Vector2:
 	return Vector2(width, height)
 
 
-static func build(model, roots: Array, expanded: Dictionary, budget: int = 240,
-		arrangement: String = "balanced", priority_occurrence: String = "") -> Dictionary:
-	var result := _collect(model, roots, expanded, budget, priority_occurrence)
+## Depth Forest consumes the navigation occurrences, then computes its own group geometry.
+static func occurrences(model, roots: Array, expanded: Dictionary, budget: int, priority: String) -> Dictionary:
+	var result := _collect(model, roots, expanded, budget, priority)
 	result["routes"] = []
 	result["bounds"] = Rect2()
+	return result
+
+static func build(model, roots: Array, expanded: Dictionary, budget: int = 240,
+		arrangement: String = "balanced", priority_occurrence: String = "") -> Dictionary:
+	var result := occurrences(model, roots, expanded, budget, priority_occurrence)
 	result["backend"] = "graphviz-routed"
 	result["semantic_error"] = ""
 	if not str(result.error).is_empty() or result.items.is_empty():

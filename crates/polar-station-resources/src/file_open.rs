@@ -2,8 +2,8 @@
 //! Resource execution and OS opening are separate operations with typed results.
 use crate::{
     FileAccess, FileAccessPlan, FileOpenContext, FileOpenFailure, FileOpenResolution,
-    FileOpenStage, FileReference, FileReferenceInput, OpenStrategy, ResolvedFile,
-    ResolvedFileSource, ResourceId,
+    FileOpenStage, FileOpenStep, FileReference, FileReferenceInput, OpenStrategy, PathFlavor,
+    ResolvedFile, ResolvedFileSource, ResourceId, TextRange, file_open_diagnostics,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,6 +39,10 @@ pub enum FileOpenInput {
     },
     Retry {
         request_id: String,
+    },
+    EditReference {
+        request_id: String,
+        text: String,
     },
     Failed {
         request_id: String,
@@ -85,6 +89,7 @@ pub enum FileOpenEffect {
         request_id: String,
         access: FileAccess,
     },
+    BrowseRemoteDirectory { location: crate::RemoteFileLocation },
     OpenLocalFile {
         request_id: String,
         path: String,
@@ -97,6 +102,11 @@ pub enum FileOpenEffect {
         code: String,
         message: String,
         can_retry: bool,
+        summary: &'static str,
+        steps: Vec<FileOpenStep>,
+        copy_details: String,
+        edit_text: Option<String>,
+        edit_range: Option<TextRange>,
     },
     ShowProgress {
         request_id: String,
@@ -139,19 +149,27 @@ struct Pending {
     input: FileReferenceInput,
     phase: Phase,
     refresh_pending: Option<String>,
+    original_key: Option<String>,
+    edited: bool,
 }
 #[derive(Default)]
 pub struct FileOpenFlow {
     pending: Option<Pending>,
     rules: &'static [crate::FileTypeRule<'static>],
+    corrections: crate::file_corrections::Corrections,
 }
 impl FileOpenFlow {
     pub fn with_rules(rules: &'static [crate::FileTypeRule<'static>]) -> Self {
         Self {
             pending: None,
             rules,
+            corrections: Default::default(),
         }
     }
+    pub fn with_correction_directory(directory: std::path::PathBuf) -> Self {
+        Self { corrections: crate::file_corrections::Corrections::in_directory(directory), ..Self::default() }
+    }
+
     pub fn is_pending(&self) -> bool {
         self.pending
             .as_ref()
@@ -163,38 +181,74 @@ impl FileOpenFlow {
                 origin: file.source.origin.clone(),
                 paths: vec![file.reference.path.clone()],
                 local_path: None,
+                checked_path: Some(file.reference.path.clone()),
+                additional_checked_paths: Vec::new(),
+                checked_alternate_path: None,
             },
             Phase::Opening { file, local_path } => FileOpenContext {
                 origin: file.source.origin.clone(),
                 paths: vec![file.reference.path.clone()],
                 local_path: Some(local_path.clone()),
+                checked_path: Some(file.reference.path.clone()),
+                additional_checked_paths: Vec::new(),
+                checked_alternate_path: None,
             },
             _ => FileOpenContext {
                 origin: p.origin.clone(),
                 paths: vec![],
                 local_path: None,
+                checked_path: None,
+                additional_checked_paths: Vec::new(),
+                checked_alternate_path: None,
             },
         };
         let failure = failure.with_context(context);
-        let message = failure.display_message();
         p.phase = Phase::Failed;
         vec![
             FileOpenEffect::DismissProgress {
                 request_id: p.request_id.clone(),
             },
-            FileOpenEffect::ShowError {
-                request_id: p.request_id.clone(),
-                stage: failure.stage,
-                code: failure.code,
-                message,
-                can_retry: true,
-            },
+            Self::error(p.request_id.clone(), failure, Some(&p.input)),
         ]
     }
-    fn resolve(p: &mut Pending, request_id: String) -> Vec<FileOpenEffect> {
+    fn error(
+        request_id: String,
+        failure: FileOpenFailure,
+        input: Option<&FileReferenceInput>,
+    ) -> FileOpenEffect {
+        let steps = file_open_diagnostics::steps(input, &failure);
+        FileOpenEffect::ShowError {
+            request_id,
+            summary: file_open_diagnostics::summary(&failure),
+            copy_details: file_open_diagnostics::copy_details(&steps),
+            steps,
+            edit_text: input.map(|value| value.text().to_owned()),
+            edit_range: input.and_then(file_open_diagnostics::edit_range),
+            message: failure.display_message(),
+            can_retry: matches!(input, Some(FileReferenceInput::Recognized { .. })),
+            stage: failure.stage,
+            code: failure.code,
+        }
+    }
+    fn resolve(&self, p: &mut Pending, request_id: String) -> Vec<FileOpenEffect> {
         p.request_id = request_id;
         p.phase = Phase::Resolving;
         p.refresh_pending = None;
+        match crate::recognize_file_capture(p.input.clone(), PathFlavor::Posix) {
+            Ok(input) => p.input = input,
+            Err(failure) => return Self::fail(p, failure),
+        }
+        let mut input = p.input.clone();
+        if !p.edited {
+            p.original_key = crate::file_corrections::case_key(&p.origin, &input);
+        }
+        if let FileReferenceInput::Recognized { trace, correction, correction_scope_requested, .. } = &mut input {
+            *correction_scope_requested = p.edited;
+            *correction = if p.edited { None } else {
+                p.original_key.as_ref().and_then(|key| self.corrections.get(key)).map(Box::new)
+            };
+            *trace = None;
+        }
         vec![
             FileOpenEffect::ShowProgress {
                 request_id: p.request_id.clone(),
@@ -203,7 +257,7 @@ impl FileOpenFlow {
             FileOpenEffect::ResolveOpen {
                 request_id: p.request_id.clone(),
                 origin: p.origin.clone(),
-                input: p.input.clone(),
+                input,
             },
         ]
     }
@@ -250,13 +304,7 @@ impl FileOpenFlow {
                             "The source Session is unavailable.",
                         )
                     });
-                    effects.push(FileOpenEffect::ShowError {
-                        request_id,
-                        stage: failure.stage,
-                        code: failure.code,
-                        message: failure.message,
-                        can_retry: false,
-                    });
+                    effects.push(Self::error(request_id, failure, None));
                     return effects;
                 }
             };
@@ -264,10 +312,12 @@ impl FileOpenFlow {
                 request_id: request_id.clone(),
                 origin,
                 input: parsed,
+                original_key: None,
+                edited: false,
                 phase: Phase::Resolving,
                 refresh_pending: None,
             };
-            effects.extend(Self::resolve(&mut pending, request_id));
+            effects.extend(self.resolve(&mut pending, request_id));
             self.pending = Some(pending);
             return effects;
         }
@@ -287,7 +337,14 @@ impl FileOpenFlow {
             FileOpenInput::Retry { request_id }
                 if p.request_id == request_id && matches!(p.phase, Phase::Failed) =>
             {
-                Self::resolve(&mut p, format!("{request_id}-retry"))
+                self.resolve(&mut p, format!("{request_id}-retry"))
+            }
+            FileOpenInput::EditReference { request_id, text }
+                if p.request_id == request_id && matches!(p.phase, Phase::Failed) =>
+            {
+                p.edited = true;
+                p.input = FileReferenceInput::Selection { text };
+                self.resolve(&mut p, format!("{request_id}-edit"))
             }
             FileOpenInput::Refresh { request_id } => match p.phase.clone() {
                 Phase::Resolving | Phase::Planning { .. } => {
@@ -373,6 +430,9 @@ impl FileOpenFlow {
                 message,
             } if p.request_id == request_id && matches!(p.phase, Phase::Opening { .. }) => {
                 if accepted {
+                    if let (true, Some(key), Phase::Opening { file, .. }) = (p.edited, &p.original_key, &p.phase) {
+                        self.corrections.remember(key, file);
+                    }
                     return vec![FileOpenEffect::DismissProgress { request_id }];
                 }
                 Self::fail(&mut p, FileOpenFailure::new(FileOpenStage::Viewer, "viewer_failed", message.unwrap_or_else(|| "The system application did not accept the file. Check its file association and retry.".into())))
@@ -419,6 +479,12 @@ impl FileOpenFlow {
                         )
                     }
                     FileOpenResolution::Resolved { file, access_plan } => match access_plan {
+                        FileAccessPlan::BrowseRemote { location } => {
+                            return vec![
+                                FileOpenEffect::DismissProgress { request_id },
+                                FileOpenEffect::BrowseRemoteDirectory { location },
+                            ];
+                        }
                         FileAccessPlan::NativeLocal { local_path }
                         | FileAccessPlan::MappedReady { local_path, .. } => {
                             let strategy = crate::select_opener(&file.reference, self.rules);

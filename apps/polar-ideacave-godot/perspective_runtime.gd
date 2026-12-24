@@ -52,12 +52,16 @@ var timing:Dictionary={}
 var last_switch_timing:Dictionary={}
 var _filter_by_perspective:Dictionary={}
 
+static func _property_text(properties:Variant)->String:
+	return JSON.stringify(properties)
+
 func configure_view(value,config_text:String,controller=null)->bool:
 	original=value;shared_navigation=controller
 	graph_data=Graph.build(original)
 	backend=ClassDB.instantiate("PolarIdeaPerspective")
 	if backend==null:_fail("Perspective extension missing");return false
-	var result=JSON.parse_string(backend.configure(config_text,JSON.stringify({"records":original.records,"relations":original.relation_edges,"roots":original.source_roots})))
+	var response=backend.configure_result_page(config_text,original.result_page) if original.result_page!=null else backend.configure_reader(config_text,original.records,original.relation_edges,original.source_roots,_property_text)
+	var result=JSON.parse_string(response)
 	if not result is Dictionary or not bool(result.get("ok",false)):_fail(str(result));return false
 	profiles=JSON.parse_string(backend.perspectives()).filter(func(profile):return bool(profile.get("available",true)))
 	if profiles.is_empty():_fail("No exact perspective root is loaded");return false
@@ -76,7 +80,7 @@ func switch_perspective(index:int)->bool:
 
 
 func change_granularity(level:int)->bool:
-	var bounded:=clampi(level,0,int(projection.max_level))
+	var bounded:=clampi(level,int(projection.get("min_level",0)),int(projection.max_level))
 	return _request_projection(current_perspective,bounded)
 
 
@@ -90,6 +94,17 @@ func _request_projection(index:int,level:int)->bool:
 	var id:String=str(profiles[index].id)
 	var next=JSON.parse_string(backend.projection(id,level))
 	if not next is Dictionary or not bool(next.get("ok",false)):_fail(str(next));return false
+	if next.groups.is_empty():
+		projection=next;current_perspective=index;current_model=null;current_navigation=null
+		if browser!=null:
+			column.remove_child(browser);browser.queue_free();browser=null
+		if map_view!=null:map_view.hide()
+		if status==null:
+			status=Label.new();column.add_child(status)
+		status.text="No matching sessions";status.show()
+		perspective_committed.emit()
+		return true
+	if native_completion and status!=null:status.hide()
 	if browser==null:return _commit_projection(index,next,null,started)
 	var model_key:=id+"/"+str(next.level)
 	if not models.has(model_key):
@@ -182,7 +197,8 @@ func _install_projection(next:Dictionary,id:String,selected:String)->bool:
 		shared_navigation=Navigation.new();shared_navigation.initialize(original)
 	current_navigation=shared_navigation
 	if next.membership.has(selected):current_navigation.select_node(selected)
-	elif not next.membership.has(current_navigation.selected_id):current_navigation.select_node(str(next.root))
+	elif not next.membership.has(current_navigation.selected_id):
+		current_navigation.select_node(str(next.root if next.membership.has(next.root) else next.groups[0].id))
 	if browser==null:
 		browser=Browser.new();browser.set_meta("native_controls",true)
 		browser.perspectives=profiles;browser.perspective_index=current_perspective;browser.projection=projection;browser.full_graph_projection=graph_data
@@ -204,18 +220,22 @@ func _selection_changed()->void:
 
 
 
+func _filter_active()->bool:return filter_id!="filter-clear"
+
+func _scope_matches(records:Array)->Array:return records
+
 func apply_filter(id:String)->void:
 	var result=JSON.parse_string(backend.matches(id))
 	if not result is Array:_fail(str(result));return
-	filter_id=id;matches=result
-	if browser:browser.set_filter(matches,id!="filter-clear",search_reveal)
+	filter_id=id;matches=_scope_matches(result)
+	if browser:browser.set_filter(matches,_filter_active(),search_reveal)
 	if filter_button:filter_button.text="More •" if id!="filter-clear" else "More"
 	_update_status()
 
 func locate_node(id:String)->void:
 	search_reveal=id
 	if projection.membership.has(id):
-		browser._select_node(id);browser.set_filter(matches,filter_id!="filter-clear",id)
+		browser._select_node(id);browser.set_filter(matches,_filter_active(),id)
 		if status:status.text="Search result revealed · Filter unchanged"
 	else:
 		if map_view!=null:map_view.set_selection(id);map_view.fit_keys([id],true)
@@ -233,7 +253,7 @@ func _build_map()->void:
 	if not result is Dictionary or not bool(result.get("ok",false)):_fail("Full Graph layout failed: "+str(result));return
 	graph_coordinates=Graph.coordinates(result)
 	if map_view==null:
-		map_view=load("res://itree_spatial_view.gd").new();map_view.role="graph";map_view.graph_label_policy="selected";map_view.size=Vector2(300,220)
+		map_view=preload("res://itree_spatial_view.gd").new();map_view.role="graph";map_view.graph_label_policy="selected";map_view.size=Vector2(300,220)
 		browser.add_child(map_view)
 		browser.independent_map=map_view
 		map_view.node_selected.connect(func(id:String,_occurrence:String):locate_node(id))
@@ -253,6 +273,6 @@ func debug_state()->Dictionary:
 	return {"ready":ready_for_review,"perspective":str(profiles[current_perspective].id) if not profiles.is_empty() else "","projection":projection,"backend":JSON.parse_string(backend.stats()) if backend!=null else {},"map_nodes":graph_data.get("nodes",[]).size(),"timing":timing,"error":last_error}
 
 func _place_map()->void:
-	if map_view==null:return
+	if map_view==null or browser==null:return
 	map_view.position=Vector2(maxf(190,browser.size.x-315),maxf(20,browser.size.y-235))
 	if map_label!=null:map_label.position=map_view.position-Vector2(0,22)

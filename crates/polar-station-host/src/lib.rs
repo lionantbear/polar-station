@@ -5,11 +5,16 @@
 //! presentation processes use the shared control client; terminal bytes remain
 //! on the separate Pane Host bridge.
 
+// The embedded Codex app-server carries deeply nested MCP connection types.
+#![recursion_limit = "256"]
+
 mod discovery;
 mod standalone_runtime;
 pub use standalone_runtime::run_standalone_runtime;
 use polar_station_runtime::services as host;
 pub use polar_station_runtime::host_identity;
+#[cfg(feature = "codex-control")]
+pub use polar_station_runtime::services::columbus::export_inputs;
 pub mod host_runtime;
 #[cfg(unix)]
 pub use polar_station_runtime::local_ipc;
@@ -18,13 +23,7 @@ pub use polar_station_runtime::pane_host;
 #[cfg(unix)]
 pub use polar_station_runtime::terminal_io;
 pub mod ssh_connection_manager;
-pub use polar_station_runtime::target_registry;
-
-/// Private adapter used by Codex's `notify` configuration. It intentionally
-/// returns only whether a bounded tmux event was recorded.
-pub fn record_codex_notify(payload: &str) -> Result<bool, String> {
-    host::codex_monitor::record_codex_notify(payload)
-}
+use polar_station_runtime::target_registry;
 
 pub use polar_station_runtime::local_extensions;
 pub use polar_station_runtime::dictate_host;
@@ -47,3 +46,5 @@ use polar_station_runtime::polar_gateway;
 
 pub use polar_local_access_runtime::operation_trace;
 
+
+mod desktop_lifetime;

@@ -42,9 +42,12 @@ pub struct HostIdentityObservationV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortableHostConnectionV1 {
+    Named,
     /// Origin-local never means the importing machine's local account.
     Local,
     Ssh {
+        #[serde(default, skip_serializing_if="Option::is_none")]
+        identity: Option<polar_ssh::DeviceKey>,
         destination: String,
         route_profile: Option<SshRouteProfileV1>,
     },
@@ -181,6 +184,7 @@ pub struct HostImportResultV1 {
 impl From<MachineConnectionV1> for PortableHostConnectionV1 {
     fn from(machine: MachineConnectionV1) -> Self {
         Self::Ssh {
+            identity: machine.identity,
             destination: machine.destination,
             route_profile: machine.route_profile,
         }

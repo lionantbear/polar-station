@@ -1,5 +1,9 @@
 //! One correlation ledger for all desktop control APIs. No native/UI ownership.
-use polar_station_protocol::{DesktopSendError, LocalClientFrame, LocalHostFrame, SessionEditorRequestV1};
+use polar_station_protocol::{
+    AgentProviderV1, ClientApplicationMessage, ControlCenterCommandV1, ControlCenterIntentV1,
+    DesktopSendError, LocalClientFrame, LocalHostFrame, QuickSessionKindV1, ResourcesCommandV1,
+    SessionEditorRequestV1,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, time::Duration};
@@ -7,6 +11,9 @@ use tokio::time::Instant;
 
 pub(super) const LIMIT: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(8);
+const FILE_COPY_TIMEOUT: Duration = Duration::from_secs(16 * 60);
+const CODEX_NEW_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
+const CODEX_PREPARATION_TIMEOUT: Duration = Duration::from_secs(50);
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RequestFailure {
     pub request_id: String,
@@ -22,8 +29,10 @@ struct Pending {
     target: Option<Value>,
     deadline: Instant,
     writing: bool,
-    detached: bool,
+    scope: Vec<String>,
+    stage: Option<String>,
     mutation: bool,
+    ordered_mutation: bool,
     sequence: u64,
     queued: Option<LocalClientFrame>,
 }
@@ -38,6 +47,59 @@ fn envelope(frame: &LocalClientFrame) -> Option<Value> {
             serde_json::to_value(frame).ok()?.get("request").cloned()
         }
         _ => None,
+    }
+}
+/// Independent creations have independent operation identities. Operations on an
+/// existing Thread share its key across Resume, Rename and End.
+fn conflict_scope(frame: &LocalClientFrame) -> Vec<String> {
+    use ControlCenterIntentV1::*;
+    let LocalClientFrame::ApplicationRequest {
+        request: ClientApplicationMessage::ControlCenterV1(request),
+    } = frame
+    else {
+        return Vec::new();
+    };
+    let key = |parts: &[&str]| serde_json::to_string(parts).expect("strings serialize");
+    match &request.command {
+        ControlCenterCommandV1::SubmitIntent { intent } => match intent {
+            CreateAgentSession {
+                endpoint_id: Some(endpoint),
+                session_id,
+                session_ids,
+                ..
+            } if session_id.is_some() || !session_ids.is_empty() => session_ids
+                .iter()
+                .chain(session_id.iter())
+                .map(|id| key(&["thread", endpoint, id]))
+                .collect(),
+            EndAgentSession {
+                endpoint_id,
+                thread_id,
+                ..
+            }
+            | RenameAgentSession {
+                endpoint_id,
+                thread_id,
+                ..
+            }
+            | RestartCodex { endpoint_id, thread_id, .. } => vec![key(&["thread", endpoint_id, thread_id])],
+            CreateAgentSession { .. }
+            | QuickCreateSession { .. }
+            | CreateCodexSession { .. }
+            | CreateSession { .. } => vec![key(&["create", &request.request_id])],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+impl Pending {
+    fn precedes(&self, next: &Self) -> bool {
+        self.ordered_mutation
+            && next.ordered_mutation
+            && self.api == next.api
+            && self.sequence < next.sequence
+            && ((self.scope.is_empty() && next.scope.is_empty())
+                || self.scope.iter().any(|key| next.scope.contains(key)))
     }
 }
 impl Requests {
@@ -64,8 +126,76 @@ impl Requests {
             .as_str()
             .or_else(|| command["type"].as_str())
             .unwrap_or("");
+        let review = matches!(verb, "ask" | "continue_review" | "refine");
+        let columbus_read = matches!(frame,LocalClientFrame::ApplicationRequest{request:ClientApplicationMessage::ColumbusV1(_)}) && !review;
+        let (timeout, order_with_mutations) = match frame {
+            LocalClientFrame::ApplicationRequest { request: ClientApplicationMessage::ResourcesV1(request) }
+                if matches!(request.command, ResourcesCommandV1::FileBrowser { .. }) =>
+            {
+                // Copies are independent of other desktop writes. Cancellation must
+                // be delivered while the original request still owns its response.
+                let timeout = match command["request"]["kind"].as_str() {
+                    Some("download" | "confirm_upload" | "prepare_upload" | "prepare_local_upload") => FILE_COPY_TIMEOUT,
+                    Some("cancel_transfer") => TIMEOUT,
+                    _ => Duration::from_secs(45),
+                };
+                (timeout, false)
+            }
+            LocalClientFrame::ApplicationRequest { request: ClientApplicationMessage::ResourcesV1(request) }
+                if matches!(request.command, ResourcesCommandV1::ResolveFileOpen { .. } | ResourcesCommandV1::PlanFileAccess { .. }) =>
+            {
+                // Either operation can wait for the same SFTP copy as File Browser.
+                (FILE_COPY_TIMEOUT, false)
+            }
+            LocalClientFrame::ApplicationRequest{request:ClientApplicationMessage::ColumbusV1(_)} => (if review {Duration::from_secs(420)} else {Duration::from_secs(30)},false),
+            LocalClientFrame::ApplicationRequest {
+                request: ClientApplicationMessage::ControlCenterV1(request),
+            } => match &request.command {
+                // The Host allows 90 s for a manual PIV unlock, then checks the connection.
+                ControlCenterCommandV1::SubmitIntent {
+                    intent: ControlCenterIntentV1::CheckConnection { polar: false, .. },
+                } => (Duration::from_secs(110), false),
+                ControlCenterCommandV1::SessionEditor {
+                    request: SessionEditorRequestV1::UpgradeHistory { .. },
+                } => (Duration::from_secs(120), false),
+                ControlCenterCommandV1::SessionEditor { request }
+                    if let Some(deadline) = request.ssh_interaction_timeout() =>
+                    (deadline, false),
+                ControlCenterCommandV1::SessionEditor {
+                    // Touch ID allows 45 seconds and must not hold the editor write queue.
+                    request: SessionEditorRequestV1::ReleaseSshKey { .. },
+                } => (Duration::from_secs(55), false),
+                ControlCenterCommandV1::SessionEditor {
+                    request: SessionEditorRequestV1::DiscoverSshHostKey { .. },
+                } => (Duration::from_secs(20), false),
+                ControlCenterCommandV1::SessionEditor {
+                    request: SessionEditorRequestV1::InstallReplacementSshKey { .. }
+                        | SessionEditorRequestV1::RevokePreviousSshKey { .. },
+                } => (Duration::from_secs(90), false),
+                // The Host already serializes daemon starts. A readiness request
+                // must be able to recover while another desktop write awaits a reply.
+                ControlCenterCommandV1::SessionEditor {
+                    request: SessionEditorRequestV1::EnsureLocalCodex { .. },
+                } => (CODEX_PREPARATION_TIMEOUT, false),
+                ControlCenterCommandV1::SubmitIntent {
+                    intent:
+                        ControlCenterIntentV1::CreateCodexSession { .. }
+                        | ControlCenterIntentV1::RestartCodex { .. }
+                        | ControlCenterIntentV1::CreateAgentSession {
+                            provider: AgentProviderV1::Codex,
+                            ..
+                        }
+                        | ControlCenterIntentV1::QuickCreateSession {
+                            kind: QuickSessionKindV1::Codex,
+                            ..
+                        },
+                } => (CODEX_NEW_RESUME_TIMEOUT, true),
+                _ => (TIMEOUT, true),
+            },
+            _ => (TIMEOUT, true),
+        };
         // Unknown commands are conservatively effectful, never safe to replay.
-        let mutation = if verb == "session_editor" {
+        let mutation = if columbus_read { false } else if verb == "session_editor" {
             !serde_json::from_value::<SessionEditorRequestV1>(command["request"].clone())
                 .is_ok_and(|request| request.is_read_only())
         } else {
@@ -85,6 +215,7 @@ impl Requests {
                     | "get_ui"
                     | "get_settings"
                     | "get_bindings"
+                    | "get_session_bindings"
                     | "get_binding"
                     | "get_completions"
                     | "get_receipt"
@@ -111,10 +242,12 @@ impl Requests {
                 api: v["api"].as_str().unwrap_or("tmux_v1").into(),
                 owner: v.get("owner_host_id").cloned(),
                 target: v.get("execution_target").cloned(),
-                deadline: now + TIMEOUT,
+                deadline: now + timeout,
                 writing: false,
-                detached: false,
+                scope: conflict_scope(frame),
+                stage: None,
                 mutation,
+                ordered_mutation: mutation && order_with_mutations,
                 sequence: self.next_sequence,
                 queued: None,
             },
@@ -127,9 +260,7 @@ impl Requests {
     pub fn disconnect(&mut self, message: &str) -> Vec<RequestFailure> {
         std::mem::take(&mut self.pending)
             .into_iter()
-            .filter_map(|(id, p)| {
-                (!p.detached).then(|| failure(&id, &p, "connection_lost", message))
-            })
+            .map(|(id, p)| failure(&id, &p, "connection_lost", message))
             .collect()
     }
     pub fn rollback(&mut self, id: &str) {
@@ -145,15 +276,10 @@ impl Requests {
         let Some(p) = self.pending.get(id) else {
             return false;
         };
-        if p.detached {
-            self.pending.remove(id);
+        if p.deadline <= Instant::now() {
             return false;
         }
-        let blocked = p.mutation
-            && self
-                .pending
-                .values()
-                .any(|other| other.mutation && other.api == p.api && other.sequence < p.sequence);
+        let blocked = self.pending.values().any(|other| other.precedes(p));
         let p = self.pending.get_mut(id).expect("checked request");
         if blocked {
             p.queued = Some(frame.clone());
@@ -166,11 +292,10 @@ impl Requests {
         let id = self
             .pending
             .iter()
-            .filter(|(_, p)| p.queued.is_some() && !p.detached)
             .filter(|(_, p)| {
-                !self.pending.values().any(|other| {
-                    other.mutation && other.api == p.api && other.sequence < p.sequence
-                })
+                p.queued.is_some()
+                    && p.deadline > Instant::now()
+                    && !self.pending.values().any(|other| other.precedes(p))
             })
             .min_by_key(|(_, p)| p.sequence)
             .map(|(id, _)| id.clone())?;
@@ -179,51 +304,67 @@ impl Requests {
         p.queued.take()
     }
     pub fn cancel(&mut self, id: &str) -> Option<RequestFailure> {
-        let p = self.pending.get_mut(id)?;
-        if p.detached {
-            return None;
-        }
-        p.detached = true;
-        let result = failure(
+        let p = self.pending.remove(id)?;
+        Some(failure(
             id,
-            p,
+            &p,
             "request_cancelled",
             "The caller cancelled this request.",
-        );
-        if p.queued.is_some() {
-            self.pending.remove(id);
-        }
-        Some(result)
+        ))
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.pending
-            .values()
-            .filter(|p| !p.detached)
-            .map(|p| p.deadline)
-            .min()
+        self.pending.values().map(|p| p.deadline).min()
     }
     pub fn expire(&mut self, now: Instant) -> Vec<RequestFailure> {
-        let failures = self
-            .pending
-            .iter_mut()
-            .filter_map(|(id, p)| {
-                if p.detached || p.deadline > now {
-                    return None;
-                }
-                p.detached = true;
-                Some(failure(
-                    id,
-                    p,
-                    "request_timeout",
-                    "The Host did not confirm this request before its deadline.",
-                ))
-            })
-            .collect();
-        self.pending
-            .retain(|_, p| !(p.detached && p.queued.is_some()));
+        let mut failures = Vec::new();
+        self.pending.retain(|id, p| {
+            if p.deadline > now { return true; }
+            let stage = if p.writing { "Timed out waiting for the Host reply." } else { "Timed out before transmission." };
+            tracing::warn!(target:"polar_station_operation", event="request_retired", request_id=id.as_str(), attempt=p.sequence, stage);
+            let detail=p.stage.as_ref().map(|stage|format!("Timed out while {stage}."));
+            failures.push(failure(id, p, "request_timeout", detail.as_deref().unwrap_or(stage)));
+            false
+        });
         failures
     }
-    /// None is a notification, Some(false) drains a detached consumer's reply.
+    pub fn progress(&mut self, attempt: u64, stage: String) {
+        if stage.len() <= 120 && !stage.chars().any(char::is_control) {
+            if let Some(p) = self
+                .pending
+                .values_mut()
+                .find(|p| p.sequence == attempt && p.writing)
+            {
+                p.stage = Some(stage);
+            }
+        }
+    }
+    pub fn ticket(&self, frame: &LocalClientFrame) -> Option<(u64, Instant)> {
+        let v = envelope(frame)?;
+        let p = self.pending.get(v["request_id"].as_str()?)?;
+        Some((p.sequence, p.deadline))
+    }
+    pub fn response_attempt(
+        &mut self,
+        frame: &LocalHostFrame,
+        attempt: Option<u64>,
+    ) -> Result<Option<bool>, &'static str> {
+        if let Some(attempt) = attempt {
+            if attempt == 0 || attempt > self.next_sequence {
+                return Err("unknown transport attempt");
+            }
+            if !self.pending.values().any(|p| p.sequence == attempt) {
+                return Ok(Some(false));
+            }
+            let v = serde_json::to_value(frame).map_err(|_| "invalid response")?;
+            let id = v["response"]["request_id"]
+                .as_str()
+                .ok_or("missing response ID")?;
+            if self.pending.get(id).is_none_or(|p| p.sequence != attempt) {
+                return Err("response attempt mismatch");
+            }
+        }
+        self.response(frame)
+    }
     pub fn response(&mut self, frame: &LocalHostFrame) -> Result<Option<bool>, &'static str> {
         if !matches!(
             frame,
@@ -241,9 +382,9 @@ impl Requests {
         {
             return Err("response identity mismatch");
         }
-        let active = !p.detached;
+
         self.pending.remove(id);
-        Ok(Some(active))
+        Ok(Some(true))
     }
 }
 fn failure(id: &str, p: &Pending, code: &str, message: &str) -> RequestFailure {

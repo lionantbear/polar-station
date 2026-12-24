@@ -17,9 +17,6 @@ use std::{
 };
 mod directory;
 mod segments;
-#[cfg(any(test, feature = "query-metrics"))]
-#[doc(hidden)]
-pub mod write_metrics;
 
 #[derive(Clone, Debug)]
 pub enum ValueChange {
@@ -116,37 +113,21 @@ impl Root {
         if reference.size_bytes > 4 << 20 {
             return Err(Error::TooLarge);
         }
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let mut bytes = vec![0; reference.size_bytes as usize];
         let mut reader = file;
         reader.read_exact(&mut bytes)?;
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("root_read", started.elapsed(), bytes.len() as u64, 0);
         Self::decode_timed(&bytes)
     }
     /// Read only the bounded immutable root, never its partitions or records.
     pub(crate) fn read(store: &LocalCas, reference: &ContentRef) -> Result<Self> {
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let bytes = store.read_shared_bounded(reference, 4 << 20)?;
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("root_read", started.elapsed(), bytes.len() as u64, 0);
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         if ObjectId::for_bytes(&bytes) != reference.id {
             return Err(Error::Integrity);
         }
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("root_hash", started.elapsed(), bytes.len() as u64, 0);
         Self::decode_timed(&bytes)
     }
     fn decode_timed(bytes: &[u8]) -> Result<Self> {
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let root = Self::decode(bytes)?;
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("root_decode", started.elapsed(), 0, root.partitions.len() as u64);
         Ok(root)
     }
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
@@ -702,27 +683,15 @@ impl ValueSnapshot {
         local_native: bool,
         local: Option<LocalPosition>,
     ) -> Result<Self> {
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let _acquisition = super::lifecycle::acquire(store)?;
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("open_acquire", started.elapsed(), 0, 0);
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let root_lease = Arc::new(super::lifecycle::pin(store, reference)?);
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("open_pin", started.elapsed(), 0, 0);
         drop(_acquisition);
         ;
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let root = if local_native {
             Root::open(&root_lease, reference)?
         } else {
             Root::read(store, reference)?
         };
-        #[cfg(any(test, feature = "query-metrics"))]
-        write_metrics::record("open_root", started.elapsed(), 0, root.partitions.len() as u64);
         let mut partitions = BTreeMap::new();
         let mut mapped = BTreeMap::<String, Arc<memmap2::Mmap>>::new();
         let mut rebuilt = BTreeMap::new();
@@ -731,11 +700,7 @@ impl ValueSnapshot {
             let facts = match mapped.get(&storage_key) {
                 Some(map) => map.clone(),
                 None => {
-                    #[cfg(any(test, feature = "query-metrics"))]
-                    let started = std::time::Instant::now();
                     let map = pin_facts(store, r)?;
-                    #[cfg(any(test, feature = "query-metrics"))]
-                    write_metrics::record("open_map", started.elapsed(), map.len() as u64, 0);
                     mapped.insert(storage_key, map.clone());
                     map
                 }
@@ -744,8 +709,6 @@ impl ValueSnapshot {
             // SearchIndex, native reopen checks bounded metadata/navigation;
             // portable import or accelerator rebuild verifies the full facts.
             facts_slice(r, &facts)?;
-            #[cfg(any(test, feature = "query-metrics"))]
-            let started = std::time::Instant::now();
             let native = if local_native
                 && (r.platform == platform()
                     || r.platform == platform().replacen("pcasval4", "pcasval3", 1)
@@ -756,10 +719,6 @@ impl ValueSnapshot {
             } else {
                 None
             };
-            #[cfg(any(test, feature = "query-metrics"))]
-            if native.is_some() {
-                write_metrics::record("open_native", started.elapsed(), 0, 1);
-            }
             let partition = if let Some(index) = native {
                 if index.record_count() != r.records {
                     return Err(Error::Integrity);
@@ -773,11 +732,7 @@ impl ValueSnapshot {
                 if !local_native || r.platform != SORTED_PLATFORM {
                     verify_facts(r, &facts)?;
                 }
-                #[cfg(any(test, feature = "query-metrics"))]
-                let started = std::time::Instant::now();
                 let records = decode_records(facts_slice(r, &facts)?)?;
-                #[cfg(any(test, feature = "query-metrics"))]
-                write_metrics::record("open_sorted", started.elapsed(), 0, records.len() as u64);
                 if records.is_empty()
                     || records.len() != r.records
                     || records

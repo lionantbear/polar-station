@@ -16,19 +16,18 @@ use crate::{provider_correlation_id, CodexVoiceProvider};
 
 const URL: &str = "https://chatgpt.com/backend-api/transcribe";
 pub const MAX_DICTATE_AUDIO_BYTES: usize = 40 * 32_000;
-const MAX_DICTATE_PACKETS: usize = 2_000;
-const MAX_WEBM_BYTES: usize = 1024 * 1024;
+use polar_voice_codec::webm::{opus_to_webm, MAX_WEBM_BYTES};
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub struct CodexDictateProvider {
-    credentials: Arc<CodexVoiceProvider>,
+    credentials: Arc<crate::auth::VoiceAuth>,
     client: tokio::sync::OnceCell<codex_http_client::HttpClient>,
     retry_after: std::sync::Mutex<Option<codex_http_client::RetryAfter>>,
 }
 
 impl CodexDictateProvider {
     pub fn new(credentials: Arc<CodexVoiceProvider>) -> Self {
-        Self { credentials, client: tokio::sync::OnceCell::new(), retry_after: Default::default() }
+        Self { credentials: credentials.auth.clone(), client: tokio::sync::OnceCell::new(), retry_after: Default::default() }
     }
 
     async fn http_client(&self) -> Result<codex_http_client::HttpClient, VoiceError> {
@@ -69,18 +68,12 @@ impl CodexDictateProvider {
         let reused=self.client.get().is_some();
         let client = self.http_client().await?;
         tracing::info!(target:"polar_dictate::latency",event="dictate.http_client_ready",work_us=started.elapsed().as_micros() as u64,reused);
-        let part = Part::bytes(webm)
-            .file_name("codex.webm")
-            .mime_str("audio/webm;codecs=opus")
-            .map_err(|_| VoiceError::InvalidAudio)?;
+        let byte_count = webm.len();
+        let digest = polar_voice::inspection::audio_digest(&webm);
         let session_id=provider_correlation_id();let attempt_id=provider_correlation_id();
         let observation=observation.map(|o|polar_voice::inspection::InputObservation{request_id:attempt_id.clone(),observer:o.observer});
-        let actual=serde_json::json!({"dictation_session_id":session_id,"attempt_id":attempt_id,"duration_ms":duration_ms.to_string(),"file":"[audio omitted]","text_reference_support":"unsupported"});
-        let form = Form::new()
-            .part("file", part)
-            .text("dictation_session_id", session_id)
-            .text("attempt_id", attempt_id)
-            .text("duration_ms", duration_ms.to_string());
+        let actual=serde_json::json!({"dictation_session_id":session_id,"attempt_id":attempt_id,"duration_ms":duration_ms.to_string(),"audio_bytes":byte_count,"blake3":digest,"file":"[audio omitted]","text_reference_support":"unsupported"});
+        let form = upload_form(webm, duration_ms, session_id, attempt_id)?;
         let mut headers = credentials.to_auth_headers().map_err(|_| VoiceError::AuthRequired)?;
         headers.insert(
             CONTENT_TYPE,
@@ -104,6 +97,7 @@ impl CodexDictateProvider {
         if let Some(o)=&observation{o.emit("transcribe",if response.is_ok(){"submitted"}else{"failed"},actual).await;}
         let mut response=response?;
         let status = response.status().as_u16();
+        let provider_id = response.headers().get("x-request-id").and_then(|v|v.to_str().ok()).unwrap_or("").to_owned();
         tracing::info!(target:"polar_dictate::latency",event="dictate.http_headers",work_us=started.elapsed().as_micros() as u64,status);
         tracing::info!(target:"polar_dictate::latency", event="dictate.response", status,
             duration_ms, content_type=response.headers().get(CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or(""),
@@ -131,11 +125,26 @@ impl CodexDictateProvider {
         }
         tracing::info!(target:"polar_dictate::latency",event="dictate.http_body_complete",work_us=started.elapsed().as_micros() as u64,bytes=body.len() as u64);
         let result = parse_transcript(&body);
+        if let Some(o) = &observation {
+            o.emit("transcribe", "completed", serde_json::json!({"duration_ms":duration_ms, "audio_bytes":byte_count, "blake3":digest, "http_status":status, "provider_request_id":provider_id, "text_chars":result.as_ref().ok().map(|s|s.chars().count()).or_else(||(result == Err(VoiceError::TranscriptionEmpty)).then_some(0)), "error":result.as_ref().err().map(VoiceError::code)})).await;
+        }
         tracing::info!(target: "polar_dictate::latency", event="dictate.transcription",
             work_us=started.elapsed().as_micros() as u64, wait_us=auth_us,
             failed=result.is_err(), "Dictate processing stage");
         result
     }
+}
+
+fn upload_form(webm: Vec<u8>, duration_ms: u32, session_id: String, attempt_id: String) -> Result<Form, VoiceError> {
+    let part = Part::bytes(webm)
+        .file_name("codex.webm")
+        .mime_str("audio/webm;codecs=opus")
+        .map_err(|_| VoiceError::InvalidAudio)?;
+    Ok(Form::new()
+        .part("file", part)
+        .text("dictation_session_id", session_id)
+        .text("attempt_id", attempt_id)
+        .text("duration_ms", duration_ms.to_string()))
 }
 
 fn parse_transcript(body: &[u8]) -> Result<String, VoiceError> {
@@ -147,71 +156,6 @@ fn parse_transcript(body: &[u8]) -> Result<String, VoiceError> {
         .ok_or_else(|| { tracing::warn!(reason="missing_or_nonstring_text", "Dictate response invalid"); VoiceError::TranscriptionInvalid })?;
     if text.trim().is_empty() { return Err(VoiceError::TranscriptionEmpty); }
     Ok(text.to_owned())
-}
-
-/// libwebm owns container serialization. This sink bounds output growth even
-/// for maximum-size valid packets; intermediate compressed audio is zeroed.
-#[derive(Default)]
-struct WebmSink(Zeroizing<Vec<u8>>);
-impl std::io::Write for WebmSink {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_WEBM_BYTES.saturating_sub(self.0.len()) {
-            return Err(std::io::Error::other("WebM recording exceeds limit"));
-        }
-        self.0.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn opus_to_webm<'a>(
-    packets: impl ExactSizeIterator<Item = &'a [u8]>,
-) -> Result<Vec<u8>, VoiceError> {
-    use webm::mux::{AudioCodecId, SegmentBuilder, SegmentMode, Writer};
-    let count = packets.len();
-    if !(polar_voice::MINIMUM_SPEECH_PACKETS as usize
-        ..=MAX_DICTATE_PACKETS)
-        .contains(&count)
-    {
-        return Err(VoiceError::InvalidAudio);
-    }
-    let builder = SegmentBuilder::new(Writer::new_non_seek(WebmSink::default()))
-        .map_err(|_| VoiceError::InvalidAudio)?
-        .set_mode(SegmentMode::Live)
-        .map_err(|_| VoiceError::InvalidAudio)?;
-    // Opus decoding clock is 48 kHz; original capture rate is informational in
-    // OpusHead. No pre-skip is invented: the existing wire has no delay metadata.
-    let (builder, track) = builder
-        .add_audio_track(48_000, 1, AudioCodecId::Opus, None)
-        .map_err(|_| VoiceError::InvalidAudio)?;
-    let mut head = Vec::from(&b"OpusHead"[..]);
-    head.extend_from_slice(&[1, 1]); // version, mono, channel mapping family 0
-    head.extend_from_slice(&0u16.to_le_bytes());
-    head.extend_from_slice(&16_000u32.to_le_bytes());
-    head.extend_from_slice(&0i16.to_le_bytes());
-    head.push(0);
-    let mut segment = builder
-        .set_codec_private(track, &head)
-        .map_err(|_| VoiceError::InvalidAudio)?
-        .build();
-    for (index, packet) in packets.enumerate() {
-        if packet.is_empty()
-            || packet.len() > polar_voice::MAXIMUM_OPUS_PACKET_BYTES
-            || ropus::opus::decoder::opus_packet_get_nb_samples(packet, 48_000) != Ok(960)
-        {
-            return Err(VoiceError::InvalidAudio);
-        }
-        segment
-            .add_frame(track, packet, index as u64 * 20_000_000, true)
-            .map_err(|_| VoiceError::InvalidAudio)?;
-    }
-    let mut sink = segment
-        .finalize(Some(count as u64 * 20_000_000))
-        .map_err(|_| VoiceError::InvalidAudio)?
-        .into_inner();
-    Ok(std::mem::take(&mut *sink.0))
 }
 
 /// Reuse the in-process codec and muxer already used by the voice provider.

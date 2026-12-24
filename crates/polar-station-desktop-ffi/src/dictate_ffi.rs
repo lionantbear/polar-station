@@ -236,6 +236,48 @@ pub unsafe extern "C" fn polar_station_dictate_speech_finish(
         .is_ok_and(|id| unsafe { &*handle }.finish(id))
 }
 
+/// Retain accepted audio after the microphone disconnects, without network I/O or waiting for ASR.
+/// # Safety
+/// Handle and ID bytes stay valid; free must not race this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_dictate_speech_interrupt(
+    handle: *const DictateSpeech,
+    id: *const u8,
+    length: usize,
+) -> bool {
+    if handle.is_null() || id.is_null() || length == 0 || length > 128 {
+        return false;
+    }
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(id, length) })
+        .is_ok_and(|id| unsafe { &*handle }.interrupt(id))
+}
+
+/// Drain accepted PCM before reporting a native capture interruption.
+/// # Safety
+/// The handle and both byte slices must remain valid for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_dictate_speech_interrupt_with_reason(
+    handle: *const DictateSpeech,
+    id: *const u8,
+    length: usize,
+    reason: *const u8,
+    reason_length: usize,
+) -> bool {
+    if handle.is_null() || id.is_null() || !(1..=128).contains(&length)
+        || reason.is_null() || !(1..=64).contains(&reason_length)
+    {
+        return false;
+    }
+    let Some(reason) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(reason, reason_length) })
+        .ok()
+        .and_then(polar_dictate::CaptureInterruption::from_code)
+    else {
+        return false;
+    };
+    std::str::from_utf8(unsafe { std::slice::from_raw_parts(id, length) })
+        .is_ok_and(|id| unsafe { &*handle }.interrupt_with_reason(id, reason))
+}
+
 /// Shared Voice settings and capture command adapter. Blocking service requests
 /// run on a native background worker; capture_begin only schedules the writer.
 /// # Safety

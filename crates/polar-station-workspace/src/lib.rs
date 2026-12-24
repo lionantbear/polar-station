@@ -11,11 +11,14 @@ mod error;
 mod ids;
 mod layout;
 mod model;
+pub mod pane_placement;
+pub mod pane_switcher;
 mod projection;
 mod reference_index;
 mod runtime;
 mod schema;
 mod validation;
+mod workspace_settings;
 
 pub use command::{
     CommandEnvelope, PendingRuntimeImpact, WorkspaceCommand, WorkspaceEngine, WorkspaceTransition,
@@ -61,9 +64,10 @@ pub use reference_index::{
 };
 pub use runtime::{
     decide_recovery, ManagedSessionRecord, ProcessRestoreSpec, SessionLaunchSpec,
-    SessionOperationReceipt, SessionRecoveryDecision, SessionRecoveryStatus, SessionRuntimeState,
+    SessionOperationReceipt, SessionRecoveryDecision, SessionRecoveryStatus, SessionRuntimeState, SessionStartupGit,
     SESSION_RUNTIME_SCHEMA_VERSION,
 };
+pub use schema::native::{DesktopCatalog, DesktopCommand, LayoutFormat, LAYOUT_LIMIT};
 pub use schema::{decode_catalog_json, encode_catalog_json};
 pub use validation::validate_catalog;
 
@@ -72,7 +76,9 @@ pub use control_center::{project_diagnostics, DiagnosticAction, DiagnosticHostCo
 
 pub use control_center::{SessionEditorEngine, SessionEditorDraft, SessionEditorInput, SessionEditorEffect, SessionEditorView};
 
-pub use control_center::{project_agent_catalog, AgentCatalogInput, AgentCatalogRow};
+pub use control_center::{
+    project_agent_catalog, project_session_list, AgentCatalogInput, AgentCatalogRow, SessionListInput,
+};
 
 pub use control_center::{AttentionEngine, AttentionInput, AttentionEffects, AttentionObservation, AttentionNotification};
 
@@ -80,7 +86,7 @@ pub use control_center::recovery::{recovery_view, RecoveryPresentation};
 
 pub use control_center::diagnostics_engine::{DiagnosticsEngine, DiagnosticsInput, DiagnosticsOutput, DiagnosticsEffect};
 
-pub use control_center::{SettingsNavigation, SettingsNavigationInput, SettingsNavigationView, SettingsRoute};
+pub use control_center::{VoiceMenuFacts, SettingsNavigation, SettingsNavigationInput, SettingsNavigationView, SettingsRoute};
 
 pub use control_center::{SettingsTextActions,SettingsTextFieldView,PromptField,SettingsTextEngine,SettingsTextInput,SettingsTextView,SettingsTextEffect};
 
@@ -90,3 +96,4 @@ pub use control_center::workspace_manager;
 pub mod portable_workspace;
 
 pub use control_center::backend_selection;
+pub use polar_station_settings::{TmuxStatusBarPreview, TmuxStatusBarSettings, TmuxStatusBarView};

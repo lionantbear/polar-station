@@ -106,8 +106,24 @@ pub fn planDrop(
         _ = target.pane(anchor) orelse return error.UnknownPane;
         if (std.mem.eql(u8, anchor, drop.pane_id)) return null;
     } else if (drop.placement != .append) return error.UnknownPane;
-    if (from_index != to_index and target.panes.len >= 9) return error.TabFull;
+    var merge = false;
+    if (from_index != to_index) {
+        if (pane.isTerminal()) {
+            var placement = try @import("workspace_lifecycle.zig").planPanePlacement(allocator, target, &.{.{
+                .execution_target_id = pane.execution_target_id,
+                .tmux_session_id = pane.tmux_session_id,
+            }}, 0, 0);
+            defer placement.deinit();
+            if (placement.value.full) return error.TabFull;
+            merge = placement.value.existing.len != 0;
+        } else {
+            var placement = try @import("workspace_lifecycle.zig").planPanePlacement(allocator, target, &.{}, 0, 1);
+            defer placement.deinit();
+            if (placement.value.full) return error.TabFull;
+        }
+    }
 
+    if (merge) return try mergeDrop(allocator, current, source.id, target.id, drop.pane_id);
     const tabs = try allocator.dupe(rendering.Tab, current.tabs);
     if (from_index != to_index) {
         const remaining = try withoutPane(allocator, source.panes, drop.pane_id);
@@ -120,6 +136,7 @@ pub fn planDrop(
     const panes = try allocator.alloc(rendering.Pane, remaining.len + 1);
     @memcpy(panes[0..insert_at], remaining[0..insert_at]);
     panes[insert_at] = pane.*;
+    if (from_index != to_index) panes[insert_at].hidden = false;
     @memcpy(panes[insert_at + 1 ..], remaining[insert_at..]);
 
     const visual_remaining = try visualWithoutPane(allocator, target, drop.pane_id);
@@ -132,9 +149,34 @@ pub fn planDrop(
         sameIDs(try paneIDs(allocator, target.panes), try paneIDs(allocator, panes)) and
         sameIDs(try visualIDs(allocator, target), visual)) return null;
     tabs[to_index] = try withPaneOrder(allocator, target, panes, visual);
+    return try finishDrop(allocator, current, tabs, drop.to_tab_id);
+}
+
+pub fn mergeDrop(allocator: std.mem.Allocator, current: rendering.Snapshot, source_id: []const u8, target_id: []const u8, pane_id: []const u8) !rendering.Snapshot {
+    const index = tabIndex(current.tabs, source_id) orelse return error.UnknownTab;
+    const source = current.tabs[index];
+    const tabs = try allocator.dupe(rendering.Tab, current.tabs);
+    tabs[index] = try withPaneOrder(allocator, source, try withoutPane(allocator, source.panes, pane_id), try visualWithoutPane(allocator, source, pane_id));
+    const target_index = tabIndex(tabs, target_id) orelse return error.UnknownTab;
+    const incoming = source.pane(pane_id) orelse return error.UnknownPane;
+    const destination = &tabs[target_index];
+    if (destination.sessionPane(incoming.execution_target_id, incoming.tmux_session_id)) |existing| {
+        if (existing.hidden) {
+            const visible = try allocator.dupe(rendering.Pane, destination.panes);
+            for (visible) |*p| {
+                if (std.mem.eql(u8, p.id, existing.id)) p.hidden = false;
+            }
+            destination.panes = visible;
+            destination.split_ratios = &.{};
+        }
+    }
+    return finishDrop(allocator, current, tabs, target_id);
+}
+
+fn finishDrop(allocator: std.mem.Allocator, current: rendering.Snapshot, tabs: []rendering.Tab, tab_id: []const u8) !rendering.Snapshot {
     var result = current;
     result.tabs = tabs;
-    result.selected_tab_id = drop.to_tab_id;
+    result.selected_tab_id = tab_id;
     result.workspace_revision = std.math.add(u64, current.workspace_revision, 1) catch
         return error.InvalidWorkspaceRevision;
     result.snapshot_fingerprint = try std.fmt.allocPrint(
@@ -212,7 +254,27 @@ fn withPaneOrder(
     var result = source;
     result.panes = panes;
     result.visual_pane_ids = visual;
-    result.focused_pane_id = if (source.display_mode == .focus and visual.len > 0) visual[0] else null;
+    if (panes.len > 0) {
+        for (panes) |pane| {
+            if (!pane.hidden) break;
+        } else {
+            const visible = try allocator.dupe(rendering.Pane, panes);
+            visible[0].hidden = false;
+            result.panes = visible;
+        }
+    }
+    var order: [9][]const u8 = undefined;
+    const visible = result.visibleOrder(&order);
+    result.focused_pane_id = if (source.display_mode == .focus and visible.len > 0) visible[0] else null;
+    if (result.focused_pane_id) |main| {
+        if (!std.mem.eql(u8, main, visual[0])) {
+            const normalized = try allocator.dupe([]const u8, visual);
+            for (normalized, 0..) |id, i| {
+                if (std.mem.eql(u8, id, main)) std.mem.swap([]const u8, &normalized[0], &normalized[i]);
+            }
+            result.visual_pane_ids = normalized;
+        }
+    }
     result.layout = .{
         .pane_order = try paneIDs(allocator, panes),
         .slots = &.{},

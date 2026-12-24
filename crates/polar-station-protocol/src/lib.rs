@@ -27,9 +27,24 @@ pub use notification_relay::*;
 mod crypto;
 mod extensions;
 pub use extensions::*;
+pub mod columbus;
 mod inbox;
 mod local_ipc;
 mod mobile;
+mod mobile_session_catalog;
+pub use mobile_session_catalog::*;
+mod mobile_catalog_page;
+pub use mobile_catalog_page::*;
+mod mobile_catalog_compact;
+pub use mobile_catalog_compact::*;
+#[cfg(feature = "mobile-pairing")]
+pub mod mobile_pairing;
+#[cfg(feature = "mobile-terminal")]
+pub mod mobile_terminal_wire;
+pub mod mobile_file_wire;
+pub mod mobile_wire;
+mod mobile_session_cursor;
+pub use mobile_session_cursor::*;
 mod resources;
 mod session_runtime;
 mod session_editor;
@@ -56,7 +71,7 @@ pub use control_center::{
     ControlSessionSectionV1, ControlTransportStatusV1, QuickSessionKindV1,
     SessionAssignmentActionsV1, SessionAttentionConfidenceV1, SessionAttentionProjectionV1,
     SessionAttentionSourceV1, SessionAttentionStateV1, SessionIdentityV1,
-    SessionLibraryProjectionV1, SessionMonitorHealthV1, SessionReplacementV1,
+    SessionLibraryProjectionV1, SessionMonitorHealthV1, SessionReplacementV1, SessionTerminalAliasV1,
     SessionTargetGroupV1, SessionTargetStateV1, SessionRowProjectionV1, SessionSectionProjectionV1, SessionSectionStateV1,
     SessionSummaryFreshnessV1, SessionTargetProjectionV1, SshRouteProfileV1,
     WorkspaceSshTargetEditorProjectionV1, WorkspaceStructureCandidateV1, StationPaneContentV1, StationPaneContentKindV1, WorkspaceStructurePaneV1,
@@ -64,7 +79,7 @@ pub use control_center::{
     WORKSPACE_STRUCTURE_SCHEMA_VERSION,
 };
 pub use crypto::{
-    derive_production_session_keys, legacy_client_proof, production_pairing_proof,
+    derive_production_session_keys, production_pairing_proof,
     production_pairing_proof_base64, verify_production_pairing_proof, DirectionalFrameCiphers,
     EncryptedFrameError, EncryptedFrameReader, EncryptedFrameWriter, FrameDirection,
     PairingCryptoError, PairingProofDirection, PairingTranscript, SessionKeys,
@@ -77,7 +92,7 @@ pub use inbox::{
 };
 pub use local_ipc::{
     decode_length_prefixed_json, encode_length_prefixed_json, ApplicationStateApiV1,
-    DESKTOP_CONTROL_CONTRACT_VERSION, DesktopSendError, HostControlVersionsV1, LocalClientFrame, LocalHostFrame, LocalIpcError,
+    DESKTOP_CONTROL_CONTRACT_VERSION, DesktopWireEvent, DesktopWireFrame, DesktopSendError, HostControlVersionsV1, LocalClientFrame, LocalHostFrame, LocalIpcError,
 };
 pub use mobile::{
     MobileCommandPolicy, MobileTmuxPane, MobileTmuxSession, MobileTmuxSnapshot, MobileTmuxWindow,
@@ -88,7 +103,8 @@ pub use polar_station_settings::{
     SettingsV1,
 };
 pub use resources::{
-    ResourceLogEventV1, ResourceLogLevelV1, ResourceLogTailV1, ResourcesApiV1, ResourcesCommandV1,
+    FileRoute, ReceivedHistoryEntry,
+    FileBrowserRequestV1, FileBrowserResultV1, ResourceLogEventV1, ResourceLogLevelV1, ResourceLogTailV1, ResourcesApiV1, ResourcesCommandV1,
     ResourcesRequestEnvelopeV1, ResourcesResponseEnvelopeV1, ResourcesResultV1,
     RESOURCES_API_VERSION, RESOURCE_LOG_MAX_BYTES, RESOURCE_LOG_MAX_EVENTS,
 };
@@ -97,16 +113,17 @@ pub use session_runtime::{
     SessionFeedEventV1, SessionFeedSnapshotV1, SessionKeyV1, SessionLifecycleV1,
     SessionProjectionV1, SessionRuntimeApiV1, TerminalBridgeFrameError, TerminalBridgeFrameV1,
     TerminalBridgeHelloV1, TerminalConsumerLifecycleV1, TerminalConsumerStatusV1,
-    TerminalRecoveryPhaseV1, TerminalRecoveryViewV1, TerminalSizeV1, SESSION_RUNTIME_API_VERSION,
+    TerminalRecoveryActionV1, TerminalRecoveryPhaseV1, TerminalRecoveryViewV1, TerminalSizeV1, SESSION_RUNTIME_API_VERSION,
 };
 pub use settings::{
     CodexNotifyConfigStateV1, SettingsApiV1, SettingsCommandV1, SettingsRequestEnvelopeV1,
-    SettingsResponseEnvelopeV1, SettingsResultV1, SETTINGS_API_VERSION,
+    SettingsResponseEnvelopeV1, SettingsResultV1, TmuxStatusPurposeEditV1, SETTINGS_API_VERSION,
 };
 pub use workspace::{
     CanonicalLayoutProjectionV1, ClientApplicationMessage, CompanionManagedPaneProjectionV1,
     CompanionWorkspaceCatalogProjectionV1, CompanionWorkspaceProjectionV1,
-    CompanionWorkspaceTabProjectionV1, HostApplicationMessage, LayoutRoleV1, LayoutSlotV1,
+    CompanionWorkspaceTabProjectionV1, DesktopSessionTabV1, DesktopSessionTabsV1,
+    HostApplicationMessage, LayoutRoleV1, LayoutSlotV1,
     ManagedPaneProjectionV1, PendingImpactV1, RationalV1, RuntimeHealthV1, TransportStatusV1,
     WorkspaceApiV1, WorkspaceCatalogProjectionV1, WorkspaceCommandV1, WorkspaceProjectionV1,
     WorkspaceRequestEnvelopeV1, WorkspaceResponseEnvelopeV1, WorkspaceResultV1, WorkspaceScopeV1,

@@ -30,7 +30,7 @@ func sync_selection() -> void:
 			tree_pan=memory.get("pan",Vector2.ZERO);tree_zoom=float(memory.get("zoom",1.0))
 			_place_sources()
 	if forest.selected_id!=navigation.selected_id:_refresh_selection()
-	_trace_state()
+	_publish_browser_state()
 
 func set_active(value: bool) -> void:
 	visible=value
@@ -95,10 +95,9 @@ func restore_view(value: Dictionary) -> void:
 			forest.restore_camera(value.camera,false)
 			_mode_control_pan=tree_pan;_mode_control_zoom=tree_zoom
 			forest._place_wheel();_sync_source_controls()
-	_trace_state()
+	_publish_browser_state()
 
-func _trace_state() -> void:
-	super._trace_state()
+func _publish_browser_state() -> void:
 	if not initialized:return
 	var next: Array=[navigation.selected_occurrence,detail_sheet.active,forest.relation_mode,forest.overview_mode,detail_sheet.instruction_open,detail_sheet.instruction_editor_rect,detail_sheet._reader_rect() if detail_sheet.active else Rect2()]
 	if next!=_last_host_state:

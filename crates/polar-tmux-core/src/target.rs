@@ -4,18 +4,21 @@ use tokio::process::Command;
 
 fn local_execution_path() -> String {
     match std::env::var("HOME") {
-        Ok(home) => format!("{TMUX_EXECUTION_PATH}:{home}/.local/bin"),
+        Ok(home) => format!("{home}/.local/share/tmux/bin:{TMUX_EXECUTION_PATH}:{home}/.local/bin"),
         Err(_) => TMUX_EXECUTION_PATH.to_owned(),
     }
 }
 pub(crate) fn local_executable(executable: &str) -> String {
-    if executable == "tmux"
-        && !std::env::split_paths(TMUX_EXECUTION_PATH).any(|dir| dir.join("tmux").is_file())
-    {
+    if executable == "tmux" {
         if let Ok(home) = std::env::var("HOME") {
-            let path = std::path::Path::new(&home).join(".local/bin/tmux");
-            if path.is_file() {
-                return path.to_string_lossy().into_owned();
+            let home = std::path::Path::new(&home);
+            let managed = home.join(".local/share/tmux/bin/tmux");
+            if managed.is_file() {
+                return managed.to_string_lossy().into_owned();
+            }
+            let fallback = home.join(".local/bin/tmux");
+            if fallback.is_file() && !std::env::split_paths(TMUX_EXECUTION_PATH).any(|dir| dir.join("tmux").is_file()) {
+                return fallback.to_string_lossy().into_owned();
             }
         }
     }
@@ -31,22 +34,9 @@ pub enum TmuxTarget {
     Ssh {
         destination: String,
     },
-    MultiplexedSsh {
-        destination: String,
-        control_socket: String,
-    },
     Wsl {
         distribution: Option<String>,
     },
-}
-
-impl From<polar_ssh::SshEndpoint> for TmuxTarget {
-    fn from(endpoint: polar_ssh::SshEndpoint) -> Self {
-        Self::MultiplexedSsh {
-            destination: endpoint.destination().into(),
-            control_socket: endpoint.control_socket().into(),
-        }
-    }
 }
 
 impl TmuxTarget {
@@ -54,28 +44,6 @@ impl TmuxTarget {
         Self::Ssh {
             destination: destination.into(),
         }
-    }
-
-    pub fn multiplexed_ssh(
-        destination: impl Into<String>,
-        control_socket: impl Into<String>,
-    ) -> TmuxResult<Self> {
-        let destination = destination.into();
-        let control_socket = control_socket.into();
-        if !polar_tmux_types::is_canonical_ssh_destination(&destination) {
-            return Err(TmuxError::invalid_input(
-                "managed SSH destination is not canonical",
-            ));
-        }
-        if !polar_tmux_types::is_canonical_ssh_control_socket(&control_socket) {
-            return Err(TmuxError::invalid_input(
-                "managed SSH control socket is not a canonical absolute path",
-            ));
-        }
-        Ok(Self::MultiplexedSsh {
-            destination,
-            control_socket,
-        })
     }
 
     pub fn wsl(distribution: Option<impl Into<String>>) -> Self {
@@ -97,15 +65,9 @@ impl TmuxTarget {
                 command.args(tmux_args);
                 Ok(command)
             }
-            Self::Ssh { .. } | Self::MultiplexedSsh { .. } => {
-                let spec = self.ssh_command(
-                    remote_tmux_command_with_locale(tmux_executable, tmux_args),
-                    polar_ssh::RemotePty::None,
-                )?;
-                let mut command = Command::new(spec.program);
-                command.args(spec.args);
-                Ok(command)
-            }
+            Self::Ssh { .. } => Err(TmuxError::ssh_master_unavailable(
+                "Remote tmux execution requires an injected SSH executor",
+            )),
             Self::Wsl { distribution } => {
                 let mut command = Command::new("wsl.exe");
                 if let Some(distribution) = distribution {
@@ -134,13 +96,9 @@ impl TmuxTarget {
                     ("PATH".to_owned(), local_execution_path()),
                 ],
             ),
-            Self::Ssh { .. } | Self::MultiplexedSsh { .. } => {
-                let spec = self.ssh_command(
-                    remote_tmux_command_with_locale(tmux_executable, tmux_args),
-                    polar_ssh::RemotePty::Required,
-                )?;
-                (spec.program, spec.args, Vec::new())
-            }
+            Self::Ssh { .. } => return Err(TmuxError::ssh_master_unavailable(
+                "Remote tmux control requires an injected SSH executor",
+            )),
             Self::Wsl { distribution } => {
                 let mut args = Vec::new();
                 if let Some(distribution) = distribution {
@@ -157,35 +115,15 @@ impl TmuxTarget {
             args,
             environment,
             initial_commands,
+            remote_command: None,
         })
-    }
-
-    fn ssh_command(
-        &self,
-        command: String,
-        pty: polar_ssh::RemotePty,
-    ) -> TmuxResult<polar_ssh::SshCommand> {
-        let result = match self {
-            Self::MultiplexedSsh {
-                destination,
-                control_socket,
-            } => polar_ssh::SshEndpoint::managed(destination, control_socket)
-                .map(|endpoint| endpoint.command(command, pty)),
-            Self::Ssh { destination } => polar_ssh::direct_command(destination, command, pty),
-            _ => return Err(TmuxError::invalid_input("not an SSH target")),
-        };
-        result.map_err(|_| TmuxError::invalid_input("invalid SSH endpoint"))
     }
 
     pub(crate) fn terminal_command(&self, command: String) -> TmuxResult<(String, Vec<String>)> {
         match self {
             Self::Local => Ok(("/bin/sh".into(), vec!["-c".into(), command])),
-            Self::MultiplexedSsh { .. } => {
-                let spec = self.ssh_command(command, polar_ssh::RemotePty::Required)?;
-                Ok((spec.program, spec.args))
-            }
-            Self::Ssh { .. } => Err(TmuxError::invalid_input(
-                "terminal requires verified SSH master",
+            Self::Ssh { .. } => Err(TmuxError::ssh_master_unavailable(
+                "Remote tmux terminal requires an injected SSH executor",
             )),
             Self::Wsl { .. } => Err(TmuxError::unsupported_target(
                 "WSL terminal remains deferred",
@@ -196,7 +134,7 @@ impl TmuxTarget {
     pub(crate) fn kind(&self) -> &'static str {
         match self {
             Self::Local => "local",
-            Self::Ssh { .. } | Self::MultiplexedSsh { .. } => "ssh",
+            Self::Ssh { .. } => "ssh",
             Self::Wsl { .. } => "wsl",
         }
     }
@@ -212,22 +150,7 @@ impl TmuxTarget {
                 args: tmux_args.to_vec(),
             },
             Self::Ssh { .. } => {
-                return Err(TmuxError::invalid_input(
-                    "typed SSH attach requires a verified Host control socket",
-                ));
-            }
-            Self::MultiplexedSsh {
-                destination,
-                control_socket,
-            } => {
-                let endpoint = polar_ssh::SshEndpoint::managed(destination, control_socket)
-                    .map_err(|_| TmuxError::invalid_input("invalid managed SSH endpoint"))?;
-                let spec = endpoint
-                    .legacy_attach_metadata(remote_tmux_command(tmux_executable, tmux_args));
-                TmuxAttachPlan {
-                    program: spec.program,
-                    args: spec.args,
-                }
+                return Err(TmuxError::ssh_master_unavailable("Remote tmux attach requires an injected SSH executor"));
             }
             Self::Wsl { .. } => {
                 return Err(TmuxError::unsupported_target(
@@ -252,7 +175,7 @@ pub(crate) fn remote_tmux_command(executable: &str, args: &[String]) -> String {
         .join(" ")
 }
 
-fn remote_tmux_command_with_locale(executable: &str, args: &[String]) -> String {
+pub(crate) fn remote_tmux_command_with_locale(executable: &str, args: &[String]) -> String {
     format!(
         "{REMOTE_TMUX_UTF8_LOCALE_ASSIGNMENT} {}",
         remote_tmux_command(executable, args)

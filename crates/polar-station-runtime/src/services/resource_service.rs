@@ -1,5 +1,23 @@
 mod candidate_files;
 mod file_open;
+#[cfg(unix)]
+mod file_download;
+#[cfg(unix)]
+pub mod mobile_files;
+#[cfg(unix)]
+mod mobile_incoming;
+#[cfg(all(unix, feature = "codex-control"))]
+mod mobile_reference;
+#[cfg(all(unix, feature = "codex-control"))]
+pub use mobile_reference::MobileReference;
+#[cfg(all(unix, feature = "codex-control"))]
+mod mobile_previews;
+#[cfg(unix)]
+mod file_browser;
+#[cfg(unix)]
+mod file_transfer;
+#[cfg(unix)]
+mod file_upload;
 #[cfg(feature = "codex-control")]
 mod file_source;
 
@@ -111,6 +129,10 @@ pub struct ResourceService {
     targets: BTreeMap<String, ResourceTargetKind>,
     target_registry: Option<TargetRegistry>,
     candidate_ssh: Option<SshConnectionManager>,
+    #[cfg(unix)]
+    downloads: Option<file_download::Downloads>,
+    #[cfg(unix)]
+    directories: file_browser::DirectoryCursors,
     catalog: Arc<Mutex<ResourceCatalog>>,
     statuses: Arc<Mutex<BTreeMap<ResourceId, ResourceRuntimeStatus>>>,
     logs: Arc<Mutex<BTreeMap<ResourceId, VecDeque<ResourceLogEventV1>>>>,
@@ -119,6 +141,7 @@ pub struct ResourceService {
 }
 
 #[cfg(feature = "codex-control")]
+#[derive(Clone, Copy)]
 pub struct SessionFileContext<'a> {
     pub lifecycle: &'a super::session_lifecycle::SessionLifecycle,
     pub targets: &'a TargetRegistry,
@@ -137,7 +160,17 @@ impl SessionFileContext<'_> {
 }
 
 impl ResourceService {
-    pub async fn open(
+    pub async fn open_with_stores(
+        stores: &super::storage::StationStores,
+        targets: BTreeMap<String, ResourceTargetKind>,
+        target_registry: TargetRegistry,
+        ssh_connections: SshConnectionManager,
+        state_events: ApplicationStatePublisher,
+    ) -> Result<Self, &'static str> {
+        Self::open(stores.resource_database(), targets, target_registry, ssh_connections, state_events).await
+    }
+
+    pub(crate) async fn open(
         database: HostDatabase,
         targets: BTreeMap<String, ResourceTargetKind>,
         target_registry: TargetRegistry,
@@ -145,13 +178,22 @@ impl ResourceService {
         state_events: ApplicationStatePublisher,
     ) -> Result<Self, &'static str> {
         let mut service = Self::with_store(
-            Arc::new(SqliteResourceCatalogStore { database }),
+            Arc::new(SqliteResourceCatalogStore { database: database.clone() }),
             targets,
             state_events,
         )
         .map_err(|_| "failed to load the global Resource catalog")?;
         service.target_registry = Some(target_registry.clone());
         service.candidate_ssh = Some(ssh_connections.clone());
+        #[cfg(unix)]
+        {
+            service.downloads = file_download::Downloads::new(database);
+            if let Some(downloads) = &service.downloads {
+                if let Err(error) = downloads.uploads.interrupted() {
+                    tracing::warn!(%error, "Could not recover interrupted Station uploads");
+                }
+            }
+        }
         let provider = SystemResourceProvider::new(
             target_registry,
             ssh_connections.clone(),
@@ -182,6 +224,10 @@ impl ResourceService {
             targets,
             target_registry: None,
             candidate_ssh: None,
+            #[cfg(unix)]
+            downloads: None,
+            #[cfg(unix)]
+            directories: Default::default(),
             catalog: Arc::new(Mutex::new(catalog)),
             statuses: Arc::new(Mutex::new(statuses)),
             logs: Arc::new(Mutex::new(BTreeMap::new())),
@@ -193,6 +239,17 @@ impl ResourceService {
     
 
     
+
+    #[cfg(unix)]
+    fn file_worker(&self)->Self {
+        Self {
+            store:self.store.clone(),targets:self.targets.clone(),
+            target_registry:self.target_registry.clone(),candidate_ssh:self.candidate_ssh.clone(),
+            downloads:self.downloads.clone(),directories:self.directories.clone(),
+            catalog:self.catalog.clone(),statuses:self.statuses.clone(),logs:self.logs.clone(),
+            recovery:None,state_events:self.state_events.clone(),
+        }
+    }
 
     pub fn start_background_recovery(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.recovery.as_ref()?.start()
@@ -253,9 +310,15 @@ impl ResourceService {
     pub async fn dispatch_from_session(
         &self,
         mut request: ResourcesRequestEnvelopeV1,
-        codex: Option<&super::codex_control::CodexControlService>,
+        codex: Option<Arc<super::codex_control::CodexControlService>>,
         source: Option<SessionFileContext<'_>>,
     ) -> ResourcesResponseEnvelopeV1 {
+        #[cfg(unix)]
+        if let ResourcesCommandV1::FileBrowser { request: action } = request.command.clone() {
+            if request.validate().is_ok() {
+                return self.dispatch_file_browser(request, action, codex).await;
+            }
+        }
         if let ResourcesCommandV1::ResolveFileOpen { origin, input } = &request.command {
             let input = match polar_station_resources::recognize_file_capture(input.clone(), polar_station_resources::PathFlavor::Posix) {
                 Ok(value) => value,
@@ -265,7 +328,7 @@ impl ResourceService {
                 }
             };
             let source = match request.validate() {
-                Ok(()) => self.resolve_open_source(origin.clone(), &input, codex, source).await,
+                Ok(()) => self.resolve_open_source(origin.clone(), &input, codex.as_deref(), source).await,
                 Err(_) => Err(polar_station_resources::FileOpenFailure::new(polar_station_resources::FileOpenStage::Capture, "invalid_request", "Invalid file-open request.")),
             };
             return self.resolve_file_open(request, source, input).await;
@@ -282,7 +345,7 @@ impl ResourceService {
             if request.validate().is_err() {
                 return self.error_response(request.request_id, "resource_request_invalid", "Invalid file reference.").await;
             }
-            let (mut origin, resolved_path) = match self.session_file_origin(origin, &path, codex, source).await {
+            let (mut origin, resolved_path) = match self.session_file_origin(origin, &path, codex.as_deref(), source).await {
                 Ok(value) => value,
                 Err(failure) => return self.error_response(request.request_id,
                     if failure.code == "file_reference_ambiguous" { "resource_file_reference_ambiguous" } else { "resource_session_origin_unavailable" }, failure.message).await,
@@ -316,11 +379,17 @@ impl ResourceService {
                 .await;
         }
         match request.command.clone() {
+            ResourcesCommandV1::FileBrowser { request: action } => {
+                #[cfg(unix)]
+                return self.dispatch_file_browser(request, action, None).await;
+                #[cfg(not(unix))]
+                return self.error_response(request.request_id, "file_browser_unavailable", "This Host does not support remote file browsing.").await;
+            }
             ResourcesCommandV1::ResolveFileOpen { origin, input } => {
                 use polar_station_resources::{FileOpenFailure, FileOpenStage, PathFlavor, ResolvedFileSource};
                 let source = if origin.terminal_session_id.is_some() {
                     Err(FileOpenFailure::new(FileOpenStage::Source, "source_unavailable", "The original Session resolver is unavailable."))
-                } else { Ok(ResolvedFileSource { target_configuration_revision: self.file_source_revision(&origin.execution_target_id), origin, flavor: PathFlavor::Posix, home: None }) };
+                } else { Ok((ResolvedFileSource { target_configuration_revision: self.file_source_revision(&origin.execution_target_id), origin, flavor: PathFlavor::Posix, home: None }, None)) };
                 self.resolve_file_open(request, source, input).await
             }
             ResourcesCommandV1::PlanFileAccess { file } => self.replan_file_access(request, file).await,
@@ -359,14 +428,14 @@ impl ResourceService {
                     origin: polar_station_resources::FileOrigin { execution_target_id: execution_target_id.clone(), cwd, terminal_session_id: None },
                     flavor: polar_station_resources::PathFlavor::Posix, home: None,
                 };
-                let result = file_open::resolve_references(&source, vec![polar_station_resources::FileReference { path, location: None }])
+                let result = file_open::resolve_references(&source, vec![polar_station_resources::FileReference { anchor: None, path, location: None }])
                     .map_err(|e| e.message)
                     .and_then(|mut refs| polar_station_resources::plan_file_access(
                         &polar_station_resources::ResolvedFile { source, reference: refs.remove(0) },
                         &catalog, &statuses, client_supports_local_file && execution_target_id == crate::target_registry::LOCAL_TARGET_ID,
                     )).and_then(file_open::materialize_local_access);
                 let result = match result {
-                    Ok(plan) => self.verify_ready_file_access(&plan,&catalog,&statuses).await
+                    Ok(plan) => self.verify_ready_file_access(&plan,&catalog,&statuses,false).await
                         .map(|()|file_open::legacy_access(plan)),
                     Err(message) => Err(polar_station_resources::FileOpenFailure::new(
                         polar_station_resources::FileOpenStage::Access,"resource_file_invalid",message)),

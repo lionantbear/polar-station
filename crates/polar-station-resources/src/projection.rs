@@ -64,7 +64,9 @@ pub struct ResourceEntryProjection {
     pub enabled: bool,
     pub execution_target_id: String,
     pub status: ResourceRuntimeStatus,
+    #[serde(default)]
     pub can_reveal_local_path: bool,
+    #[serde(default)]
     pub can_open_log: bool,
     pub action_disabled_reason: Option<String>,
 }

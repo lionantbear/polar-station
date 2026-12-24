@@ -1,5 +1,5 @@
 //! Execution-owner outbox, independent of desktop lifetime and Telegram I/O.
-use super::application_state::{wait_for_work, wait_configuration, DeliveryChannel};
+use super::application_state::{wait_for_work, DeliveryChannel};
 use super::{
     codex_control::CodexControlService,
     imessage_sender::{now_ms, ImessageSender},
@@ -37,13 +37,11 @@ impl ImessageRuntime {
         credentials: Arc<dyn CredentialStore + Send + Sync>,
     ) -> Self {
         Self(tokio::spawn(async move {
-            let mut changes = service.publisher.subscribe_work();
+            let mut changes = service.publisher.subscribe_work(DeliveryChannel::Imessage);
             loop {
                 let config = service.config.read().await.clone();
                 if !config.enabled || !config.imessage_enabled {
-                    if wait_configuration(&mut changes).await.is_err_and(|e| {
-                        matches!(e, tokio::sync::broadcast::error::RecvError::Closed)
-                    }) {
+                    if changes.configuration.changed().await.is_err() {
                         break;
                     }
                     continue;
@@ -53,10 +51,10 @@ impl ImessageRuntime {
                     result = run(&service,&config,&local,credentials.clone()) => result,
                     _ = async {
                         loop {
-                            match wait_configuration(&mut changes).await {
-                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                            match changes.configuration.changed().await {
+                                Ok(_)
                                     if service.config.read().await.revision != config.revision => { break; }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                                Err(_) => break,
                                 _ => {}
                             }
                         }
@@ -64,7 +62,7 @@ impl ImessageRuntime {
                 };
                 drop(_interrupted);
                 if result.is_err() {
-                    tokio::select! { _=wait_for_work(&mut changes, DeliveryChannel::Imessage)=>{}, _=tokio::time::sleep(Duration::from_secs(3))=>{} }
+                    tokio::select! { _=wait_for_work(&mut changes)=>{}, _=tokio::time::sleep(Duration::from_secs(3))=>{} }
                 }
             }
         }))
@@ -81,7 +79,7 @@ async fn run(
         .imessage_sender
         .as_ref()
         .ok_or("sender_unavailable")?;
-    let mut events = service.publisher.subscribe_work();
+    let mut events = service.publisher.subscribe_work(DeliveryChannel::Imessage);
     let mut peer: Option<PeerClient> = None;
     let mut retention = tokio::time::interval(Duration::from_secs(5));
     retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -206,8 +204,8 @@ async fn run(
         // bounded independently of Codex events; no terminal polling is involved.
         loop {
             tokio::select! {
-                result=wait_for_work(&mut events, DeliveryChannel::Imessage)=>{
-                    if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return Ok(()); }
+                result=wait_for_work(&mut events)=>{
+                    if result.is_err() { return Ok(()); }
                     break;
                 },
                 _=retention.tick()=>{

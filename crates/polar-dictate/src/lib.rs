@@ -14,7 +14,7 @@ mod input_runtime;
 
 mod settings;
 pub use settings::{
-    DEFAULT_REALTIME_INSTRUCTION, ReferencePolicy, ShortcutMode, ShortcutModeChoice, TranscriptionMode, TranscriptionModeChoice, VoiceSettings,
+    DEFAULT_REALTIME_INSTRUCTION, ReferencePolicy, ShortcutMode, ShortcutModeChoice, TranscriptionMode, TranscriptionModeChoice, VoicePromptField, VoiceSettings,
 };
 
 mod audio;

@@ -1,10 +1,9 @@
-//! Explicit, conflict-safe Codex notify integration for Polar Station.
+//! Read-only inspection of legacy personal Codex configuration.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Array, DocumentMut, Item, Value};
+use toml_edit::{DocumentMut, Item};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodexNotifyConfigStatus {
@@ -58,36 +57,6 @@ pub fn inspect_codex_notify(path: &Path, expected: &[String]) -> CodexNotifyConf
     }
 }
 
-pub fn configure_codex_notify(
-    path: &Path,
-    expected: &[String],
-) -> Result<CodexNotifyConfigStatus, String> {
-    match inspect_codex_notify(path, expected) {
-        CodexNotifyConfigStatus::Configured => return Ok(CodexNotifyConfigStatus::Configured),
-        CodexNotifyConfigStatus::Conflict => return Ok(CodexNotifyConfigStatus::Conflict),
-        CodexNotifyConfigStatus::Invalid => return Ok(CodexNotifyConfigStatus::Invalid),
-        CodexNotifyConfigStatus::Unsafe => return Ok(CodexNotifyConfigStatus::Unsafe),
-        CodexNotifyConfigStatus::Missing => {}
-    }
-    let mut document = match fs::read_to_string(path) {
-        Ok(value) => value
-            .parse::<DocumentMut>()
-            .map_err(|_| "Codex configuration is invalid TOML".to_owned())?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => DocumentMut::new(),
-        Err(_) => return Err("Codex configuration could not be read".to_owned()),
-    };
-    if document.get("notify").is_some() {
-        return Ok(CodexNotifyConfigStatus::Conflict);
-    }
-    let mut command = Array::new();
-    for argument in expected {
-        command.push(argument.as_str());
-    }
-    document["notify"] = Item::Value(Value::Array(command));
-    atomic_replace(path, document.to_string().as_bytes())?;
-    Ok(CodexNotifyConfigStatus::Configured)
-}
-
 fn notify_matches(item: &Item, expected: &[String]) -> bool {
     let Some(array) = item.as_array() else {
         return false;
@@ -113,52 +82,6 @@ fn unsafe_path(path: &Path) -> bool {
         }
     }
     false
-}
-
-fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| "Codex configuration path has no parent".to_owned())?;
-    fs::create_dir_all(parent)
-        .map_err(|_| "Codex configuration directory could not be created".to_owned())?;
-    if unsafe_path(path) {
-        return Err("Codex configuration path is unsafe".to_owned());
-    }
-    let file_name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .ok_or_else(|| "Codex configuration filename is invalid".to_owned())?;
-    let temporary = parent.join(format!(
-        ".{file_name}.polar-station-{}.tmp",
-        std::process::id()
-    ));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(&temporary)
-        .map_err(|_| "Codex configuration temporary file could not be created".to_owned())?;
-    let result = (|| {
-        file.write_all(bytes)
-            .map_err(|_| "Codex configuration temporary file could not be written".to_owned())?;
-        file.sync_all().map_err(|_| {
-            "Codex configuration temporary file could not be synchronized".to_owned()
-        })?;
-        if unsafe_path(path) {
-            return Err("Codex configuration path changed during update".to_owned());
-        }
-        fs::rename(&temporary, path)
-            .map_err(|_| "Codex configuration could not be atomically replaced".to_owned())?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
 }
 
 

@@ -6,6 +6,9 @@ edition = "2021"
 publish = false
 
 [dependencies]
+polar-station-settings.workspace = true
+polar-dictate.workspace = true
+serde.workspace = true
 polar-transcreation.workspace = true
 rusqlite.workspace = true
 polar-sqlite-runtime.workspace = true

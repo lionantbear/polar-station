@@ -31,6 +31,8 @@ public struct ControlHeaderView: View {
     public let openConnections: @MainActor () -> Void
     @State private var awaitingDetachConfirmation = false
     @State private var awaitingDeleteConfirmation = false
+    private let hideControlCenter: @MainActor () -> Void
+    private let previewWorkspace: (@MainActor (String) -> Void)?
     @State private var archiveTarget: String?
 
     public init(
@@ -48,8 +50,12 @@ public struct ControlHeaderView: View {
         @escaping @MainActor (
             ControlCenterIntentV1,
             @escaping @MainActor (String?) -> Void
-        ) -> Void
+        ) -> Void,
+        hideControlCenter: @escaping @MainActor () -> Void = {},
+        previewWorkspace: (@MainActor (String) -> Void)? = nil
     ) {
+        self.hideControlCenter = hideControlCenter
+        self.previewWorkspace = previewWorkspace
         self.projection = projection
         self.deleteWorkspaceAction = deleteWorkspaceAction
         self.newWorkspaceWindowAction = newWorkspaceWindowAction
@@ -65,9 +71,25 @@ public struct ControlHeaderView: View {
 
     public var body: some View {
         HStack(spacing: 4) {
-            workspacePicker
+            if let previewWorkspace, let nativeWorkspaceView {
+                WorkspaceLayoutPicker(title: selectedWorkspaceName, choices: nativeWorkspaceView.workspaceChoices, select: previewWorkspace)
+                    .frame(maxWidth: 105)
+            } else {
+                workspacePicker
+            }
 
+            Spacer(minLength: 0)
             connectionBadge(projection.connection, attentionBadge: attentionBadge)
+                .frame(width: 30, height: 30)
+            Button {
+                tabTitleDraft = nextTabTitle
+                addingTab = true
+            } label: {
+                Image(systemName: "plus").frame(width: 30, height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Add Tab")
+            .help("Add Tab")
             Menu {
                 if let renameAction = projection.renameAction {
                     editorButton(
@@ -79,14 +101,6 @@ public struct ControlHeaderView: View {
                     }
                 }
 
-
-                editorButton(
-                    projection.addTab,
-                    systemImage: "plus"
-                ) {
-                    tabTitleDraft = nextTabTitle
-                    addingTab = true
-                }
 
                 ProjectedActionButton(
                     action: projection.refresh,
@@ -105,8 +119,18 @@ public struct ControlHeaderView: View {
                         emitIntent: invoke
                     )
                 }
-            } label: { Image(systemName: "ellipsis") }
+            } label: { Image(systemName: "ellipsis").frame(width: 30, height: 30) }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .frame(width: 30, height: 30)
+            .accessibilityLabel("Workspace actions")
             .help("Workspace actions")
+            Button { hideControlCenter() } label: {
+                Image(systemName: "xmark").frame(width: 30, height: 30).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Hide Control Center")
+            .help("Hide Control Center")
 
         }
         .padding(.horizontal, 6)
@@ -380,7 +404,7 @@ public struct ControlHeaderView: View {
     }
 
     private var nextTabTitle: String {
-        "Tab"
+        "Tab \((nativeWorkspaceView?.tabs.count ?? 0) + 1)"
     }
 
     private func trimmed(_ value: String) -> String {
@@ -459,6 +483,9 @@ public struct WorkspaceSSHTargetEditorView: View {
                 "workspace-ssh-target-destination"
             )
             .disabled(submitting)
+            if projection.routeProfile?.legacy == false {
+                Text("Manage these addresses in Settings → Agents and connections.")
+            } else {
             Toggle("Use explicit LAN/WAN route", isOn: $routeEnabled)
                 .accessibilityIdentifier("workspace-ssh-target-route-enabled")
                 .disabled(submitting)
@@ -486,6 +513,7 @@ public struct WorkspaceSSHTargetEditorView: View {
                 .textFieldStyle(.roundedBorder)
                 .accessibilityIdentifier("workspace-ssh-target-doh-secondary")
                 .disabled(submitting || !routeEnabled)
+            }
             Text(recovery.status)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -536,7 +564,7 @@ public struct WorkspaceSSHTargetEditorView: View {
         guard recovery.canSubmit else { return }
         submitting = true
         error = nil
-        let routeProfile = routeEnabled
+        let routeProfile = projection.routeProfile?.legacy == false ? projection.routeProfile : routeEnabled
             ? WorkspaceSSHTargetRouteProfileV1(
                 lanAddress: lanAddress.trimmingCharacters(in: .whitespacesAndNewlines),
                 lanPort: UInt16(lanPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0,
@@ -649,6 +677,62 @@ struct ProjectedActionButton: View {
                         Color.secondary.opacity(0.12),
                         in: RoundedRectangle(cornerRadius: 8)
                     )
+            }
+        }
+    }
+}
+
+
+public struct WorkspaceLayoutPicker: View {
+    let title: String
+    let choices: [NativeWorkspaceChoiceView]
+    let select: @MainActor (String) -> Void
+    @State private var open = false
+    @State private var archived = false
+
+    public init(title: String, choices: [NativeWorkspaceChoiceView], select: @escaping @MainActor (String) -> Void) {
+        self.title = title
+        self.choices = choices
+        self.select = select
+    }
+
+    public var body: some View {
+        Button {
+            archived = false
+            open.toggle()
+        } label: {
+            Label(title, systemImage: "chevron.up.chevron.down").lineLimit(1)
+        }
+        .accessibilityLabel("Workspace: \(title)")
+        .popover(isPresented: $open) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    rows(choices.filter { !$0.archived })
+                    if choices.contains(where: \.archived) {
+                        Button {
+                            archived.toggle()
+                        } label: {
+                            Label("Archived", systemImage: archived ? "minus" : "plus")
+                        }
+                        .accessibilityValue(archived ? "Expanded" : "Collapsed")
+                        if archived { rows(choices.filter(\.archived)) }
+                    }
+                }
+                .padding(10)
+                .frame(minWidth: 210, alignment: .leading)
+            }
+            .frame(minHeight: 50, maxHeight: 320)
+        }
+    }
+
+    private func rows(_ items: [NativeWorkspaceChoiceView]) -> some View {
+        ForEach(items, id: \.workspaceID) { item in
+            Button {
+                open = false
+                select(item.workspaceID)
+            } label: {
+                if item.selected { Label(item.name, systemImage: "checkmark") }
+                else { Text(item.name) }
             }
         }
     }

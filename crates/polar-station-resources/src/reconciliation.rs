@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use crate::{AndroidMirrorSpec, FileMappingSpec, PortForwardSpec, ResourceCatalog, ResourceId};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ResourceSpec {
     FileMapping(FileMappingSpec),
     PortForward(PortForwardSpec),

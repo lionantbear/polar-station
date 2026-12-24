@@ -28,11 +28,16 @@ typedef struct {
     void (*pa_context_disconnect)(void *);
     void (*pa_context_unref)(void *);
     void *(*pa_context_get_source_info_list)(void *, SourceNotify, void *);
+    void *(*pa_context_get_source_info_by_name)(void *, const char *, SourceNotify, void *);
+    void (*pa_context_set_subscribe_callback)(void *, void (*)(void *,int,uint32_t,void *), void *);
+    void *(*pa_context_subscribe)(void *, int, void (*)(void *,int,void *), void *);
     void (*pa_operation_unref)(void *);
     const char *(*pa_strerror)(int);
     void *(*pa_stream_new)(void *, const char *, const SampleSpec *, const void *);
     void (*pa_stream_set_state_callback)(void *, Notify, void *);
     void (*pa_stream_set_read_callback)(void *, ReadNotify, void *);
+    uint32_t (*pa_stream_get_device_index)(const void *);
+    const char *(*pa_stream_get_device_name)(const void *);
     int (*pa_stream_get_state)(const void *);
     int (*pa_stream_connect_record)(void *, const char *, const void *, int);
     int (*pa_stream_peek)(void *, const void **, size_t *);
@@ -48,7 +53,8 @@ struct PolarStationAudio {
     PolarStationAudioCallback callback;
     PolarStationAudioChunkCallback chunk;
     PolarStationAudioDeviceCallback devices;
-    bool listing_started;
+    uint32_t opened_source;
+    bool listing_started, refreshing, refresh_again;
     char *device;
     void *callback_context;
     uint8_t *pcm;
@@ -109,10 +115,31 @@ static void stream_state(void *stream, void *userdata) {
     if (audio->stopped || audio->failed) return;
     int state = audio->api.pa_stream_get_state(stream);
     if (state == 2 && !audio->ready) { /* PA_STREAM_READY */
+        const char *source = audio->api.pa_stream_get_device_name ? audio->api.pa_stream_get_device_name(stream) : NULL;
+        if (audio->device && (!source || strcmp(audio->device,source) != 0)) {
+            fail(audio, "voice.input_device_missing");
+            return;
+        }
+        audio->opened_source = audio->api.pa_stream_get_device_index ? audio->api.pa_stream_get_device_index(stream) : UINT32_MAX;
         audio->ready = true;
+        fprintf(stderr,"Dictate capture source=%s\n", source ? source : "unknown");
         audio->callback(audio->callback_context, POLAR_DICTATE_AUDIO_READY);
     } else if (state == 3 || state == 4) { /* FAILED / TERMINATED */
-        pulse_fail(audio);
+        if (audio->ready && (audio->api.pa_context_errno(audio->context) == 12 /* KILLED */ || audio->api.pa_context_errno(audio->context) == 5 /* NOENTITY */)) fail(audio, "voice.input_disconnected");
+        else if (audio->device && audio->api.pa_context_errno(audio->context) == 5 /* PA_ERR_NOENTITY */) fail(audio,"voice.input_device_missing");
+        else pulse_fail(audio);
+    }
+}
+static void refresh_sources(PolarStationAudio *);
+static void default_source(void *context, const SourceInfo *info, int eol, void *userdata) {
+    (void)context;
+    PolarStationAudio *audio = userdata;
+    if (audio->stopped) return;
+    if (info) audio->devices(audio->callback_context,NULL,info->description,false);
+    if (eol) {
+        audio->devices(audio->callback_context,NULL,NULL,true);
+        audio->refreshing = false;
+        if (audio->refresh_again) refresh_sources(audio);
     }
 }
 static void source_info(void *context, const SourceInfo *info, int eol, void *userdata) {
@@ -120,8 +147,32 @@ static void source_info(void *context, const SourceInfo *info, int eol, void *us
     PolarStationAudio *audio = userdata;
     if (audio->stopped) return;
     if (eol < 0) { pulse_fail(audio); return; }
+    if (eol) {
+        void *op = audio->api.pa_context_get_source_info_by_name(context,"@DEFAULT_SOURCE@",default_source,audio);
+        if (op) audio->api.pa_operation_unref(op); else default_source(context,NULL,-1,audio);
+        return;
+    }
     if (audio->devices) audio->devices(audio->callback_context,
         info ? info->name : NULL, info ? info->description : NULL, eol > 0);
+}
+static void refresh_sources(PolarStationAudio *audio) {
+    if (audio->refreshing) { audio->refresh_again = true; return; }
+    audio->refresh_again = false;
+    audio->refreshing = true;
+    audio->devices(audio->callback_context,NULL,NULL,false);
+    void *op = audio->api.pa_context_get_source_info_list(audio->context,source_info,audio);
+    if (op) audio->api.pa_operation_unref(op); else pulse_fail(audio);
+}
+static void source_changed(void *context, int event, uint32_t index, void *userdata) {
+    (void)context;
+    PolarStationAudio *audio = userdata;
+    int facility = event & 15;
+    if (!audio->devices) {
+        if (audio->ready && facility == 1 && (event & 0x30) == 0x20 && index == audio->opened_source) fail(audio,"voice.input_disconnected");
+        return;
+    }
+    if (!audio->stopped && (facility == 7 || (facility == 1 && (event & 0x30) != 0x10)))
+        refresh_sources(audio);
 }
 static void context_state(void *context, void *userdata) {
     PolarStationAudio *audio = userdata;
@@ -130,10 +181,16 @@ static void context_state(void *context, void *userdata) {
     if (state == 4 && audio->devices) {
         if (!audio->listing_started) {
             audio->listing_started = true;
-            void *operation = audio->api.pa_context_get_source_info_list(context, source_info, audio);
+            audio->api.pa_context_set_subscribe_callback(context,source_changed,audio);
+            void *operation = audio->api.pa_context_subscribe(context,(1 << 1) | (1 << 7),NULL,NULL);
+            refresh_sources(audio);
             if (!operation) pulse_fail(audio); else audio->api.pa_operation_unref(operation);
         }
     } else if (state == 4 && !audio->stream) { /* PA_CONTEXT_READY */
+        audio->api.pa_context_set_subscribe_callback(context,source_changed,audio);
+        void *subscription = audio->api.pa_context_subscribe(context,1 << 1,NULL,NULL);
+        if (!subscription) { pulse_fail(audio); return; }
+        audio->api.pa_operation_unref(subscription);
         SampleSpec spec = { .format = 3, .rate = 16000, .channels = 1 }; /* PA_SAMPLE_S16LE */
         audio->stream = audio->api.pa_stream_new(context, "Dictate microphone", &spec, NULL);
         if (!audio->stream) { pulse_fail(audio); return; }
@@ -142,7 +199,7 @@ static void context_state(void *context, void *userdata) {
         /* Request 20 ms fragments so short hold-to-talk recordings do not
          * wait for the server's default multi-second recording buffer. */
         BufferAttributes attributes = { UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 640 };
-        if (audio->api.pa_stream_connect_record(audio->stream, audio->device, &attributes, audio->device ? 512 /* DONT_MOVE */ : 0) < 0) pulse_fail(audio);
+        if (audio->api.pa_stream_connect_record(audio->stream, audio->device, &attributes, 512 /* DONT_MOVE: pin the selected physical source for this recording */) < 0) pulse_fail(audio);
     } else if (state == 5 || state == 6) { /* FAILED / TERMINATED */
         pulse_fail(audio);
     }
@@ -175,11 +232,16 @@ PolarStationAudio *polar_station_dictate_audio_new(PolarStationAudioCallback cal
     LOAD(audio->pulse_library, pa_context_disconnect);
     LOAD(audio->pulse_library, pa_context_unref);
     LOAD(audio->pulse_library, pa_context_get_source_info_list);
+    LOAD(audio->pulse_library, pa_context_get_source_info_by_name);
+    LOAD(audio->pulse_library, pa_context_set_subscribe_callback);
+    LOAD(audio->pulse_library, pa_context_subscribe);
     LOAD(audio->pulse_library, pa_operation_unref);
     LOAD(audio->pulse_library, pa_strerror);
     LOAD(audio->pulse_library, pa_stream_new);
     LOAD(audio->pulse_library, pa_stream_set_state_callback);
     LOAD(audio->pulse_library, pa_stream_set_read_callback);
+    LOAD(audio->pulse_library, pa_stream_get_device_index);
+    LOAD(audio->pulse_library, pa_stream_get_device_name);
     LOAD(audio->pulse_library, pa_stream_get_state);
     LOAD(audio->pulse_library, pa_stream_connect_record);
     LOAD(audio->pulse_library, pa_stream_peek);

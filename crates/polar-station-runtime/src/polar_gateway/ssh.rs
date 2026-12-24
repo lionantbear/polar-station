@@ -52,7 +52,10 @@ impl ForwardOwner {
         let directory = tempfile::Builder::new().prefix("p-").tempdir_in(&root)?;
         let socket_path = directory.path().join("p.sock");
         super::config::validate_socket_path(&socket_path)?;
-        let rule = format!("{}:{}", socket_path.display(), remote_socket_path.display());
+        let rule = polar_ssh::SshLocalForward {
+            bind: polar_ssh::SshForwardAddress::Unix(socket_path.clone()),
+            target: polar_ssh::SshForwardAddress::Unix(remote_socket_path.to_path_buf()),
+        };
         let (stop, mut stopped) = watch::channel(false);
         let (revoked, revocation) = watch::channel(false);
         let route = Arc::new(RouteLease {socket_path, stop, revoked: revocation,
@@ -131,7 +134,7 @@ impl ForwardOwner {
         }
     }
 }
-async fn change_forward(lease: &SshConnectionLease, rule: &str, cancel: bool) -> Result<()> {
-    lease.change_forward(cancel, rule).await?;
+async fn change_forward(lease: &SshConnectionLease, rule: &polar_ssh::SshLocalForward, cancel: bool) -> Result<()> {
+    lease.change_local_forward(cancel, rule).await?;
     Ok(())
 }

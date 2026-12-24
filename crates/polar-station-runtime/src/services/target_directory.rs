@@ -1,6 +1,6 @@
 //! Target-owned directory facts; no terminal or independent SSH connection.
 use anyhow::{Context, Result};
-use polar_tmux_core::TmuxTarget;
+use polar_tmux_core::{TmuxClient, TmuxTarget};
 use polar_station_protocol::SessionDirectoryV1;
 use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
@@ -9,16 +9,16 @@ use tokio::{io::AsyncReadExt, process::Command};
 const MAX_DIRECTORY_BYTES: usize = 128 * 1024;
 
 pub(super) async fn read(
-    target: &TmuxTarget,
+    client: &TmuxClient,
     id: &str,
     path: Option<&str>,
     list: bool,
 ) -> Result<SessionDirectoryV1> {
     let directory = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        if matches!(target, TmuxTarget::Local) {
+        if matches!(client.target(), TmuxTarget::Local) {
             read_local(id, path, list).await
         } else {
-            read_remote(target, id, path, list).await
+            read_remote(client, id, path, list).await
         }
     })
     .await
@@ -83,7 +83,7 @@ async fn read_local(id: &str, path: Option<&str>, list: bool) -> Result<SessionD
     Ok(directory)
 }
 
-fn quote(s: &str) -> String {
+pub(super) fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 fn remote_script(path: Option<&str>, list: bool) -> String {
@@ -98,12 +98,12 @@ fn remote_script(path: Option<&str>, list: bool) -> String {
     )
 }
 async fn read_remote(
-    target: &TmuxTarget,
+    client: &TmuxClient,
     id: &str,
     path: Option<&str>,
     list: bool,
 ) -> Result<SessionDirectoryV1> {
-    let bytes = target_output(target, &remote_script(path, list)).await?;
+    let bytes = client_output(client, &remote_script(path, list)).await?;
     let mut fields = bytes.split(|b| *b == 0).filter(|s| !s.is_empty());
     let home = String::from_utf8(
         fields
@@ -126,26 +126,24 @@ async fn read_remote(
     directories.dedup();
     Ok(facts(id, home, path, directories))
 }
+
+pub(super) async fn client_output(client: &TmuxClient, script: &str) -> Result<Vec<u8>> {
+    if let Some(result) = client.execute_remote_script(script, std::time::Duration::from_secs(10), MAX_DIRECTORY_BYTES).await {
+        let output = result?;
+        anyhow::ensure!(output.status.success(), "Remote query is unavailable or permission was denied");
+        return Ok(output.stdout);
+    }
+    target_output(client.target(), script).await
+}
 /// Read-only target query on the existing verified transport, bounded like directory reads.
 pub(super) async fn target_output(target: &TmuxTarget, script: &str) -> Result<Vec<u8>> {
-    let mut command=target_command(target,script,false)?;
+    let mut command=target_command(target,script)?;
     tokio::time::timeout(std::time::Duration::from_secs(10), output(&mut command))
         .await.context("Target query timed out")?
 
 }
-pub(super) fn target_command(target:&TmuxTarget,script:&str,interactive:bool)->Result<Command> {
+pub(super) fn target_command(target:&TmuxTarget,script:&str)->Result<Command> {
     let command = match target {
-        TmuxTarget::MultiplexedSsh {
-            destination,
-            control_socket,
-        } => {
-            let endpoint = polar_ssh::SshEndpoint::managed(destination, control_socket)?;
-            let pty = if interactive { polar_ssh::RemotePty::Required } else { polar_ssh::RemotePty::None };
-            let spec = endpoint.command(format!("/bin/sh -c {}", polar_ssh::quote_posix(script)), pty);
-            let mut command = Command::new(spec.program);
-            command.args(spec.args);
-            command
-        }
         TmuxTarget::Wsl { distribution } => {
             let mut c = Command::new("wsl.exe");
             if let Some(d) = distribution {
@@ -161,7 +159,7 @@ pub(super) fn target_command(target:&TmuxTarget,script:&str,interactive:bool)->R
     };
     Ok(command)
 }
-async fn output(command: &mut Command) -> Result<Vec<u8>> {
+pub(super) async fn output(command: &mut Command) -> Result<Vec<u8>> {
     command
         .kill_on_drop(true)
         .stdin(Stdio::null())

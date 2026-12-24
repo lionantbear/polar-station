@@ -37,11 +37,7 @@ fn guard_file(store: &LocalCas) -> Result<File> {
 /// Reuse the root inode itself; no per-query or per-generation lease file.
 pub(super) fn pin(store: &LocalCas, root: &ContentRef) -> Result<File> {
     let file = store.open_shared_file(root)?.ok_or(Error::NotFound)?;
-    #[cfg(any(test, feature = "query-metrics"))]
-    let started = std::time::Instant::now();
     file.lock_shared()?;
-    #[cfg(any(test, feature = "query-metrics"))]
-    super::partitions::write_metrics::record("pin_wait", started.elapsed(), 0, 0);
     Ok(file)
 }
 
@@ -52,11 +48,7 @@ pub(crate) use registry::{keep, register_head, selecting};
 
 pub(crate) fn acquire(store: &LocalCas) -> Result<File> {
     let guard = guard_file(store)?;
-    #[cfg(any(test, feature = "query-metrics"))]
-    let started = std::time::Instant::now();
     guard.lock_shared()?;
-    #[cfg(any(test, feature = "query-metrics"))]
-    super::partitions::write_metrics::record("acquire_wait", started.elapsed(), 0, 0);
     Ok(guard)
 }
 

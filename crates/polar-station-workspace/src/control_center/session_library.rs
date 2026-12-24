@@ -1,5 +1,7 @@
 mod catalog;
 pub use catalog::*;
+mod list;
+pub use list::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{ExecutionTargetId, SessionKey, TransportStatus};
@@ -28,6 +30,7 @@ pub enum SessionDiscoveryStatus {
 pub enum SessionKind {
     #[default]
     Terminal,
+    Command,
     CodexPlane,
     ClaudePlane,
 }
@@ -37,9 +40,9 @@ impl SessionKind {
     pub fn from_terminal_name(name: &str) -> Option<(Self, &str)> {
         let (kind, id) = if let Some(id) = name.strip_prefix("codex-") {
             (Self::CodexPlane, id)
-        } else if let Some(id) = name.strip_prefix("claude-") {
-            (Self::ClaudePlane, id)
-        } else { return None };
+        } else {
+            (Self::ClaudePlane, name.strip_prefix("claude-")?)
+        };
         let parsed = uuid::Uuid::parse_str(id).ok()?;
         (parsed.hyphenated().to_string() == id).then_some((kind, id))
     }
@@ -49,7 +52,7 @@ impl SessionKind {
         match self {
             Self::CodexPlane => Some(format!("codex-{id}")),
             Self::ClaudePlane => Some(format!("claude-{id}")),
-            Self::Terminal => None,
+            Self::Terminal | Self::Command => None,
         }
     }
 
@@ -59,6 +62,7 @@ impl SessionKind {
             | crate::ProcessRestoreSpec::CodexForwardedCli { .. }
             | crate::ProcessRestoreSpec::Codex { .. } => Self::CodexPlane,
             crate::ProcessRestoreSpec::Claude { .. } => Self::ClaudePlane,
+            crate::ProcessRestoreSpec::Command { .. } => Self::Command,
             _ => Self::Terminal,
         }
     }

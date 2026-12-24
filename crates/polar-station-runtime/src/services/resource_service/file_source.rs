@@ -11,7 +11,7 @@ impl ResourceService {
         input: &FileReferenceInput,
         codex: Option<&super::super::codex_control::CodexControlService>,
         context: Option<SessionFileContext<'_>>,
-    ) -> Result<ResolvedFileSource, FileOpenFailure> {
+    ) -> Result<(ResolvedFileSource, Option<polar_station_store_sqlite::DownloadCodexSession>), FileOpenFailure> {
         let unavailable = || {
             FileOpenFailure::new(
                 FileOpenStage::Source,
@@ -19,8 +19,22 @@ impl ResourceService {
                 "The original source Session is unavailable.",
             )
         };
-        let FileReferenceInput::Recognized { recognized, .. } = input else { return Err(unavailable()); };
-        origin = self.session_file_origin(origin, &recognized.reference.path, codex, context).await?.0;
+        let primary = input.recognized_references().next().ok_or_else(unavailable)?;
+        let needs_directory = input.recognized_references().find(|reference| !reference.path.starts_with('/'));
+        let path = &needs_directory.unwrap_or(primary).path;
+        // Absolute paths remain usable if a shell has no recoverable cwd. Resolve
+        // the directory only for an explicit edit or a stored correction.
+        let lookup_cwd = matches!(input, FileReferenceInput::Recognized { correction: Some(_), .. }
+            | FileReferenceInput::Recognized { correction_scope_requested: true, .. })
+            && path.starts_with('/') && origin.terminal_session_id.is_some();
+        let original = origin.clone();
+        let (resolved_origin, _, download_session) = self.resolve_session_file_source(origin, path, codex, context).await?;
+        origin = resolved_origin;
+        if lookup_cwd && origin.cwd.is_none() {
+            if let Ok((binding, _)) = self.session_file_origin(original, ".", codex, context).await {
+                if binding.execution_target_id == origin.execution_target_id { origin.cwd = binding.cwd; }
+            }
+        }
         if !self
             .current_targets()
             .contains_key(&origin.execution_target_id)
@@ -28,7 +42,7 @@ impl ResourceService {
             return Err(unavailable());
         }
         origin.terminal_session_id = None;
-        let home = if recognized.reference.path.starts_with("~/") || recognized.reference.path == "~" {
+        let home = if input.recognized_references().any(|reference| reference.path.starts_with("~/") || reference.path == "~") {
             if origin.execution_target_id == crate::target_registry::LOCAL_TARGET_ID {
                 std::env::var("HOME").ok()
             } else {
@@ -43,16 +57,16 @@ impl ResourceService {
                     .resource_ssh_lease(ssh)
                     .await
                     .map_err(|_| unavailable())?;
-                let transport = if let Some(lease) = &lease {
-                    polar_tmux_core::TmuxTarget::from(lease.endpoint())
+                let client = if let Some(lease) = &lease {
+                    target.client_for_lease(ssh, lease.clone()).map_err(|_| unavailable())?
                 } else {
-                    target.configured_target().clone()
+                    target.configured_client().clone()
                 };
                 if let Some(lease) = &lease {
                     ssh.validate(lease).await.map_err(|_| unavailable())?;
                 }
                 let facts = super::super::target_directory::read(
-                    &transport,
+                    &client,
                     &origin.execution_target_id,
                     None,
                     false,
@@ -69,12 +83,12 @@ impl ResourceService {
         };
         // These existing local/tmux/SSH adapters are POSIX adapters. Windows
         // grammar support is independent of an unavailable Windows provider.
-        Ok(ResolvedFileSource {
+        Ok((ResolvedFileSource {
             target_configuration_revision: self.file_source_revision(&origin.execution_target_id),
             origin,
             flavor: PathFlavor::Posix,
             home,
-        })
+        }, download_session))
     }
 }
 
@@ -82,13 +96,25 @@ impl ResourceService {
     /// Shared identity/cwd adapter for both the current flow and legacy wires.
     pub(super) async fn session_file_origin(
         &self,
-        mut origin: FileOrigin,
+        origin: FileOrigin,
         path: &str,
         codex: Option<&super::super::codex_control::CodexControlService>,
         context: Option<SessionFileContext<'_>>,
     ) -> Result<(FileOrigin, String), FileOpenFailure> {
+        self.resolve_session_file_source(origin, path, codex, context)
+            .await
+            .map(|(origin, path, _)| (origin, path))
+    }
+
+    async fn resolve_session_file_source(
+        &self,
+        mut origin: FileOrigin,
+        path: &str,
+        codex: Option<&super::super::codex_control::CodexControlService>,
+        context: Option<SessionFileContext<'_>>,
+    ) -> Result<(FileOrigin, String, Option<polar_station_store_sqlite::DownloadCodexSession>), FileOpenFailure> {
         let Some(session) = origin.terminal_session_id.clone() else {
-            return Ok((origin, path.into()));
+            return Ok((origin, path.into(), None));
         };
         let invalid = || {
             FileOpenFailure::new(
@@ -104,12 +130,12 @@ impl ResourceService {
                 .map_err(|_| invalid())?,
         );
         if let Some(codex) = codex {
-            if let Some(value) = codex
-                .terminal_file_reference(&key, path)
+            if let Some((origin, path, session)) = codex
+                .terminal_file_source(&key, path)
                 .await
                 .map_err(|e| FileOpenFailure::new(FileOpenStage::Source, &e.code, e.message))?
             {
-                return Ok(value);
+                return Ok((origin, path, Some(session)));
             }
         }
         origin.cwd = if path.starts_with('/') {
@@ -123,6 +149,6 @@ impl ResourceService {
                     .map_err(|_| invalid())?,
             )
         };
-        Ok((origin, path.into()))
+        Ok((origin, path.into(), None))
     }
 }

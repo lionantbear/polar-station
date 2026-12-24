@@ -320,6 +320,7 @@ public struct ResourceFileAccessV1:Codable,Equatable,Sendable {
 }
 public enum ResourcesCommandV1: Codable, Equatable, Sendable {
     case getProjection
+    case fileBrowser(PolarTmuxJSONValue)
     case resolveFileOpen(origin:ResourceFileOriginV1,input:PolarTmuxJSONValue)
     case planFileAccess(file:PolarTmuxJSONValue)
     case resolveFileCandidates(origin:ResourceFileOriginV1,candidates:[ResourceFileReferenceV1])
@@ -331,7 +332,7 @@ public enum ResourcesCommandV1: Codable, Equatable, Sendable {
     case openMirror(resourceID: String)
 
     private enum CodingKeys: String, CodingKey {
-        case type, catalog, path, cwd, origin, candidates, input, file, sourceSession="source_session"
+        case type, catalog, path, cwd, origin, candidates, input, file, request, sourceSession="source_session"
         case clientSupportsLocalFile="client_supports_local_file"
         case target="execution_target_id"
         case resourceID = "resource_id"
@@ -340,6 +341,8 @@ public enum ResourcesCommandV1: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(String.self, forKey: .type) {
+        case "file_browser":
+            self = try .fileBrowser(container.decode(PolarTmuxJSONValue.self, forKey: .request))
         case "resolve_file_open":
             self = try .resolveFileOpen(origin:container.decode(ResourceFileOriginV1.self,forKey:.origin),input:container.decode(PolarTmuxJSONValue.self,forKey:.input))
         case "plan_file_access":
@@ -391,6 +394,9 @@ public enum ResourcesCommandV1: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .fileBrowser(let request):
+            try container.encode("file_browser", forKey: .type)
+            try container.encode(request, forKey: .request)
         case let .resolveFileOpen(origin,input):
             try container.encode("resolve_file_open",forKey:.type);try container.encode(origin,forKey:.origin);try container.encode(input,forKey:.input)
         case let .planFileAccess(file):
@@ -457,6 +463,7 @@ public struct ResourcesRequestEnvelopeV1:
 }
 
 public enum ResourcesResultV1: Codable, Equatable, Sendable {
+    case fileBrowser(PolarTmuxJSONValue, transfersEnabled: Bool = false)
     case fileOpen(PolarTmuxJSONValue)
     case fileAccess(ResourceFileAccessV1)
     case projection(ResourcesControlProjectionV1)
@@ -468,12 +475,19 @@ public enum ResourcesResultV1: Codable, Equatable, Sendable {
     )
 
     private enum CodingKeys: String, CodingKey {
+        case result
+        case transfersEnabled = "transfers_enabled"
         case type, projection, error, tail, access, resolution
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         switch try container.decode(String.self, forKey: .type) {
+        case "file_browser":
+            self = try .fileBrowser(
+                container.decode(PolarTmuxJSONValue.self, forKey: .result),
+                transfersEnabled: container.decodeIfPresent(Bool.self, forKey: .transfersEnabled) ?? false
+            )
         case "file_open":self = try .fileOpen(container.decode(PolarTmuxJSONValue.self,forKey:.resolution))
         case "file_access":self = try .fileAccess(container.decode(ResourceFileAccessV1.self,forKey:.access))
         case "projection":
@@ -517,6 +531,10 @@ public enum ResourcesResultV1: Codable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .fileBrowser(let result, let enabled):
+            if enabled { try container.encode(true, forKey: .transfersEnabled) }
+            try container.encode("file_browser", forKey: .type)
+            try container.encode(result, forKey: .result)
         case .fileOpen(let resolution):try container.encode("file_open",forKey:.type);try container.encode(resolution,forKey:.resolution)
         case .fileAccess(let access):try container.encode("file_access",forKey:.type);try container.encode(access,forKey:.access)
         case .projection(let projection):

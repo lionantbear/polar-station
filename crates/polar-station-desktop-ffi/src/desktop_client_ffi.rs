@@ -1,20 +1,22 @@
 //! Narrow C ABI for native Polar Station presentation adapters.
 //!
-//! The ABI carries typed JSON control frames and client-state events only. It
-//! intentionally has no terminal-byte function: Pane Host remains the sole
-//! terminal bridge.
+//! Control messages use typed JSON. Direct Termio connections use the
+//! byte-oriented ABI in the terminal module.
+
+mod terminal;
+mod workspace;
 
 use std::{
     ffi::{c_char, c_void, CStr, CString},
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 use polar_station_protocol::LocalClientFrame;
 
 use crate::desktop_client::{
-    DesktopClient, DesktopClientConfig, DesktopContentRequest, DesktopNativeStateRequest,
+    DesktopClient, DesktopClientConfig, DesktopContentRequest, DesktopLayoutRequest,
 };
 
 // One process-wide desktop owns backend selection. Legacy Voice factories
@@ -203,7 +205,7 @@ pub extern "C" fn polar_station_trace_presentation(
 }
 
 pub struct DesktopClientHandle {
-    client: Mutex<DesktopClient>,
+    client: Arc<Mutex<DesktopClient>>,
 }
 
 /// Initial terminal projection before an observer is available. Release with
@@ -254,9 +256,9 @@ pub unsafe extern "C" fn polar_station_desktop_client_new(
         })
         .ok()?;
         *SELECTED_BACKEND.get_or_init(||Mutex::new(None)).lock().unwrap_or_else(|v|v.into_inner()) = Some(client.backend_socket_reader());
-        Some(Box::into_raw(Box::new(DesktopClientHandle {
-            client: Mutex::new(client),
-        })))
+        let client = Arc::new(Mutex::new(client));
+        terminal::register_process_client(Arc::downgrade(&client));
+        Some(Box::into_raw(Box::new(DesktopClientHandle { client })))
     }))
     .ok()
     .flatten()
@@ -397,7 +399,7 @@ pub unsafe extern "C" fn polar_station_desktop_client_send_content_json(
 /// The handle must be live and request_json must be a readable NUL-terminated
 /// UTF-8 string for this call. The request is copied before returning.
 #[no_mangle]
-pub unsafe extern "C" fn polar_station_desktop_client_native_state_json(
+pub unsafe extern "C" fn polar_station_desktop_client_layout_request_json(
     handle: *mut DesktopClientHandle,
     request_json: *const c_char,
 ) -> bool {
@@ -411,14 +413,14 @@ pub unsafe extern "C" fn polar_station_desktop_client_native_state_json(
         let Ok(json) = unsafe { CStr::from_ptr(request_json) }.to_str() else {
             return false;
         };
-        let Ok(request) = serde_json::from_str::<DesktopNativeStateRequest>(json) else {
+        let Ok(request) = serde_json::from_str::<DesktopLayoutRequest>(json) else {
             return false;
         };
         handle
             .client
             .lock()
             .unwrap_or_else(|v| v.into_inner())
-            .try_native_state(request)
+            .try_layout(request)
             .is_ok()
     }))
     .unwrap_or(false)

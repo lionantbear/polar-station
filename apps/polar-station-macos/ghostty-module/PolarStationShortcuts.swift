@@ -2,7 +2,11 @@
     import AppKit
     import CPolarStationDesktopClient
 
+    enum PolarStationPaneBadgeMode { case hidden, numberOnly, identity }
+
     enum PolarStationShortcutAction: Equatable {
+        case openColumbus
+        case openLocalDiagnostics
         case controlCenterToggle
         case workspaceModeToggle
         case focusPrevious
@@ -19,6 +23,8 @@
         case editIdeaInstruction
         case quoteSelection
         case openFileReference
+        case newChat
+        case openFileBrowser
         case newWorkspace
         case renameWorkspace
         case refreshSessions
@@ -29,20 +35,22 @@
     @MainActor
     final class PolarStationShortcuts: NSObject {
         typealias Dispatch = @MainActor (PolarStationShortcutAction) -> Bool
-        typealias BadgesVisible = @MainActor (Bool) -> Void
+        typealias SetBadges = @MainActor (PolarStationPaneBadgeMode) -> Void
 
         private let context: @MainActor () -> StationShortcutHintContext
         private let dispatch: Dispatch
-        private let badgesVisible: BadgesVisible
+        private let setBadges: SetBadges
         private var keyMonitor: Any?
         private var flagsMonitor: Any?
-        private var modifiersHeld = false
+        // Keep the current chord's phase across Tab window changes.
+        private var hold: PolarStationPaneBadgeMode = .numberOnly
+        private var badgeMode: PolarStationPaneBadgeMode = .hidden
         private var hintView: PolarStationShortcutHints?
 
-        init(dispatch: @escaping Dispatch, badgesVisible: @escaping BadgesVisible, context: @escaping @MainActor () -> StationShortcutHintContext) {
+        init(dispatch: @escaping Dispatch, setBadges: @escaping SetBadges, context: @escaping @MainActor () -> StationShortcutHintContext) {
             self.context = context
             self.dispatch = dispatch
-            self.badgesVisible = badgesVisible
+            self.setBadges = setBadges
             super.init()
         }
 
@@ -61,30 +69,42 @@
             keyMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: .keyDown
             ) { [weak self] event in
-                guard let self, NSApp.modalWindow == nil,
-                      let window = NSApp.keyWindow, window.attachedSheet == nil,
-                      window.windowController is TerminalController,
-                      let match = Self.match(event)
-                else { return event }
-                if let input = window.firstResponder as? NSTextInputClient, input.hasMarkedText() {
-                    return event
+                guard let self else { return event }
+                let window = NSApp.keyWindow
+                let acceptsShortcuts = NSApp.modalWindow == nil && window?.attachedSheet == nil
+                    && window?.windowController is TerminalController
+                    && (window?.firstResponder as? NSTextInputClient)?.hasMarkedText() != true
+                let match = acceptsShortcuts ? Self.match(event) : nil
+                self.dismissHintsForKey(event.modifierFlags, match: match)
+                guard acceptsShortcuts, let window else { return event }
+                let modifiers = event.modifierFlags.intersection([.control, .shift, .command, .option])
+                // Empty Tabs and views such as Settings have no focused Ghostty Surface.
+                if modifiers == [.command], event.charactersIgnoringModifiers?.lowercased() == "t",
+                   let controller = window.windowController as? TerminalController {
+                    if event.isARepeat { return nil }
+                    if PolarStationRuntime.shared.nativeAction("new_tab", controller: controller) { return nil }
                 }
+                if event.keyCode == 48, modifiers == [.control] || modifiers == [.control, .shift],
+                   PolarStationRuntime.shared.cycleFoldedWorkspaceTab(for: window, previous: modifiers.contains(.shift)) {
+                    return nil
+                }
+                // Keep the original Command-Shift-L shortcut for existing users.
+                if modifiers == [.command, .shift], event.charactersIgnoringModifiers?.lowercased() == "l" {
+                    if !event.isARepeat { _ = self.dispatch(.newChat) }
+                    return nil
+                }
+                guard let match else { return event }
                 if event.isARepeat && !match.repeatable {
                     return nil
                 }
                 let handled = dispatch(match.action)
-                self.showHints(self.modifiersHeld)
                 if (match.action == .insertIdeaNode || match.action == .editIdeaInstruction) && !handled { return event }
                 return nil // A resolved Station action is consumed even when disabled.
             }
             flagsMonitor = NSEvent.addLocalMonitorForEvents(
                 matching: .flagsChanged
             ) { [weak self] event in
-                guard let self else { return event }
-                let flags = event.modifierFlags
-                    .intersection(.deviceIndependentFlagsMask)
-                modifiersHeld = flags.subtracting([.numericPad, .function, .capsLock]) == [.command, .option]
-                showHints(modifiersHeld && NSApp.isActive && NSApp.keyWindow != nil)
+                self?.updateModifiers(event.modifierFlags)
                 return event
             }
             NotificationCenter.default.addObserver(
@@ -104,7 +124,7 @@
         private func installContentMenu() {
             for index in 0..<polar_station_shortcut_count() {
                 let entry = polar_station_shortcut_at(index)
-                guard entry.action == 12 || entry.action == 13 || entry.action == 14 else { continue }
+                guard entry.action == 12 || entry.action == 13 || entry.action == 14 || entry.action == 22 || entry.action == 23 || entry.action == 24 else { continue }
                 let item = NSMenuItem(title: String(cString: entry.label),
                     action: #selector(contentMenu(_:)), keyEquivalent: String(cString: entry.key).lowercased())
                 item.keyEquivalentModifierMask = [.command, .option]
@@ -113,21 +133,56 @@
             }
         }
         @objc private func contentMenu(_ sender: NSMenuItem) {
-            _ = dispatch(sender.tag == 12 ? .openIdeaTree : sender.tag == 13 ? .resumeCodex : .openInquiry)
+            switch sender.tag {
+            case 12: _ = dispatch(.openIdeaTree)
+            case 13: _ = dispatch(.resumeCodex)
+            case 14: _ = dispatch(.openInquiry)
+            case 22: _ = dispatch(.openLocalDiagnostics)
+            case 23: _ = dispatch(.openFileBrowser)
+            case 24: _ = dispatch(.newChat)
+            default: break
+            }
         }
 
         @objc private func windowResignedKey(_ note: Notification) {
             showHints(false)
+            showBadges(.hidden)
         }
 
         @objc private func windowBecameKey(_ note: Notification) {
-            modifiersHeld = NSEvent.modifierFlags.intersection([.command, .option, .control, .shift]) == [.command, .option]
-            showHints(modifiersHeld && NSApp.isActive)
+            updateModifiers(NSEvent.modifierFlags)
+        }
+
+        private func updateModifiers(_ flags: NSEvent.ModifierFlags) {
+            let modifiers = flags.intersection([.command, .option, .control, .shift])
+            if !modifiers.contains([.command, .option]) { hold = .numberOnly }
+            let active = modifiers == [.command, .option] && NSApp.isActive
+                && NSApp.keyWindow?.windowController is TerminalController
+                && NSApp.keyWindow?.attachedSheet == nil && NSApp.modalWindow == nil
+            showBadges(active ? hold : .hidden)
+            showHints(active && hold == .numberOnly)
+        }
+
+        private func dismissHintsForKey(_ flags: NSEvent.ModifierFlags, match: Match?) {
+            guard flags.contains([.command, .option]) else {
+                if badgeMode != .hidden || hintView != nil { updateModifiers(flags) }
+                return
+            }
+            hold = match?.showsPaneIdentity == true ? .identity : .hidden
+            if hintView != nil { showHints(false) }
+            showBadges(hold)
+        }
+
+        private func showBadges(_ mode: PolarStationPaneBadgeMode) {
+            guard mode != badgeMode else { return }
+            badgeMode = mode
+            setBadges(mode)
         }
 
         @objc private func applicationResignedActive(_ note: Notification) {
-            modifiersHeld = false
+            hold = .numberOnly
             showHints(false)
+            showBadges(.hidden)
         }
 
         func stop() {
@@ -136,8 +191,9 @@
             NotificationCenter.default.removeObserver(self)
             keyMonitor = nil
             flagsMonitor = nil
-            modifiersHeld = false
+            hold = .numberOnly
             showHints(false)
+            showBadges(.hidden)
         }
 
         private func showHints(_ visible: Bool) {
@@ -146,20 +202,21 @@
             guard visible, NSApp.modalWindow == nil, let window = NSApp.keyWindow,
                   window.attachedSheet == nil,
                   let content = window.contentView,
-                  window.windowController is TerminalController else {
-                badgesVisible(false)
-                return
-            }
-            badgesVisible(true)
+                  window.windowController is TerminalController else { return }
             let view = PolarStationShortcutHints(frame: content.bounds, context: context())
             view.autoresizingMask = [.width, .height]
             content.addSubview(view, positioned: .above, relativeTo: nil)
             hintView = view
         }
 
+        func refreshVisibleHints() {
+            if hintView != nil { showHints(true) }
+        }
+
         private struct Match {
             let action: PolarStationShortcutAction
             let repeatable: Bool
+            let showsPaneIdentity: Bool
         }
 
         private static func match(_ event: NSEvent) -> Match? {
@@ -194,10 +251,14 @@
             case 17: action = .quoteSelection
             case 18: action = .previousTab
             case 19: action = .nextTab
+            case 21: action = .openColumbus
             case 20: action = .openFileReference
+            case 22: action = .openLocalDiagnostics
+            case 23: action = .openFileBrowser
+            case 24: action = .newChat
             default: return nil
             }
-            return Match(action: action, repeatable: entry.repeatable)
+            return Match(action: action, repeatable: entry.repeatable, showsPaneIdentity: entry.shows_pane_identity)
         }
     }
     /// Draw-only overlay: focus and mouse hit testing remain with the terminal.

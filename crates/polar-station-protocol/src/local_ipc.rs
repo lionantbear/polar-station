@@ -14,7 +14,26 @@ use crate::{
     WorkspaceResponseEnvelopeV1, MAX_APPLICATION_PAYLOAD_BYTES,
 };
 
-pub const DESKTOP_CONTROL_CONTRACT_VERSION: u16 = 2;
+pub const DESKTOP_CONTROL_CONTRACT_VERSION: u16 = 4;
+
+/// Transport correlation is independent of a domain operation's idempotency key.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DesktopWireFrame<T> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_unix_ms: Option<u64>,
+    #[serde(flatten)]
+    pub frame: T,
+}
+
+/// A progress message is consumed by the desktop transport before native dispatch.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DesktopWireEvent {
+    Progress { request_progress: u64, stage: String },
+    Frame(Box<DesktopWireFrame<LocalHostFrame>>),
+}
 
 /// Local admission failures, before a frame has entered the transport queue.
 /// Codes are shared with the native C ABI; zero means accepted there.
@@ -57,6 +76,7 @@ fn validate_frontend_identity(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplicationStateApiV1 {
+    ColumbusV1,
     ControlCenterV1,
     InboxV1,
     ResourcesV1,
@@ -77,6 +97,10 @@ pub struct HostControlVersionsV1 {
     pub notification: Option<u16>,
 }
 impl HostControlVersionsV1 {
+    pub fn desktop_client() -> Self {
+        Self { desktop: Some(DESKTOP_CONTROL_CONTRACT_VERSION), ..Self::default() }
+    }
+
     pub fn negotiated(self) -> Self {
         Self {
             desktop: self.desktop.filter(|v| *v == DESKTOP_CONTROL_CONTRACT_VERSION),
@@ -103,6 +127,10 @@ impl HostControlVersionsV1 {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LocalClientFrame {
     Register {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ssh_address_lists: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ssh_onboarding: bool,
         frontend_id: String,
         platform: HostPlatform,
         supported_actions: Vec<FrontendActionName>,
@@ -142,6 +170,11 @@ pub enum LocalClientFrame {
     },
     TerminalBridge {
         hello: TerminalBridgeHelloV1,
+    },
+    ToolSetupTerminal {
+        setup_id: String,
+        size: crate::TerminalSizeV1,
+        term: String,
     },
     FrontendAck {
         dispatch_id: String,
@@ -233,6 +266,11 @@ impl LocalClientFrame {
             Self::TerminalBridge { hello } => hello
                 .validate()
                 .map_err(|error| LocalIpcError::InvalidEnvelope(error.to_string()))?,
+            Self::ToolSetupTerminal { setup_id, size, term } => {
+                validate_identifier(setup_id)?;
+                validate_identifier(term)?;
+                size.validate().map_err(|error| LocalIpcError::InvalidEnvelope(error.to_string()))?;
+            }
             Self::FrontendAck {
                 dispatch_id,
                 result,

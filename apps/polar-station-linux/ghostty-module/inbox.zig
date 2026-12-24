@@ -85,6 +85,7 @@ const Response = struct {
 const Frame = struct { type: []const u8, response: Response };
 
 pub const Delivery = struct {
+    approved_revision: u64,
     message_id: []const u8,
     origin: Origin,
     text: []const u8,
@@ -105,6 +106,19 @@ pub const Model = struct {
         if (self.current) |*value| if (value.value.response.result.page) |*page_value| return page_value;
         return null;
     }
+    fn revisionFor(self: *const Model, id: []const u8) ?u64 {
+        const frame = self.current orelse return null;
+        const result = frame.value.response.result;
+        if (result.message) |message| {
+            if (std.mem.eql(u8, message.id, id)) return message.revision;
+        }
+        if (result.page) |previous| {
+            for (previous.messages) |message| {
+                if (std.mem.eql(u8, message.id, id)) return message.revision;
+            }
+        }
+        return null;
+    }
     pub fn applyResponse(self: *Model, json: []const u8) !?Delivery {
         var parsed = try std.json.parseFromSlice(Frame, self.allocator, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
         errdefer parsed.deinit();
@@ -121,8 +135,11 @@ pub const Model = struct {
             return null;
         }
         if (std.mem.eql(u8, result.kind, "delivery_requested")) {
+            const id = result.message_id orelse return error.InvalidInboxResponse;
+            const revision = self.revisionFor(id) orelse return error.InvalidInboxResponse;
             const delivery = Delivery{
-                .message_id = result.message_id orelse return error.InvalidInboxResponse,
+                .message_id = id,
+                .approved_revision = revision + 1,
                 .origin = result.origin orelse return error.InvalidInboxResponse,
                 .text = result.text orelse return error.InvalidInboxResponse,
                 .mode = result.delivery_mode orelse return error.InvalidInboxResponse,
@@ -134,7 +151,7 @@ pub const Model = struct {
             return delivery;
         }
         parsed.deinit();
-        return null;
+        return error.InvalidInboxResponse;
     }
 };
 
@@ -149,9 +166,6 @@ fn encode(allocator: std.mem.Allocator, request_id: []const u8, command: anytype
         .request_id = request_id,
         .command = command,
     } }, .{ .whitespace = .minified });
-}
-pub fn encodeGetPage(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
-    return encode(allocator, request_id, .{ .kind = "get_page", .before_created_at_ms = @as(?u64, null), .limit = @as(u16, 100) });
 }
 pub fn encodeReply(allocator: std.mem.Allocator, request_id: []const u8, message_id: []const u8, revision: u64, reply: []const u8) ![]u8 {
     return encode(allocator, request_id, .{ .kind = "reply", .message_id = message_id, .expected_revision = revision, .reply = reply });

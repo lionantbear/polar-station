@@ -4,11 +4,17 @@ mod channel_setup;
 mod child_process;
 pub mod codex_config;
 #[cfg(feature = "codex-control")]
+pub mod columbus;
+#[cfg(feature = "codex-control")]
 pub mod codex_control;
 #[cfg(feature = "codex-control")]
 mod codex_discovery;
 #[cfg(feature = "codex-control")]
 mod codex_endpoint;
+#[cfg(feature = "codex-control")]
+mod codex_run_catalog;
+#[cfg(feature = "codex-control")]
+mod codex_run_profile;
 #[cfg(feature = "codex-control")]
 mod codex_connections;
 #[cfg(feature = "codex-control")]
@@ -19,7 +25,10 @@ mod codex_startup;
 pub mod codex_imessage_runtime;
 #[cfg(feature = "codex-control")]
 mod codex_imessage_setup;
-pub mod codex_monitor;
+#[cfg(feature = "codex-control")]
+mod codex_history_upgrade;
+#[cfg(feature = "codex-control")]
+mod codex_conversation;
 #[cfg(feature = "codex-control")]
 mod codex_notifications;
 #[cfg(feature = "codex-control")]
@@ -69,3 +78,5 @@ pub mod storage;
 pub mod terminal_runtime;
 
 pub mod terminal_text;
+#[path = "terminal_runtime/portable.rs"]
+mod terminal_source;

@@ -385,12 +385,6 @@ fn map_missing(error: io::Error) -> Error {
     }
 }
 
-#[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-pub mod observe;
 
-#[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-pub mod locked_reader;
-#[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-pub mod locked_tree;
 
 

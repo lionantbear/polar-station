@@ -29,8 +29,9 @@ public struct ResourcesControlView: View {
     }
     private var loadedRevision: UInt64? { resourceEditor.state?.loaded == true ? draft.revision : nil }
     private var conflictMessage: String? { resourceEditor.state?.message }
-    @State private var selectedKind = ResourceKind.ports
-    @State private var selectedResourceID: String?
+    private var page: String { resourceEditor.state?.page ?? "directory" }
+    private var selectedResourceID: String? { resourceEditor.state?.selected }
+    private var item: ResourceEditorInteraction.Item? { resourceEditor.state?.detail }
     @State private var initialSelectionApplied = false
     @State private var showingAdvanced = false
     @State private var showingLog = false
@@ -54,7 +55,6 @@ public struct ResourcesControlView: View {
     ) {
         self.resourceEditor = resourceEditor
         self.embedded = embedded; self.initialResourceID = initialResourceID
-        self._selectedResourceID = State(initialValue: initialResourceID)
         self.projection = projection
         self.logTail = logTail
         self.isLoading = isLoading
@@ -71,8 +71,13 @@ public struct ResourcesControlView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if !embedded { header; Divider() }
-            if projection == nil, isLoading {
-                ProgressView("Loading global Resources…")
+            if projection == nil, let errorMessage {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(errorMessage).textSelection(.enabled)
+                    Button("Retry", action: load).disabled(!backendActionsEnabled)
+                }.padding(12)
+            } else if projection == nil {
+                ProgressView(backendActionsEnabled ? "Loading resources…" : "Waiting for Host…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 editor
@@ -80,21 +85,11 @@ public struct ResourcesControlView: View {
         }
         .background(.regularMaterial)
         .onAppear {
-            synchronizeDraft(projection)
+            if projection == nil && !isLoading { load() }
             focusInitialResource()
-            ensureSelection()
-            focusEditorSelection()
         }
-        .onChange(of: projection) { next in
-            synchronizeDraft(next)
-            focusInitialResource()
-            ensureSelection()
-            focusEditorSelection()
-        }
-        .onChange(of: resourceEditor.state?.selected) { _ in focusEditorSelection() }
-        .onChange(of: selectedKind) { _ in
-            ensureSelection()
-        }
+        .onChange(of: loadedRevision) { _ in focusInitialResource() }
+        .onChange(of: initialResourceID) { _ in initialSelectionApplied = false; focusInitialResource() }
         .confirmationDialog(
             resourceEditor.state?.confirmation_title ?? "",
             isPresented: Binding(get:{ resourceEditor.state?.confirmation != nil },set:{ if !$0 { resourceEditor.send(["type":"keep_editing"]) } }),
@@ -132,7 +127,9 @@ public struct ResourcesControlView: View {
 
     private var editor: some View {
         VStack(spacing: 0) {
-            if targetIDs.isEmpty {
+            if !backendActionsEnabled {
+                Text("Host disconnected. Your changes are kept.").font(.callout).padding(8)
+            } else if targetIDs.isEmpty && !isLoading {
                 Label(
                     "Add a registered SSH execution target before creating Resources.",
                     systemImage: "exclamationmark.triangle"
@@ -143,121 +140,129 @@ public struct ResourcesControlView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
             }
-            if embedded {
-                ScrollView {
-                    VStack(spacing:0) {
-                        if initialResourceID?.isEmpty != false { resourceList }
-                        selectedResourceDetail
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if page != "directory" {
+                        Button { perform("back") } label: {
+                            Label(page == "edit" ? (item?.name ?? "Resource") : "Resources", systemImage: "chevron.left")
+                        }.buttonStyle(.borderless)
                     }
-                }.frame(maxWidth:.infinity,maxHeight:.infinity)
-            } else {
-                HSplitView {
-                    resourceList.frame(minWidth: 220, idealWidth: 250, maxWidth: 300)
-                    selectedResourceDetail.frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            Divider()
-            footer.fixedSize(horizontal:false,vertical:true)
+                    switch page {
+                    case "add":
+                        Text("Add resource").font(.title2.bold())
+                        ForEach(ResourceKind.allCases) { kind in
+                            Button { add(kind) } label: { Label(kind.addLabel, systemImage: kind.icon) }
+                        }
+                    case "detail": if let item { detail(item) }
+                    case "edit":
+                        if let path = resourceEditor.state?.source_path {
+                            Text("File to open after Apply").font(.caption)
+                            Text(path).textSelection(.enabled)
+                        }
+                        selectedResourceDetail
+                    default: resourceList
+                    }
+                }.padding(12).frame(maxWidth: .infinity, alignment: .leading)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            if isDirty || conflictMessage != nil || errorMessage != nil { Divider(); footer }
         }
-    }
-
-    @ViewBuilder private func scrolling<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        if embedded { content() } else { ScrollView { content() } }
     }
 
     private enum ResourceKind: String, CaseIterable, Identifiable {
-        case ports = "Ports"
-        case files = "Files"
-        case android = "Android"
-
+        case files = "file_mapping", ports = "port_forward", android = "android_mirror"
         var id: String { rawValue }
-        var addLabel: String {
-            switch self {
-            case .ports: "Add Port Forward"
-            case .files: "Add File Mapping"
-            case .android: "Add Android Mirror"
-            }
+        var title: String {
+            switch self { case .files: "Files"; case .ports: "Ports"; case .android: "Android" }
         }
-    }
-
-    private struct ResourceListItem: Identifiable {
-        let id: String
-        let name: String
-        let summary: String
+        var icon: String {
+            switch self { case .files: "folder"; case .ports: "arrow.left.arrow.right"; case .android: "iphone" }
+        }
+        var addLabel: String {
+            switch self { case .files: "Add File Mapping"; case .ports: "Add Port Forward"; case .android: "Add Android Mirror" }
+        }
     }
 
     private var resourceList: some View {
-        VStack(spacing: 0) {
-            Picker("Resource type", selection: $selectedKind) {
-                ForEach(ResourceKind.allCases) { kind in
-                    Text(kind.rawValue).tag(kind)
-                }
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Text("Resources").font(.title2.bold())
+                Spacer()
+                Button { perform("choose_type") } label: { Image(systemName:"plus") }
+                    .accessibilityLabel("Add resource").help("Add resource")
+                    .disabled(targetIDs.isEmpty || !backendActionsEnabled)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(12)
-
-            Divider()
-            scrolling {
-                LazyVStack(spacing: 6) {
-                    ForEach(resourceItems) { item in
-                        Button {
-                            selectedResourceID = item.id
-                        } label: {
-                            HStack(spacing: 10) {
-                                Circle()
-                                    .fill(status(item.id).color)
-                                    .frame(width: 8, height: 8)
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.name.isEmpty ? "Untitled Resource" : item.name)
-                                        .font(.headline)
-                                        .lineLimit(1)
-                                    Text(item.summary)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer(minLength: 0)
+            Group {
+                Picker("Resource type", selection:Binding(get:{resourceEditor.state?.filter ?? "all"},set:{ kind in
+                    resourceEditor.send(["type":"filter", "kind":kind == "all" ? NSNull() as Any : kind as Any])
+                })) {
+                    Text("All").tag("all")
+                    ForEach(ResourceKind.allCases) { Text($0.title).tag($0.rawValue) }
+                }.pickerStyle(.segmented).labelsHidden()
+            }
+            if resourceEditor.state?.groups.isEmpty != false {
+                Text(resourceEditor.state?.filter == nil ? "No resources yet" : "No matching resources").font(.headline)
+            }
+            ForEach(resourceEditor.state?.groups ?? []) { group in
+                Text(group.host).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(group.items) { row in
+                    Button { resourceEditor.send(["type":"open","id":row.id]) } label: {
+                        HStack(alignment:.top) {
+                            Image(systemName:ResourceKind(rawValue:row.kind)?.icon ?? "externaldrive")
+                            VStack(alignment:.leading,spacing:3) {
+                                Text(row.name).fontWeight(.semibold)
+                                Text(row.summary).lineLimit(2).foregroundStyle(.secondary)
+                                Label(row.status, systemImage: status(row.id).symbol).font(.caption).foregroundStyle(status(row.id).color)
                             }
-                            .padding(10)
-                            .contentShape(Rectangle())
-                            .background(
-                                selectedResourceID == item.id
-                                    ? StationTheme.shared.accent.opacity(0.18)
-                                    : Color.secondary.opacity(0.06),
-                                in: RoundedRectangle(cornerRadius: 8)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if resourceItems.isEmpty {
-                        Text("No \(selectedKind.rawValue) resources")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 30)
+                            Spacer()
+                            Image(systemName:"chevron.right").font(.caption)
+                        }.padding(10).frame(maxWidth:.infinity,alignment:.leading)
+                            .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:8))
+                    }.buttonStyle(.plain).accessibilityLabel(row.name).accessibilityValue(row.status)
+                }
+            }
+        }
+    }
+
+    private func detail(_ item: ResourceEditorInteraction.Item) -> some View {
+        VStack(alignment:.leading,spacing:12) {
+            HStack {
+                Text(item.name).font(.title2.bold())
+                Spacer()
+                Menu {
+                    Button("Restart") { restart(item.id) }.disabled(!backendActionsEnabled || !status(item.id).canRestart)
+                    Button("Remove resource…",role:.destructive) { perform("request_remove") }
+                } label: { Image(systemName:"ellipsis") }.accessibilityLabel("Resource actions")
+            }
+            Label(item.status, systemImage: status(item.id).symbol).foregroundStyle(status(item.id).color)
+            if let message = entry(item.id)?.status.message, !message.isEmpty && message != item.status {
+                Text(message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
+            }
+            VStack(alignment:.leading,spacing:10) {
+                ForEach(item.fields, id: \.first) { field in
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(field.first ?? "").font(.caption).foregroundStyle(.secondary)
+                        Text(field.last ?? "").textSelection(.enabled)
                     }
                 }
-                .padding(10)
+            }.padding(12).frame(maxWidth:.infinity,alignment:.leading)
+                .background(Color(nsColor:.controlBackgroundColor),in:RoundedRectangle(cornerRadius:8))
+            if item.kind == "file_mapping" {
+                Button("Open in Finder") { revealAppliedLocalPath(item.id) }.buttonStyle(.borderedProminent)
+                    .disabled(!backendActionsEnabled || entry(item.id)?.canRevealLocalPath != true)
+            } else if item.kind == "android_mirror" {
+                Button("Open mirror") { openMirror(item.id) }.buttonStyle(.borderedProminent)
+                    .disabled(!backendActionsEnabled || !status(item.id).canOpenMirror)
             }
-            Button {
-                addSelectedKind()
-            } label: {
-                Label(selectedKind.addLabel, systemImage: "plus")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .padding(12)
-            .disabled(targetIDs.isEmpty)
+            Button(item.kind == "file_mapping" ? "Edit mapping" : item.kind == "port_forward" ? "Edit port forward" : "Edit Android mirror") { perform("edit") }
+            Button("View log") { showLog(item.id) }.disabled(!backendActionsEnabled || entry(item.id)?.canOpenLog != true)
         }
-        .background(Color.secondary.opacity(0.035))
     }
 
     @ViewBuilder
     private var selectedResourceDetail: some View {
-        scrolling {
-            Group {
-                switch selectedKind {
-                case .ports:
+        Group {
+                switch item?.kind {
+                case "port_forward":
                     if let index = draft.portForwards.firstIndex(where: {
                         $0.id == selectedResourceID
                     }) {
@@ -265,7 +270,7 @@ public struct ResourcesControlView: View {
                     } else {
                         emptyDetail("Select or add a Port Forward")
                     }
-                case .files:
+                case "file_mapping":
                     if let index = draft.fileMappings.firstIndex(where: {
                         $0.id == selectedResourceID
                     }) {
@@ -273,7 +278,7 @@ public struct ResourcesControlView: View {
                     } else {
                         emptyDetail("Select or add a File Mapping")
                     }
-                case .android:
+                case "android_mirror":
                     if let index = draft.androidMirrors.firstIndex(where: {
                         $0.id == selectedResourceID
                     }) {
@@ -281,12 +286,9 @@ public struct ResourcesControlView: View {
                     } else {
                         emptyDetail("Select or add an Android Mirror")
                     }
+                default: EmptyView()
                 }
-            }
-            .padding(20)
-            .frame(maxWidth: 760, alignment: .topLeading)
-            .frame(maxWidth: .infinity, alignment: .top)
-        }
+            }.frame(maxWidth:.infinity,alignment:.leading)
     }
 
     private func portForwardEditor(
@@ -296,8 +298,7 @@ public struct ResourcesControlView: View {
             resourceHeader(
                 name: forward.name,
                 enabled: forward.enabled,
-                resourceID: forward.wrappedValue.id,
-                remove: { removeResource(forward.wrappedValue.id) }
+                resourceID: forward.wrappedValue.id
             )
             targetPicker(forward.executionTargetID)
             endpointGroup(
@@ -328,7 +329,7 @@ public struct ResourcesControlView: View {
                 explanation: "The Host reaches this address after connecting to the selected SSH target."
             ) {
                 LabeledContent("Remote host") {
-                    TextField("10.0.8.106", text: forward.remoteHost)
+                    TextField("192.0.2.10", text: forward.remoteHost)
                         .textFieldStyle(.roundedBorder)
                 }
                 LabeledContent("Starting port") {
@@ -349,7 +350,6 @@ public struct ResourcesControlView: View {
                 )
                 .padding(.top, 6)
             }
-            runtimeActions(forward.wrappedValue.id)
         }
     }
 
@@ -360,8 +360,7 @@ public struct ResourcesControlView: View {
             resourceHeader(
                 name: mapping.name,
                 enabled: mapping.enabled,
-                resourceID: mapping.wrappedValue.id,
-                remove: { removeResource(mapping.wrappedValue.id) }
+                resourceID: mapping.wrappedValue.id
             )
             targetPicker(mapping.executionTargetID)
             endpointGroup(
@@ -372,25 +371,21 @@ public struct ResourcesControlView: View {
                     TextField("/home/operator", text: mapping.remotePath)
                         .textFieldStyle(.roundedBorder)
                 }
+                if let problem = resourceEditor.state?.path_problem, problem.first == "remote_path" {
+                    Text(problem.last ?? "").font(.caption).foregroundStyle(.red)
+                }
             }
             endpointGroup(
                 title: "On this computer",
                 explanation: "Local mount path exposed to applications on this Mac."
             ) {
                 LabeledContent("Local path") {
-                    TextField("~/Polar/remote", text: mapping.localPath)
+                    TextField("Local directory", text: mapping.localPath)
                         .textFieldStyle(.roundedBorder)
                 }
-            }
-            HStack {
-                Button("Show Local") {
-                    revealAppliedLocalPath(mapping.wrappedValue.id)
+                if let problem = resourceEditor.state?.path_problem, problem.first == "local_path" {
+                    Text(problem.last ?? "").font(.caption).foregroundStyle(.red)
                 }
-                .disabled(
-                    !backendActionsEnabled
-                        || entry(mapping.wrappedValue.id)?.canRevealLocalPath != true
-                )
-                runtimeActions(mapping.wrappedValue.id)
             }
         }
     }
@@ -402,8 +397,7 @@ public struct ResourcesControlView: View {
             resourceHeader(
                 name: mirror.name,
                 enabled: mirror.enabled,
-                resourceID: mirror.wrappedValue.id,
-                remove: { removeResource(mirror.wrappedValue.id) }
+                resourceID: mirror.wrappedValue.id
             )
             targetPicker(mirror.executionTargetID)
             endpointGroup(
@@ -440,14 +434,6 @@ public struct ResourcesControlView: View {
                     isOn: mirror.allowNonLoopback
                 )
             }
-            HStack {
-                Button("Open Mirror") { openMirror(mirror.wrappedValue.id) }
-                    .disabled(
-                        !backendActionsEnabled
-                            || !status(mirror.wrappedValue.id).canOpenMirror
-                    )
-                runtimeActions(mirror.wrappedValue.id)
-            }
         }
     }
 
@@ -483,20 +469,10 @@ public struct ResourcesControlView: View {
     private func resourceHeader(
         name: Binding<String>,
         enabled: Binding<Bool>,
-        resourceID: String,
-        remove: @escaping () -> Void
+        resourceID: String
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Toggle("Enabled", isOn: enabled)
-                Spacer()
-                ResourceStatusLabel(status: status(resourceID))
-                Button(role: .destructive, action: remove) {
-                    Image(systemName: "trash")
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Remove \(name.wrappedValue)")
-            }
+            Toggle("Enabled", isOn: enabled)
             TextField("Resource name", text: name)
                 .font(.title2.bold())
                 .textFieldStyle(.roundedBorder)
@@ -510,18 +486,6 @@ public struct ResourcesControlView: View {
             }
             .labelsHidden()
             .frame(maxWidth: .infinity)
-        }
-    }
-
-    private func runtimeActions(_ resourceID: String) -> some View {
-        HStack {
-            Button("Restart") { restart(resourceID) }
-                .disabled(!backendActionsEnabled || !status(resourceID).canRestart)
-            Button("Log") { showLog(resourceID) }
-                .disabled(
-                    !backendActionsEnabled
-                        || entry(resourceID)?.canOpenLog != true
-                )
         }
     }
 
@@ -539,19 +503,20 @@ public struct ResourcesControlView: View {
     private var footer: some View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                if let errorMessage {
+                if let validation = resourceEditor.state?.validation { Text(validation).foregroundStyle(.red) }
+                else if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)
                 } else if let conflictMessage {
                     Text(conflictMessage).foregroundStyle(.orange)
                 } else {
-                    Text(isDirty ? "Draft has changes" : "No unapplied changes")
+                    Text("Unapplied changes")
                 }
-                Text("Revision \(draft.revision) · Runtime changes only after Apply")
+                Text("Resource catalog")
                     .foregroundStyle(.secondary)
             }
             .font(.caption)
             Spacer()
-            Button("Reload") { requestReload() }
+            Button("Discard…") { requestReload() }
                 .disabled(isLoading || !backendActionsEnabled)
             Button(projection?.applyLabel ?? "Apply") { perform("apply") }
                 .keyboardShortcut(.defaultAction)
@@ -564,31 +529,6 @@ public struct ResourcesControlView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .background(.bar)
-    }
-
-    private var resourceItems: [ResourceListItem] {
-        switch selectedKind {
-        case .ports:
-            draft.portForwards.map {
-                .init(
-                    id: $0.id,
-                    name: $0.name,
-                    summary: "\($0.bindAddress):\($0.localPortStart)–\($0.localPortEnd) → \($0.remoteHost):\($0.remotePortStart)"
-                )
-            }
-        case .files:
-            draft.fileMappings.map {
-                .init(id: $0.id, name: $0.name, summary: "\($0.remotePath) → \($0.localPath)")
-            }
-        case .android:
-            draft.androidMirrors.map {
-                .init(
-                    id: $0.id,
-                    name: $0.name,
-                    summary: "\($0.bindAddress):\($0.localADBPort) → \($0.remoteADBHost):\($0.remoteADBPort)"
-                )
-            }
-        }
     }
 
     private var targetIDs: [String] { projection?.availableTargetIDs ?? [] }
@@ -611,45 +551,11 @@ public struct ResourcesControlView: View {
     private func focusInitialResource() {
         guard !initialSelectionApplied, loadedRevision != nil, let id = initialResourceID, !id.isEmpty else { return }
         initialSelectionApplied = true
-        if draft.fileMappings.contains(where: { $0.id == id }) { selectedKind = .files }
-        else if draft.portForwards.contains(where: { $0.id == id }) { selectedKind = .ports }
-        else if draft.androidMirrors.contains(where: { $0.id == id }) { selectedKind = .android }
-        selectedResourceID = id
+        if selectedResourceID != id { resourceEditor.send(["type":"open","id":id]) }
     }
-
-    private func ensureSelection() {
-        if let selectedResourceID,
-           resourceItems.contains(where: { $0.id == selectedResourceID }) {
-            return
-        }
-        selectedResourceID = resourceItems.first?.id
-    }
-
-    private func focusEditorSelection() {
-        guard let id=resourceEditor.state?.selected else { return }
-        if draft.fileMappings.contains(where:{$0.id == id}) { selectedKind = .files }
-        else if draft.portForwards.contains(where:{$0.id == id}) { selectedKind = .ports }
-        else if draft.androidMirrors.contains(where:{$0.id == id}) { selectedKind = .android }
-        else { return }
-        selectedResourceID=id
-    }
-
-    private func addSelectedKind() {
-        guard let target = targetIDs.first else { return }
-        let kind: String
-        switch selectedKind {
-        case .ports: kind = "port_forward"
-        case .files: kind = "file_mapping"
-        case .android: kind = "android_mirror"
-        }
-        resourceEditor.send(["type":"add","kind":kind,"execution_target_id":target])
-        selectedResourceID = resourceEditor.state?.selected
-    }
-
-    private func removeResource(_ resourceID:String) {
-        resourceEditor.send(["type":"remove","id":resourceID])
-        selectedResourceID = nil
-        ensureSelection()
+    private func add(_ kind: ResourceKind) {
+        guard let target=targetIDs.first else { return }
+        resourceEditor.send(["type":"add","kind":kind.rawValue,"execution_target_id":target])
     }
 
     private func remoteRangeIsValid(_ forward: PortForwardSpecV1) -> Bool {
@@ -667,17 +573,15 @@ public struct ResourcesControlView: View {
             : "\(forward.remotePortStart)–\(end)"
     }
 
-    private func synchronizeDraft(_ projection:ResourcesControlProjectionV1?) {
-        if let projection { resourceEditor.snapshot(projection.catalog) }
-    }
 
     private func revealAppliedLocalPath(_ resourceID: String) {
         guard let path = projection?.catalog.fileMappings.first(where: {
             $0.id == resourceID
         })?.localPath else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([
-            URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
-        ])
+        let folder = URL(fileURLWithPath: (path as NSString).expandingTildeInPath, isDirectory: true)
+        if !NSWorkspace.shared.open(folder) {
+            resourceEditor.send(["type":"failed", "message":"Finder could not open " + folder.path])
+        }
     }
 
     private func showLog(_ resourceID: String) {
@@ -730,31 +634,16 @@ public struct ResourcesControlView: View {
     }
 }
 
-private extension ResourceCatalogV1 {
-    func sameConfiguration(as other: ResourceCatalogV1) -> Bool {
-        schemaVersion == other.schemaVersion
-            && fileMappings == other.fileMappings
-            && portForwards == other.portForwards
-            && androidMirrors == other.androidMirrors
-    }
-}
-
-private struct ResourceStatusLabel: View {
-    let status: ResourceRuntimeStatusV1
-
-    var body: some View {
-        HStack(spacing: 5) {
-            Circle().fill(status.color).frame(width: 8, height: 8)
-            Text(status.message).lineLimit(1)
-            if status.generation > 0 { Text("#\(status.generation)") }
-        }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .help(status.message)
-    }
-}
-
 private extension ResourceRuntimeStatusV1 {
+    var symbol: String {
+        switch state {
+        case .running: "checkmark.circle.fill"
+        case .needsAttention: "exclamationmark.triangle.fill"
+        case .waitingForSSH, .starting, .recovering, .stopping: "clock"
+        case .disabled, .stopped: "minus.circle"
+        }
+    }
+
     var color: Color {
         switch state {
         case .disabled, .stopped, .stopping: .secondary

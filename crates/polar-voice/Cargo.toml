@@ -4,6 +4,9 @@ name = "polar-voice"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = []
+
 [dependencies]
 async-trait = "0.1"
 blake3 = { workspace = true }

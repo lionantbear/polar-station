@@ -1,35 +1,11 @@
-//! A single Voice prompt draft shared by its sidebar and native editor Pane.
+//! A single instruction draft shared by its sidebar and native editor Pane.
 //! Selection, IME, undo and physical Pane ownership remain native.
 use polar_dictate::VoiceSettings;
 use serde::{Deserialize, Serialize};
 
-/// Settings destinations; refinement semantics remain in Transcreation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptField { Cleanup, English, Realtime }
-impl PromptField {
-    fn get(self, settings: &VoiceSettings) -> Option<&String> {
-        match self {
-            Self::Cleanup => settings.prompts.get(polar_transcreation::RefineMode::Cleanup),
-            Self::English => settings.prompts.get(polar_transcreation::RefineMode::English),
-            Self::Realtime => settings.realtime_instruction.as_ref(),
-        }
-    }
-    fn set(self, settings: &mut VoiceSettings, value: Option<String>) {
-        match self {
-            Self::Cleanup => settings.prompts.set(polar_transcreation::RefineMode::Cleanup, value),
-            Self::English => settings.prompts.set(polar_transcreation::RefineMode::English, value),
-            Self::Realtime => settings.realtime_instruction = value,
-        }
-    }
-    fn default_prompt(self) -> &'static str {
-        match self {
-            Self::Cleanup => polar_transcreation::default_prompt(polar_transcreation::RefineMode::Cleanup),
-            Self::English => polar_transcreation::default_prompt(polar_transcreation::RefineMode::English),
-            Self::Realtime => polar_dictate::DEFAULT_REALTIME_INSTRUCTION,
-        }
-    }
-}
+use polar_station_settings::ColumbusPromptSettings;
+pub use polar_station_settings::SettingsPromptField as PromptField;
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SettingsTextInput {
@@ -37,12 +13,14 @@ pub enum SettingsTextInput {
     Snapshot {
         settings: VoiceSettings,
     },
+    ColumbusSnapshot { settings: ColumbusPromptSettings, default_instruction: String, output_schema: serde_json::Value },
+    ColumbusComplete { settings: Option<ColumbusPromptSettings>, error: Option<String> },
+    ColumbusLoadFailed { error: String },
     LoadFailed {
         error: String,
     },
-    Edit {
-        field: PromptField,
-    },
+    Edit { field: PromptField },
+    EditInPane { field: PromptField },
     Change {
         text: String,
     },
@@ -64,6 +42,8 @@ pub enum SettingsTextInput {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SettingsTextEffect {
     ReadSettings,
+    ReadColumbusPrompt,
+    SaveColumbusPrompt { settings: ColumbusPromptSettings },
     Save { settings: VoiceSettings },
     Expand { field: PromptField },
     Collapse,
@@ -76,6 +56,7 @@ pub struct SettingsTextFieldView {
 }
 fn title(field: PromptField) -> &'static str {
     match field {
+        PromptField::ColumbusReview => "Columbus search instruction",
         PromptField::Cleanup => "Refine instruction",
         PromptField::English => "English rewrite instruction",
         PromptField::Realtime => "Realtime transcription instruction",
@@ -103,6 +84,8 @@ pub struct SettingsTextView {
     pub field: Option<PromptField>,
     pub title: &'static str,
     pub text: String,
+    pub output_schema: Option<String>,
+    pub instruction_source: Option<&'static str>,
     pub dirty: bool,
     pub can_edit: bool,
     pub can_save: bool,
@@ -117,7 +100,12 @@ pub struct SettingsTextView {
 #[derive(Debug, Default)]
 pub struct SettingsTextEngine {
     saved: Option<VoiceSettings>,
-    baseline: Option<VoiceSettings>,
+    columbus: Option<ColumbusPromptSettings>,
+    columbus_default: String,
+    columbus_schema: Option<String>,
+    baseline_revision: Option<u64>,
+    baseline_text: Option<String>,
+    baseline_voice: Option<VoiceSettings>,
     field: Option<PromptField>,
     text: String,
     use_default: bool,
@@ -125,14 +113,32 @@ pub struct SettingsTextEngine {
     pending: bool,
     loading: bool,
     close_after_save: bool,
-    next_field: Option<PromptField>,
+    next_field: Option<(PromptField, bool)>,
     confirm_close: bool,
     error: Option<String>,
 }
 impl SettingsTextEngine {
-    fn original(&self) -> Option<&String> {
-        self.field
-            .and_then(|f| self.baseline.as_ref().and_then(|s| f.get(s)))
+    fn revision(&self) -> Option<u64> {
+        if self.field == Some(PromptField::ColumbusReview) {
+            self.columbus.as_ref().map(|s| s.revision)
+        } else {
+            self.saved.as_ref().map(|s| s.revision)
+        }
+    }
+    fn read_effect(&self) -> SettingsTextEffect {
+        if self.field == Some(PromptField::ColumbusReview) { SettingsTextEffect::ReadColumbusPrompt }
+        else { SettingsTextEffect::ReadSettings }
+    }
+    fn rebase(&mut self, field: PromptField) {
+        self.baseline_revision = self.revision();
+        self.baseline_voice = field.voice().and_then(|_| self.saved.clone());
+        self.baseline_text = match field.voice() {
+            Some(v) => self.saved.as_ref().and_then(|s| v.get(s)).cloned(),
+            None => self.columbus.as_ref().and_then(|s| s.instruction.clone()),
+        };
+    }
+    fn default_prompt(&self, field: PromptField) -> &str {
+        if field == PromptField::ColumbusReview { &self.columbus_default } else { field.default_prompt() }
     }
     fn value(&self) -> Option<String> {
         if self.use_default {
@@ -142,25 +148,27 @@ impl SettingsTextEngine {
         }
     }
     fn dirty(&self) -> bool {
-        self.field.is_some() && self.value().as_ref() != self.original()
+        self.field.is_some() && self.value() != self.baseline_text
     }
     fn load(&mut self, field: PromptField) {
         self.field = Some(field);
-        self.baseline.clone_from(&self.saved);
-        let original = self.original().cloned();
+        self.rebase(field);
+        let original = self.baseline_text.clone();
         self.use_default = original.is_none();
-        self.text = if self.saved.is_none() {
+        self.text = if self.revision().is_none() {
             String::new()
         } else {
-            original.unwrap_or_else(|| field.default_prompt().into())
+            original.unwrap_or_else(|| self.default_prompt(field).to_owned())
         };
         self.error = None;
     }
     fn finish_leave(&mut self, effects: &mut Vec<SettingsTextEffect>) {
         self.confirm_close = false;
         self.close_after_save = false;
-        if let Some(field) = self.next_field.take() {
+        if let Some((field, in_pane)) = self.next_field.take() {
             self.load(field);
+            self.expanded = in_pane;
+            if self.revision().is_none() { self.loading = true; effects.push(self.read_effect()); }
             if self.expanded {
                 effects.push(SettingsTextEffect::Expand { field })
             }
@@ -168,9 +176,23 @@ impl SettingsTextEngine {
             self.field = None;
             self.saved = None;
             self.loading = false;
-            self.baseline = None;
+            self.baseline_text = None;
+            self.baseline_voice = None;
+            self.baseline_revision = None;
+            self.columbus = None;
             self.expanded = false;
             effects.push(SettingsTextEffect::Close);
+        }
+    }
+    fn complete(&mut self, confirmed: bool, error: Option<String>, effects: &mut Vec<SettingsTextEffect>) {
+        self.pending = false;
+        if error.is_some() || !confirmed {
+            self.error = error.or_else(|| Some("Save was not confirmed; the draft is retained.".into()));
+            self.close_after_save = false;
+        } else if let Some(field) = self.field {
+            self.load(field);
+            self.confirm_close = false;
+            if self.close_after_save { self.finish_leave(effects); }
         }
     }
     pub fn view(&self) -> SettingsTextView {
@@ -206,16 +228,14 @@ impl SettingsTextEngine {
             field: self.field,
             title: self.field.map(title).unwrap_or("Text editor"),
             text: self.text.clone(),
+            instruction_source: (self.field == Some(PromptField::ColumbusReview) && self.baseline_revision.is_some()).then_some(if self.use_default {"Built-in instruction"} else {"Custom instruction"}),
+            output_schema: (self.field == Some(PromptField::ColumbusReview)).then(|| self.columbus_schema.clone()).flatten(),
             dirty: self.dirty(),
             can_rebase: !self.pending
                 && !self.loading
-                && self
-                    .saved
-                    .as_ref()
-                    .zip(self.baseline.as_ref())
-                    .is_some_and(|(saved, baseline)| saved.revision > baseline.revision),
-            can_edit: self.baseline.is_some() && !self.pending && !self.loading,
-            can_save: self.baseline.is_some() && self.dirty() && !self.pending && !self.loading,
+                && self.revision().zip(self.baseline_revision).is_some_and(|(saved,base)| saved > base),
+            can_edit: self.baseline_revision.is_some() && !self.pending && !self.loading,
+            can_save: self.baseline_revision.is_some() && self.dirty() && !self.pending && !self.loading,
             pending: self.pending,
             loading: self.loading,
             expanded: self.expanded,
@@ -235,6 +255,15 @@ impl SettingsTextEngine {
         let mut effects = vec![];
         match input {
             SettingsTextInput::Inspect => {}
+            SettingsTextInput::ColumbusSnapshot { settings, default_instruction, output_schema }
+                if self.field == Some(PromptField::ColumbusReview)
+                    && self.columbus.as_ref().is_none_or(|old| old.revision <= settings.revision) => {
+                    self.columbus_default = default_instruction;
+                    self.columbus_schema = serde_json::to_string_pretty(&output_schema).ok();
+                    self.columbus = Some(settings);
+                    self.loading = false;
+                    if !self.dirty() && !self.pending { self.load(PromptField::ColumbusReview); }
+            }
             SettingsTextInput::Snapshot { settings } => {
                 if self
                     .saved
@@ -244,6 +273,7 @@ impl SettingsTextEngine {
                     return (self.view(), effects);
                 }
                 self.saved = Some(settings);
+                if self.field == Some(PromptField::ColumbusReview) { return (self.view(), effects); }
                 self.loading = false;
                 if !self.dirty() && !self.pending {
                     if let Some(field) = self.field {
@@ -251,28 +281,32 @@ impl SettingsTextEngine {
                     }
                 }
             }
-            SettingsTextInput::Edit { field } if !self.pending && !self.loading => {
-                if self.field == Some(field) {
-                    if self.saved.is_none() {
-                        self.loading = true;
-                        effects.push(SettingsTextEffect::ReadSettings);
-                    } else if self.expanded {
-                        effects.push(SettingsTextEffect::Expand { field })
-                    }
-                } else if self.dirty() {
-                    self.next_field = Some(field);
+            SettingsTextInput::Edit { field } | SettingsTextInput::EditInPane { field }
+                if !self.pending && !self.loading =>
+            {
+                let in_pane = self.expanded || matches!(input, SettingsTextInput::EditInPane { .. });
+                if self.field != Some(field) && self.dirty() {
+                    self.next_field = Some((field, in_pane));
                     self.confirm_close = true;
                 } else {
-                    self.load(field);
-                    if self.saved.is_none() {
+                    if self.field != Some(field) {
+                        self.load(field);
+                    }
+                    if self.revision().is_none() {
                         self.loading = true;
-                        effects.push(SettingsTextEffect::ReadSettings)
-                    } else if self.expanded {
-                        effects.push(SettingsTextEffect::Expand { field })
+                        effects.push(self.read_effect());
+                    }
+                    self.expanded = in_pane;
+                    if in_pane {
+                        effects.push(SettingsTextEffect::Expand { field });
                     }
                 }
             }
-            SettingsTextInput::LoadFailed { error } => {
+            SettingsTextInput::ColumbusLoadFailed { error } if self.field == Some(PromptField::ColumbusReview) => {
+                self.loading = false;
+                self.error = Some(error);
+            }
+            SettingsTextInput::LoadFailed { error } if self.field != Some(PromptField::ColumbusReview) => {
                 self.loading = false;
                 self.error = Some(error)
             }
@@ -285,16 +319,16 @@ impl SettingsTextEngine {
                 if !self.pending && !self.loading && self.field.is_some() =>
             {
                 self.loading = true;
-                effects.push(SettingsTextEffect::ReadSettings);
+                effects.push(self.read_effect());
             }
             SettingsTextInput::Rebase if self.view().can_rebase => {
-                self.baseline.clone_from(&self.saved);
+                if let Some(field) = self.field { self.rebase(field); }
                 self.error = None;
             }
             SettingsTextInput::RestoreDefault if self.view().can_edit => {
                 self.use_default = true;
                 if let Some(field) = self.field {
-                    self.text = field.default_prompt().into()
+                    self.text = self.default_prompt(field).to_owned()
                 }
             }
             SettingsTextInput::Expand => {
@@ -308,7 +342,18 @@ impl SettingsTextEngine {
                 effects.push(SettingsTextEffect::Collapse)
             }
             SettingsTextInput::Save if self.view().can_save => {
-                if let (Some(field), Some(mut candidate)) = (self.field, self.baseline.clone()) {
+                if self.field == Some(PromptField::ColumbusReview) {
+                    let settings = ColumbusPromptSettings { revision: self.baseline_revision.expect("loaded"), instruction: self.value() };
+                    match settings.validate() {
+                        Ok(()) => {
+                            self.pending = true;
+                            self.error = None;
+                            self.close_after_save = self.confirm_close;
+                            effects.push(SettingsTextEffect::SaveColumbusPrompt { settings });
+                        }
+                        Err(e) => self.error = Some(e.to_string()),
+                    }
+                } else if let (Some(field), Some(mut candidate)) = (self.field.and_then(PromptField::voice), self.baseline_voice.clone()) {
                     field.set(&mut candidate, self.value());
                     match candidate.validate() {
                         Ok(()) => {
@@ -325,24 +370,15 @@ impl SettingsTextEngine {
                     self.error = Some("Voice settings have not been loaded.".into())
                 }
             }
-            SettingsTextInput::Complete { settings, error } if self.pending => {
-                self.pending = false;
-                if let Some(error) = error {
-                    self.error = Some(error);
-                    self.close_after_save = false;
-                } else if let Some(settings) = settings {
-                    self.saved = Some(settings);
-                    if let Some(field) = self.field {
-                        self.load(field)
-                    }
-                    self.confirm_close = false;
-                    if self.close_after_save {
-                        self.finish_leave(&mut effects)
-                    }
-                } else {
-                    self.error = Some("Save was not confirmed; the draft is retained.".into());
-                    self.close_after_save = false;
-                }
+            SettingsTextInput::Complete { settings, error } if self.pending && self.field != Some(PromptField::ColumbusReview) => {
+                let confirmed = settings.is_some();
+                if let Some(settings) = settings { self.saved = Some(settings); }
+                self.complete(confirmed, error, &mut effects);
+            }
+            SettingsTextInput::ColumbusComplete { settings, error } if self.pending && self.field == Some(PromptField::ColumbusReview) => {
+                let confirmed = settings.is_some();
+                if let Some(settings) = settings { self.columbus = Some(settings); }
+                self.complete(confirmed, error, &mut effects);
             }
             SettingsTextInput::Close if self.pending => {
                 self.next_field = None;

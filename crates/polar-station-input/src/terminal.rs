@@ -4,10 +4,9 @@ use crate::{
     input::{Effect, GenericEffect},
     InputEngine,
 };
-use polar_station_session::{Catalog, DeliveryStatus, ListRequest, LocalRequest, Receipt};
+use polar_station_session::{DeliveryStatus, InputJob, InputRequest, InputResolution, Receipt, ResolveInput};
 use std::collections::BTreeMap;
 
-pub use polar_station_session::SessionJob;
 #[derive(Clone)]
 pub(crate) struct Selection {
     pub(crate) lease: Lease,
@@ -35,14 +34,14 @@ fn id() -> String {
 pub(crate) fn present(view: crate::generic::GenericView) -> Effect {
     Effect::Generic(GenericEffect::InputBar { view:Box::new(view) })
 }
-fn request(job: SessionJob) -> Effect {
+fn request(job: InputJob) -> Effect {
     Effect::Generic(GenericEffect::SessionRequest {
         request: Box::new(job),
     })
 }
 
 impl InputEngine {
-    pub(crate) fn refresh_terminal_catalogs(&mut self) -> Result<Vec<Effect>, String> {
+    pub(crate) fn refresh_terminal_selections(&mut self) -> Result<Vec<Effect>, String> {
         let leases = self.terminal.selected.keys()
             .filter(|window| !self.has_codex_selection(window))
             .filter_map(|window| self.generic.view(window).map(|view| view.lease))
@@ -82,16 +81,18 @@ impl InputEngine {
         }
         self.forget_codex(&window);
         let key = serde_json::to_string(&(&pane, &target, &session)).map_err(|e| e.to_string())?;
-        let view = self.generic.observe(
+        let mut view = self.generic.observe(
             window.clone(),
             pane,
             key,
             Destination::Unavailable("Resolving terminal input…".into()),
         )?;
+        view.bar = crate::bottom_bar::Bar::terminal(&target, None, None, false);
+        self.generic.set_bar(&window, view.bar.clone());
         let selection = Selection {
             lease: view.lease.clone(),
             target: target.clone(),
-            session,
+            session: session.clone(),
             managed_reference: None,
             original_agent_id: None,
             submit_after_resolve: None,
@@ -113,13 +114,11 @@ impl InputEngine {
             .map(|e| Effect::Content(Box::new(e)))
             .collect::<Vec<_>>();
         out.push(present(view));
-        out.push(request(SessionJob {
+        out.push(request(InputJob {
             request_id,
 
-            request: LocalRequest::List {
-                input: ListRequest {
-                    target_id: Some(target),
-                },
+            request: InputRequest::ResolveInput {
+                input: ResolveInput { target_id: target, session_id: session, pane_id: None },
             },
         }));
         Ok(out)
@@ -145,43 +144,46 @@ impl InputEngine {
                 let destination = if let Some(error) = error {
                     Destination::Unavailable(error)
                 } else {
-                    let catalog: Catalog =
-                        serde_json::from_value(value.ok_or("Missing Session catalog")?)
+                    let result: InputResolution =
+                        serde_json::from_value(value.ok_or("Missing Session resolution")?)
                             .map_err(|e| e.to_string())?;
-                    let mut matches = catalog.sessions.iter().filter(|s| {
-                        s.target_id == selection.target && (s.session_id == selection.session
-                            || s.managed_reference.as_deref() == Some(selection.session.as_str()))
-                    });
-                    let session = matches.next();
-                    if matches.next().is_some() {
-                        Destination::Unavailable("Original Session reference is ambiguous".into())
-                    } else if let Some(session) = session {
-                        self.generic.label(
-                            &selection.lease.window,
-                            format!("{} · {}", session.name, selection.target),
-                        );
-                        if session.kind == "codex_plane" {
-                            let mut selection = selection;
-                            selection.session = session.session_id.clone();
-                            selection.managed_reference = session.managed_reference.clone();
-                            selection.original_agent_id = session.original_agent_id.clone();
-                            return self.resolve_codex(selection, catalog.source_host_id);
-                        } else if let Some(pane) = session
-                            .panes
-                            .iter()
-                            .find(|p| p.active && p.available)
-                            .or_else(|| {
-                                (session.panes.len() == 1)
-                                    .then(|| &session.panes[0])
-                                    .filter(|p| p.available)
-                            })
-                        {
-                            Destination::Terminal(pane.reference.clone())
-                        } else {
-                            Destination::Unavailable("No active terminal input endpoint".into())
+                    if !result.matches_selection(&selection.target, &selection.session, None) {
+                        return self.complete_input_resolution(selection, Destination::Unavailable("Original Session changed".into()));
+                    }
+                    match result {
+                        InputResolution::Codex { source, agent, .. } => {
+                            let window = &selection.lease.window;
+                            self.generic.describe_codex(window, &selection.target, agent.as_ref().map(|a| a.title.as_str()));
+                            if let Some(dir)=agent.as_ref().and_then(|a|a.project_directory.as_deref()) {
+                                self.generic.set_bar(window,crate::bottom_bar::Bar::terminal(&selection.target,Some(dir),None,true));
+                            }
+                            self.generic.project(window, agent.as_ref().and_then(|a| a.project_directory.as_ref())
+                                .map(|cwd| format!("/@host/{}/@target/{}{}", source.owner, selection.target, cwd)));
+                            let context = if self.reference_collection_enabled {
+                                crate::codex::recognition_context(agent.as_ref().and_then(|a| a.preview.as_deref()), None)
+                            } else { None };
+                            self.generic.conversation_context(window, context);
+                            Destination::Codex(*source)
                         }
-                    } else {
-                        Destination::Unavailable("Original Session is unavailable".into())
+                        InputResolution::Ready(selected) => {
+                            let session = &selected.session;
+                            self.generic.describe_session(&selection.lease.window, session);
+                            if session.kind == "codex_plane" {
+                                let mut selection = selection;
+                                selection.session = session.session_id.clone();
+                                selection.managed_reference = session.managed_reference.clone();
+                                selection.original_agent_id = session.original_agent_id.clone();
+                                return self.resolve_codex(selection, selected.source_host_id);
+                            }
+                            match session.input_pane() {
+                                Some(pane) => Destination::Terminal(pane.reference.clone()),
+                                None => Destination::Unavailable("No active terminal input endpoint".into()),
+                            }
+                        }
+                        InputResolution::Pending => Destination::Unavailable("Terminal observation pending".into()),
+                        InputResolution::Conflict => Destination::Unavailable("Original Session reference is ambiguous".into()),
+                        InputResolution::Unauthorized => Destination::Unavailable("Terminal access denied".into()),
+                        InputResolution::Gone => Destination::Unavailable("Original Session is unavailable".into()),
                     }
                 };
                 self.complete_input_resolution(selection,destination)
@@ -201,7 +203,9 @@ impl InputEngine {
                     // an earlier write followed by a replay rejected after cache eviction.
                     let rejected_once = receipt.state == DeliveryStatus::DeliveryUnknown
                         && receipt.error.as_deref() == Some("input_reference_changed_no_retry");
-                    if rejected_once || matches!(receipt.state, DeliveryStatus::Delivered | DeliveryStatus::FailedBeforeWrite) {
+                    use polar_station_session::SubmissionDisposition;
+                    let disposition = SubmissionDisposition::from(receipt.state);
+                    if rejected_once || disposition != SubmissionDisposition::Unconfirmed {
                         // Match before clearing the immutable pending intent. A receipt for
                         // an old Pane must not refresh a newly selected Pane/window.
                         refresh = self.terminal.selected.keys().filter_map(|window| {
@@ -210,22 +214,21 @@ impl InputEngine {
                             (pending == intent).then_some(view.lease)
                         }).collect();
                     }
-                    match receipt.state {
-                        DeliveryStatus::Delivered => self.generic.resolve(&intent, true)?,
-                        DeliveryStatus::FailedBeforeWrite => {
-                            self.generic.reject(&intent,format!("Send failed before write: {}. Draft retained.",receipt.error.as_deref().unwrap_or("target rejected input")))?
+                    match disposition {
+                        SubmissionDisposition::Confirmed => self.generic.resolve(&intent, true)?,
+                        SubmissionDisposition::Rejected => {
+                            self.generic.reject(&intent,format!("Send failed before write: {}. Use Send history to recover it.",receipt.error.as_deref().unwrap_or("target rejected input")))?
                         }
-                        _ if rejected_once => self.generic.reject(&intent,"Input target changed before write; draft retained. Send again to re-resolve the original target.".into())?,
+                        _ if rejected_once => self.generic.reject(&intent,"Input target changed before write. Use Send history to recover the text.".into())?,
                         _ => self.generic.submission_error(&intent, receipt.error.unwrap_or_else(|| "Receipt unavailable".into())),
                     }
                 } else if let Some(error) = error {
                     self.generic.submission_error(&intent, error);
                 }
                 let mut out = self
-                    .terminal
-                    .selected
-                    .keys()
-                    .filter_map(|window| self.generic.view(window))
+                    .generic
+                    .active_views()
+                    .into_iter()
                     .map(present)
                     .collect::<Vec<_>>();
                 for lease in refresh {
@@ -241,12 +244,6 @@ impl InputEngine {
 
     pub(crate) fn refresh_input(&mut self, lease: Lease) -> Result<Vec<Effect>, String> {
         let pending = self.generic.pending_submission(&lease)?;
-        let selection = self
-            .terminal
-            .selected
-            .get(&lease.window)
-            .ok_or("Input selection missing")?
-            .clone();
         if let Some((intent, submission)) = pending {
             return match submission {
                 Submission::Terminal(send) => {
@@ -258,10 +255,10 @@ impl InputEngine {
                             reference: send.reference.clone(),
                         },
                     );
-                    Ok(vec![request(SessionJob {
+                    Ok(vec![request(InputJob {
                         request_id,
 
-                        request: LocalRequest::Receipt {
+                        request: InputRequest::Receipt {
                             principal: "station-input".into(),
                             input: polar_station_session::ReceiptRequest {
                                 intent_id: intent,
@@ -279,6 +276,12 @@ impl InputEngine {
                 )?]),
             };
         }
+        let selection = self
+            .terminal
+            .selected
+            .get(&lease.window)
+            .ok_or("Input selection missing")?
+            .clone();
         self.terminal.selected.remove(&lease.window);
         self.select_terminal(
             lease.window,
@@ -317,6 +320,15 @@ impl InputEngine {
         lease: Lease,
         press_enter: bool,
     ) -> Result<Vec<Effect>, String> {
+        self.submit_bound(lease, press_enter, None)
+    }
+
+    pub(crate) fn submit_bound(
+        &mut self,
+        lease: Lease,
+        press_enter: bool,
+        route: Option<polar_station_protocol::FileRoute>,
+    ) -> Result<Vec<Effect>, String> {
         if let Some((intent, submission)) = self.generic.pending_submission(&lease)? {
             if let Submission::Codex { owner_host_id, command } = submission {
                 let request = self.codex_request(
@@ -344,16 +356,20 @@ impl InputEngine {
             }
             return Ok(out);
         }
-        let selection = self
-            .terminal
-            .selected
-            .get(&lease.window)
-            .ok_or("Select a terminal before sending")?;
-        if selection.lease.pane != lease.pane {
-            return Err("Terminal selection changed".into());
-        }
         let intent = id();
-        self.generic.stage(&lease, intent.clone(), press_enter)?;
+        if let Some(route) = route {
+            self.generic.stage_file(&lease, intent.clone(), route)?;
+        } else {
+            if !self
+                .terminal
+                .selected
+                .get(&lease.window)
+                .is_some_and(|selection| selection.lease.pane == lease.pane)
+            {
+                return Err("Terminal selection changed".into());
+            }
+            self.generic.stage(&lease, intent.clone(), press_enter)?;
+        }
         self.generic.watch_pending(&intent,self.now_ms);
         let effects = match self.stage_submission_snapshot(intent.clone()) {
             Ok(effects) => effects,
@@ -375,6 +391,6 @@ impl InputEngine {
     pub(crate) fn dispatch_saved_terminal(&mut self, intent:String, input:polar_station_session::SendRequest) -> Effect {
         let request_id=id();
         self.terminal.pending.insert(request_id.clone(),Pending::Send { intent,reference:input.reference.clone() });
-        request(SessionJob { request_id,request:LocalRequest::Send { principal:"station-input".into(),input } })
+        request(InputJob { request_id,request:InputRequest::Send { principal:"station-input".into(),input } })
     }
 }

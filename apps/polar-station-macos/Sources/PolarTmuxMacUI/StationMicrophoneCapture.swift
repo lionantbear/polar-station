@@ -1,210 +1,222 @@
 @preconcurrency import AVFoundation
 import Foundation
-import AudioToolbox
-import CoreAudio
 
-/// Native microphone mechanics only. The shared Rust engine owns target,
-/// lifecycle and duration policy; callbacks carry the captured operation ID.
+/// One operation spans any number of native device changes. The Rust Host
+/// starts once, owns the saved audio and decides what to do with that audio.
 @MainActor
 public final class StationMicrophoneCapture {
-    public init() {}
-    private var operation: String?
-    private var engine: AVAudioEngine?
-    private var buffer: StationDictatePCMBuffer?
-    private var configurationObserver: NSObjectProtocol?
+    private enum Phase {
+        case starting, recording, recovering(since: TimeInterval), finishing
+    }
+
+    @MainActor
+    private final class Recording {
+        let id: String
+        let route: AudioDeviceRoute
+        let buffer: StationDictatePCMBuffer
+        let limit: @MainActor (String) -> Void
+        let failed: @MainActor (String, String) -> Void
+        var prepare: (@MainActor () -> Bool)?
+        var ready: (@MainActor (String) -> Void)?
+        var phase = Phase.starting
+        var engine: (any MicrophoneEngine)?
+        var timer: Task<Void, Never>?
+        var attempt = 0
+        var lastError = "voice.input_recovery_failed"
+
+        init(id: String, route: AudioDeviceRoute, buffer: StationDictatePCMBuffer,
+             limit: @escaping @MainActor (String) -> Void, failed: @escaping @MainActor (String, String) -> Void) {
+            self.id = id
+            self.route = route
+            self.buffer = buffer
+            self.limit = limit
+            self.failed = failed
+        }
+    }
+
+    private var active: Recording?
+    private static let recoveryWindow: TimeInterval = 2
+    private let makeEngine: @MainActor (AudioDeviceRoute) -> any MicrophoneEngine
+    private let authorize: @MainActor (@escaping @Sendable (Bool) -> Void) -> Void
+
+    public convenience init() {
+        self.init(makeEngine: { AudioEngineSession(route: $0) }, authorize: { permission in
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .authorized: permission(true)
+            case .notDetermined: AVCaptureDevice.requestAccess(for: .audio, completionHandler: permission)
+            default: permission(false)
+            }
+        })
+    }
+
+    init(makeEngine: @escaping @MainActor (AudioDeviceRoute) -> any MicrophoneEngine,
+         authorize: @escaping @MainActor (@escaping @Sendable (Bool) -> Void) -> Void) {
+        self.makeEngine = makeEngine
+        self.authorize = authorize
+    }
 
     public func start(operation id: String, maximumMS: Int, deviceUID: String? = nil,
-               chunk: @escaping @Sendable (Data) -> Bool,
-               ready: @escaping @MainActor (String) -> Void,
-               limit: @escaping @MainActor (String) -> Void,
-               failed: @escaping @MainActor (String, String) -> Void) {
+                      prepare: @escaping @MainActor () -> Bool = { true },
+                      chunk: @escaping @Sendable (Data) -> Bool,
+                      ready: @escaping @MainActor (String) -> Void,
+                      limit: @escaping @MainActor (String) -> Void,
+                      failed: @escaping @MainActor (String, String) -> Void) {
         cancel()
-        operation = id
-        let permission: @Sendable (Bool) -> Void = { [weak self] allowed in
+        guard let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false)
+        else { failed(id, "voice.input_capture_failed"); return }
+        let buffer = StationDictatePCMBuffer(format: format, capacity: min(600_000, max(1, maximumMS)) * 32, sink: chunk)
+        let recording = Recording(id: id, route: AudioDeviceRoute(deviceUID), buffer: buffer, limit: limit, failed: failed)
+        recording.prepare = prepare
+        recording.ready = ready
+        active = recording
+        let permission: @Sendable (Bool) -> Void = { [weak self, weak recording] allowed in
             DispatchQueue.main.async {
-                guard let self, self.operation == id else { return }
+                guard let self, let recording, self.active === recording else { return }
                 guard allowed else {
-                    failed(id, MicrophonePermissionPresentation(status: AVCaptureDevice.authorizationStatus(for: .audio)).explanation)
+                    self.fail(recording, MicrophonePermissionPresentation(status: AVCaptureDevice.authorizationStatus(for: .audio)).explanation)
                     return
                 }
-                do {
-                    let engine = AVAudioEngine()
-                    let input = engine.inputNode
-                    if let deviceUID, !deviceUID.isEmpty {
-                        guard let unit = input.audioUnit, var device = Self.deviceID(uid: deviceUID),
-                              AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                  &device, UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr else {
-                            failed(id, "The selected microphone is unavailable. Choose a device in Settings → Voice."); return
-                        }
-                    }
-                    let format = input.outputFormat(forBus: 0)
-                    guard format.sampleRate > 0, format.channelCount > 0,
-                          let target = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000,
-                              channels: 1, interleaved: false),
-                          let converter = AVAudioConverter(from: format, to: target) else {
-                        failed(id, "No usable microphone format is available."); return
-                    }
-                    converter.downmix = true
-                    let buffer = StationDictatePCMBuffer(converter: converter, format: target,
-                        capacity: min(600_000, max(1, maximumMS)) * 32, sink: chunk)
-                    self.engine = engine; self.buffer = buffer
-                    self.installTap(engine: engine, buffer: buffer, id: id, limit: limit, failed: failed)
-                    self.configurationObserver = NotificationCenter.default.addObserver(
-                        forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
-                    ) { [weak self, weak engine] _ in
-                        MainActor.assumeIsolated {
-                            guard let self, let engine, self.operation == id, self.engine === engine else { return }
-                            // A Bluetooth route transition changes the hardware format and
-                            // stops AVAudioEngine. Retain the recording/sink and restart only
-                            // the native tap; this is not a new Dictate operation.
-                            engine.stop()
-                            engine.inputNode.removeTap(onBus: 0)
-                            let format = engine.inputNode.outputFormat(forBus: 0)
-                            guard format.sampleRate > 0, format.channelCount > 0 else {
-                                failed(id, "The microphone is unavailable after an audio device change. Saved audio is retained.")
-                                return
-                            }
-                            self.installTap(engine: engine, buffer: buffer, id: id, limit: limit, failed: failed)
-                            do { try engine.start() }
-                            catch {
-                                failed(id, "Microphone capture could not resume after an audio device change: " + error.localizedDescription)
-                            }
-                        }
-                    }
-                    try engine.start()
-                    ready(id)
-                } catch {
-                    self.cancel()
-                    failed(id, "Microphone capture could not start: " + error.localizedDescription)
-                }
+                self.open(recording)
             }
         }
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized: permission(true)
-        case .notDetermined: AVCaptureDevice.requestAccess(for: .audio, completionHandler: permission)
-        default: permission(false)
+        authorize(permission)
+    }
+
+    private func open(_ recording: Recording) {
+        guard active === recording else { return }
+        let session = makeEngine(recording.route)
+        recording.engine = session
+        recording.attempt += 1
+        let attempt = recording.attempt
+        let started = ProcessInfo.processInfo.systemUptime
+        let tap = makeInputTap(buffer: recording.buffer,
+            firstPacket: { [weak self, weak recording] in
+                guard let self, let recording, self.active === recording,
+                      recording.attempt == attempt, recording.engine != nil else { return }
+                recording.timer?.cancel()
+                recording.timer = nil
+                let now = ProcessInfo.processInfo.systemUptime
+                if case .recovering(let since) = recording.phase {
+                    NSLog("Dictate %@ input recovered in %.0f ms", recording.id, (now - since) * 1000)
+                }
+                recording.phase = .recording
+                recording.lastError = "voice.input_recovery_failed"
+                NSLog("Dictate %@ first packet %.0f ms", recording.id, (now - started) * 1000)
+            })
+        do {
+            try session.start(tap: tap, prepare: {
+                guard let prepare = recording.prepare else { return true }
+                guard prepare() else { return false }
+                recording.prepare = nil
+                return true
+            }) { [weak self, weak recording] in
+                guard let self, let recording, self.active === recording, recording.attempt == attempt,
+                      let engine = recording.engine, !engine.current else { return }
+                NSLog("Dictate %@ route changed at %.3f", recording.id, ProcessInfo.processInfo.systemUptime)
+                self.recover(recording, retry: false)
+            }
+            recording.lastError = recording.ready == nil ? "voice.input_recovery_failed" : "voice.input_capture_failed"
+            let deadline: TimeInterval
+            if case .recovering(let since) = recording.phase {
+                deadline = since + Self.recoveryWindow
+            } else {
+                deadline = ProcessInfo.processInfo.systemUptime + Self.recoveryWindow
+            }
+            recording.timer = schedule(recording, until: deadline) { owner, current in
+                owner.fail(current, current.lastError)
+            }
+            let ready = recording.ready
+            recording.ready = nil
+            ready?(recording.id)
+        } catch {
+            let missing = (error as? AudioDeviceRoute.Failure) == .missing
+            NSLog("Dictate %@ input attempt %d failed: %@", recording.id, attempt, error.localizedDescription)
+            if (error as? AudioDeviceRoute.Failure) == .preparation {
+                fail(recording, "Voice capture could not start.")
+            } else if missing && recording.prepare != nil {
+                fail(recording, "voice.input_device_missing")
+            } else {
+                recording.lastError = missing ? "voice.input_disconnected" :
+                    (recording.ready == nil ? "voice.input_recovery_failed" : "voice.input_capture_failed")
+                recover(recording, retry: true)
+            }
         }
     }
-    private func installTap(engine: AVAudioEngine, buffer: StationDictatePCMBuffer, id: String,
-                            limit: @escaping @MainActor (String) -> Void,
-                            failed: @escaping @MainActor (String, String) -> Void) {
-        // Let the input node supply its current format; the converter below
-        // handles a format transition without losing PCM or resetting the cap.
-        let tap = makeInputTap(buffer: buffer, id: id, limit: limit, failed: failed)
-        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil, block: tap)
+
+    private func schedule(_ recording: Recording, until deadline: TimeInterval,
+                          action: @escaping @MainActor (StationMicrophoneCapture, Recording) -> Void) -> Task<Void, Never> {
+        Task { @MainActor [weak self, weak recording] in
+            let remaining = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            guard !Task.isCancelled, let self, let recording, self.active === recording else { return }
+            action(self, recording)
+        }
     }
-    // AVFoundation calls this block on its audio queue, never MainActor.
-    // Keep that contract explicit even when compiled in the app's Swift target.
-    nonisolated func makeInputTap(buffer: StationDictatePCMBuffer, id: String,
-                      limit: @escaping @MainActor (String) -> Void,
-                      failed: @escaping @MainActor (String, String) -> Void) -> @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
-        { [weak self] chunk, _ in
-            let event = buffer.append(chunk)
+
+    private func recover(_ recording: Recording, retry: Bool) {
+        let since: TimeInterval
+        if case .recovering(let start) = recording.phase { since = start }
+        else { since = ProcessInfo.processInfo.systemUptime }
+        if !retry { recording.lastError = "voice.input_recovery_failed" }
+        recording.phase = .recovering(since: since)
+        recording.timer?.cancel()
+        let event = recording.buffer.retireTap()
+        recording.engine?.close()
+        recording.engine = nil
+        if event == .limit { recording.limit(recording.id); return }
+        if event == .failed { fail(recording, "voice.input_capture_failed"); return }
+        let deadline = since + Self.recoveryWindow
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now < deadline else { fail(recording, recording.lastError); return }
+        if !retry { open(recording); return }
+        recording.timer = schedule(recording, until: min(now + 0.2, deadline)) { owner, current in
+            if ProcessInfo.processInfo.systemUptime >= deadline { owner.fail(current, current.lastError) }
+            else { owner.open(current) }
+        }
+    }
+
+    nonisolated func makeInputTap(buffer: StationDictatePCMBuffer,
+                      firstPacket: @escaping @MainActor @Sendable () -> Void = {}) -> @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void {
+        let token = buffer.beginTap { DispatchQueue.main.async(execute: firstPacket) }
+        return { [weak self] chunk, _ in
+            let event = buffer.append(chunk, tap: token)
             if event != .none {
                 DispatchQueue.main.async { [weak self] in
-                    guard self?.operation == id else { return }
-                    if event == .limit { limit(id) }
-                    else { failed(id, "Audio capture or storage stopped. Saved audio is available in Settings → Voice → Recordings.") }
+                    guard let self, let recording = self.active, recording.buffer === buffer else { return }
+                    if event == .limit { recording.limit(recording.id) }
+                    else { self.fail(recording, "voice.input_capture_failed") }
                 }
             }
         }
     }
-    private static func deviceID(uid: String) -> AudioDeviceID? {
-        var address = AudioObjectPropertyAddress(mSelector:kAudioHardwarePropertyDevices, mScope:kAudioObjectPropertyScopeGlobal, mElement:kAudioObjectPropertyElementMain)
-        var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr else { return nil }
-        var devices = [AudioDeviceID](repeating:0, count:Int(size)/MemoryLayout<AudioDeviceID>.size)
-        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices) == noErr else { return nil }
-        for device in devices {
-            var property = AudioObjectPropertyAddress(mSelector:kAudioDevicePropertyDeviceUID, mScope:kAudioObjectPropertyScopeGlobal, mElement:kAudioObjectPropertyElementMain)
-            var name: CFString = "" as CFString
-            var bytes = UInt32(MemoryLayout<CFString>.size)
-            if AudioObjectGetPropertyData(device, &property, 0, nil, &bytes, &name) == noErr, name as String == uid { return device }
-        }
-        return nil
+
+    private func fail(_ recording: Recording, _ message: String) {
+        guard active === recording else { return }
+        let delivered = end(recording, discard: false)
+        recording.failed(recording.id, delivered ? message : "voice.input_capture_failed")
     }
-    public func finish(operation id: String) -> Data {
-        guard operation == id else { return Data() }
-        stopEngine()
-        let audio = buffer?.take() ?? Data()
-        buffer = nil; operation = nil
-        return audio
+
+    @discardableResult
+    public func finish(operation id: String) -> Bool {
+        guard let recording = active, recording.id == id else { return false }
+        return end(recording, discard: false)
     }
+
     public func cancel() {
-        operation = nil
-        stopEngine()
-        buffer?.discard(); buffer = nil
-    }
-    private func stopEngine() {
-        if let observer = configurationObserver { NotificationCenter.default.removeObserver(observer) }
-        configurationObserver = nil
-        if let engine { engine.inputNode.removeTap(onBus: 0); engine.stop() }
-        engine = nil
+        if let recording = active { _ = end(recording, discard: true) }
     }
 
-}
-
-/// The audio callback and UI finalization share only this bounded buffer.
-final class StationDictatePCMBuffer: @unchecked Sendable {
-    enum Event: Sendable, Equatable { case none, limit, failed }
-    private let lock = NSLock()
-    private var converter: AVAudioConverter
-    private let format: AVAudioFormat
-    private let capacity: Int
-    private var data = Data()
-    private var total = 0
-    private let sink: @Sendable (Data) -> Bool
-    private var stopped = false
-    init(converter: AVAudioConverter, format: AVAudioFormat, capacity: Int, sink: @escaping @Sendable (Data) -> Bool) {
-        self.converter = converter; self.format = format; self.capacity = capacity
-        self.sink = sink
+    private func end(_ recording: Recording, discard: Bool) -> Bool {
+        active = nil
+        recording.phase = .finishing
+        recording.timer?.cancel()
+        let success: Bool
+        if discard { recording.buffer.discard(); success = true }
+        else { success = recording.buffer.finish() != .failed }
+        recording.engine?.close()
+        recording.engine = nil
+        let stats = recording.buffer.statistics
+        NSLog("Dictate %@ input end discard=%d ok=%d samples=%ld stale=%ld", recording.id, discard, success, stats.samples, stats.stale)
+        return success
     }
-    func append(_ input: AVAudioPCMBuffer) -> Event {
-        lock.lock(); defer { lock.unlock() }
-        guard !stopped else { return .none }
-        guard input.format.sampleRate > 0, input.format.channelCount > 0 else {
-            stopped = true; return .failed
-        }
-        if input.format != converter.inputFormat {
-            guard let replacement = AVAudioConverter(from: input.format, to: format) else {
-                stopped = true; return .failed
-            }
-            replacement.downmix = true
-            converter = replacement
-        }
-        let frames = AVAudioFrameCount(ceil(Double(input.frameLength) * 16_000 / input.format.sampleRate) + 32)
-        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else {
-            stopped = true; return .failed
-        }
-        var consumed = false
-        var failure: NSError?
-        let status = converter.convert(to: output, error: &failure) { _, state in
-            if consumed { state.pointee = .noDataNow; return nil }
-            consumed = true; state.pointee = .haveData; return input
-        }
-        guard status != .error, failure == nil, let samples = output.int16ChannelData?[0] else {
-            stopped = true; return .failed
-        }
-        let count = min(Int(output.frameLength) * 2, capacity - total)
-        if count > 0 {
-            let packet = Data(bytes: samples, count: count)
-            guard sink(packet) else { stopped = true; return .failed }
-            total += count
-        }
-        if total == capacity { stopped = true; return .limit }
-        return .none
-    }
-    func take() -> Data {
-        lock.lock(); defer { lock.unlock() }
-        stopped = true
-        let result = data
-        data = Data()
-        return result
-    }
-    func discard() {
-        lock.lock(); defer { lock.unlock() }
-        stopped = true
-        data.resetBytes(in: 0..<data.count); data.removeAll()
-    }
-    deinit { discard() }
 }

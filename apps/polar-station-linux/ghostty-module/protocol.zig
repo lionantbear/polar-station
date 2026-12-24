@@ -43,8 +43,10 @@ pub const Error = error{
 const Registration = struct {
     type: []const u8 = "register",
     frontend_id: []const u8 = "linux-ghostty",
-    extensions: [1]ExtensionOffer = .{.{}},
+    extensions: [2]ExtensionOffer = .{ .{}, .{ .name = "polar.station.workspace-tabs", .max_payload_bytes = 1024 } },
     platform: []const u8 = "linux",
+    ssh_address_lists: bool = true,
+    ssh_onboarding: bool = true,
     host_control_versions: HostControlVersions = .{ .codex = 2, .notification = 1 },
     supported_actions: []const []const u8 = &.{"activate", "show_session"},
     capabilities: []const []const u8 = &.{
@@ -73,6 +75,13 @@ pub const RegisteredFrame = struct {
     host_control_versions: ?HostControlVersions = null,
     extensions: []const ExtensionOffer = &.{},
 
+    pub fn supportsWorkspaceTabs(self: RegisteredFrame) bool {
+        for (self.extensions) |extension| {
+            if (std.mem.eql(u8, extension.name, "polar.station.workspace-tabs") and extension.version == 1) return true;
+        }
+        return false;
+    }
+
     pub fn supportsPolarAccess(self: RegisteredFrame) bool {
         for (self.extensions) |extension| {
             if (std.mem.eql(u8, extension.name, "polar_access") and extension.version == 1) return true;
@@ -98,6 +107,7 @@ const PingFrame = struct {
 };
 
 pub const ApplicationStateApi = enum {
+    columbus_v1,
     codex_v1,
     notification_v1,
     control_center_v1,
@@ -132,6 +142,7 @@ const ApplicationResponseHeader = struct {
 };
 
 pub const ApplicationResponseApi = enum {
+    columbus_v1,
     codex_v1,
     notification_v1,
     control_center_v1,
@@ -186,6 +197,7 @@ pub const ControlCenterResponseOutcome = struct {
     request_id: []u8,
     kind: ControlCenterResponseKind,
     error_message: ?[]u8 = null,
+    error_code: ?[]u8 = null,
     session: ?control_model.SessionIdentity = null,
     batch: ?std.json.Parsed([]const SessionCreationItem) = null,
 
@@ -196,6 +208,7 @@ pub const ControlCenterResponseOutcome = struct {
         allocator.free(self.request_id);
         if (self.batch) |*batch| batch.deinit();
         if (self.error_message) |message| allocator.free(message);
+        if (self.error_code) |code| allocator.free(code);
         if (self.session) |session| {
             allocator.free(session.execution_target_id);
             allocator.free(session.tmux_session_id);
@@ -326,7 +339,17 @@ pub fn decodeControlCenterResponseOutcome(
         try allocator.dupe(u8, failure.message)
     else
         null;
+    errdefer if (error_message) |message| allocator.free(message);
+    const error_code = if (parsed.value.response.result.@"error") |failure|
+        try allocator.dupe(u8, failure.code)
+    else
+        null;
+    errdefer if (error_code) |code| allocator.free(code);
     var session: ?control_model.SessionIdentity = null;
+    errdefer if (session) |identity| {
+        allocator.free(identity.execution_target_id);
+        allocator.free(identity.tmux_session_id);
+    };
     if (parsed.value.response.result.session) |identity| {
         try validateIdentifier(identity.execution_target_id);
         try validateIdentifier(identity.tmux_session_id);
@@ -343,6 +366,7 @@ pub fn decodeControlCenterResponseOutcome(
         .kind = kind,
         .session = session,
         .error_message = error_message,
+        .error_code = error_code,
     };
 }
 

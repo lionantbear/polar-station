@@ -5,9 +5,8 @@ const TreeProjection=preload("res://itree_tree_projection.gd")
 const PlaqueMesh=preload("res://addons/polar_graphics/depth/spatial_plaque_mesh.gd")
 const SpaceBridge=preload("res://addons/polar_graphics/space_bridge.gd")
 const SCALE:=.01
-const CARD_SIZE:=Vector2(4.2,1.36)
 static var _prepare_lock:=Mutex.new()
-const FIELDS=["projected_endpoints", "out_slots", "in_slots", "source_by_node", "source_full_bounds", "source_offsets", "source_bounds", "source_reading_keys", "cached_source_layouts", "points", "bounds", "records", "_route_cache", "_cross_alpha", "cross_segments", "cross_parts", "cross_segment_alpha", "_bridge_curves", "geometry_leases"]
+const FIELDS=["projected_endpoints", "out_slots", "in_slots", "source_by_node", "source_full_bounds", "source_offsets", "source_bounds", "source_reading_keys", "source_node_ids", "points", "bounds", "records", "_cross_alpha", "cross_segments", "cross_parts", "cross_segment_alpha", "_bridge_curves", "geometry_leases"]
 var projected_node_count:=0
 var full_relations:Array=[]
 var reading_keys:Array=[]
@@ -25,7 +24,7 @@ var source_full_bounds:Dictionary={}
 var source_offsets:Dictionary={}
 var source_bounds:Dictionary={}
 var source_reading_keys:Dictionary={}
-var cached_source_layouts:Dictionary={}
+var source_node_ids:Dictionary={}
 var points:Dictionary={}
 var bounds:Dictionary={}
 var records:Dictionary={}
@@ -88,7 +87,7 @@ func _build(model,measured_sizes:Dictionary,graph_data:Dictionary)->void:
 			var root:String=str(group_assignment.get(str(relation.from),""))
 			if not root.is_empty() and root==str(group_assignment.get(str(relation.to),"")):
 				grouped_edges[root].append({"from":relation.from,"to":relation.to,"relation":relation})
-	var groups: Array=[]
+	var source_cursor:=0.0
 	for i in sources.size():
 		var root:=str(sources[i].id);var path:=str(model.records[root].source)
 		var ids: Array=[];var sizes: Dictionary={}
@@ -99,7 +98,7 @@ func _build(model,measured_sizes:Dictionary,graph_data:Dictionary)->void:
 		var edges:Array=grouped_edges.get(root,[])
 		if group_assignment.is_empty():
 			for relation in full_relations:
-				if str(relation.from) in ids and str(relation.to) in ids:edges.append({"from":relation.from,"to":relation.to,"relation":relation})
+				if sizes.has(str(relation.from)) and sizes.has(str(relation.to)):edges.append({"from":relation.from,"to":relation.to,"relation":relation})
 		# Composition owns tree geometry. Semantic relationships remain original
 		# slots and routes, but cannot pull a branch out of its hierarchy.
 		var hierarchy: Array=edges.filter(func(edge):return bool(edge.relation.composition))
@@ -127,40 +126,29 @@ func _build(model,measured_sizes:Dictionary,graph_data:Dictionary)->void:
 				if str(edge.from)==root and str(edge.to) not in shown:shown.append(str(edge.to))
 		if not str(full.error).is_empty():last_route_error=str(full.error);return
 		var rectangle: Rect2=TreeProjection._bounds(full.positions,sizes,full.routes)
-		groups.append({"root":root,"ids":ids,"index":i,"shown":shown,"full":full,"rectangle":rectangle,"path":path,"sizes":sizes})
-	var source_cursor:=0.0
-	for group in groups:
-		var root: String=group.root;var index: int=group.index
-		var offset: Vector2=-group.full.positions[root]
-		var full_sizes: Dictionary=group.sizes
+		var offset: Vector2=-full.positions[root]
 		var local_positions: Dictionary={}
-		for id in group.ids:local_positions[id]=group.full.positions[id]+offset
-		var complete_bounds: Rect2=TreeProjection._bounds(local_positions,full_sizes,[])
+		for id in ids:local_positions[id]=full.positions[id]+offset
+		var complete_bounds: Rect2=TreeProjection._bounds(local_positions,sizes,[])
 		# Reuse the projection's complete-bounds sequential placement, now along
 		# a depth track. A source reserves its complete geometry, not six cards.
 		var z: float=-source_cursor*2.0
-		var layer_offset:=Vector3(source_cursor-complete_bounds.position.x*SCALE+z*.12,float(index)*8.0,z)
+		var layer_offset:=Vector3(source_cursor-complete_bounds.position.x*SCALE+z*.12,float(i)*8.0,z)
 		source_cursor+=complete_bounds.size.x*SCALE+12.0
 		source_full_bounds[root]=complete_bounds
 		source_offsets[root]=layer_offset
-		source_bounds[root]=Rect2(group.rectangle.position+offset,group.rectangle.size)
-		source_reading_keys[root]=group.shown.duplicate();cached_source_layouts[root]=group
-		for id in group.ids:
+		source_bounds[root]=Rect2(rectangle.position+offset,rectangle.size)
+		source_reading_keys[root]=shown;source_node_ids[root]=ids
+		for id in ids:
 			var p: Vector2=local_positions[id]
-			points[id]=_world_point(p,0)+layer_offset;bounds[id]=full_sizes[id]*SCALE
-			records[id]={"node_id":id,"title":str(model.records[id].title),"root_id":root,"branch":index,"depth":0 if id==root else 1,"source":group.path}
-			if id in group.shown:reading_keys.append(id)
-		for route in group.full.routes:
-			var path_points:=PackedVector3Array()
-			for p in route.points:path_points.append(_world_point(p+offset,0)+layer_offset+Vector3(0,0,PlaqueMesh.FRONT_Z+.012))
-			_route_cache[_slot_key(route.relation)]=path_points
+			points[id]=_world_point(p,0)+layer_offset;bounds[id]=sizes[id]*SCALE
+			records[id]={"node_id":id,"title":str(model.records[id].title),"root_id":root,"branch":i,"depth":0 if id==root else 1,"source":path}
+			if id in shown:reading_keys.append(id)
 
 	var external_top:=5.4
-	var max_x:=0.0
-	for rectangle in source_bounds.values():max_x=maxf(max_x,rectangle.end.x)
 	for id in model.ordered_ids+projected_endpoints.keys():
 		if bool(record_for(id).external):
-			bounds[id]=CARD_SIZE;records[id]={"node_id":id,"title":"Unloaded\n"+str(record_for(id).uuid).left(8)+"…"+str(record_for(id).uuid).right(4),"root_id":"external","branch":3,"depth":1,"source":"unloaded"}
+			records[id]={"node_id":id,"title":"Unloaded\n"+str(record_for(id).uuid).left(8)+"…"+str(record_for(id).uuid).right(4),"root_id":"external","branch":3,"depth":1,"source":"unloaded"}
 			bounds[id]=measured_sizes[id]
 			points[id]=source_offsets[str(sources[-1].id)]+Vector3(source_full_bounds[str(sources[-1].id)].end.x*SCALE+5,external_top-bounds[id].y*.5,0)
 			external_top-=bounds[id].y+.30
@@ -169,6 +157,7 @@ func _build(model,measured_sizes:Dictionary,graph_data:Dictionary)->void:
 	for relation in full_relations:
 		if points.has(str(relation.from)) and points.has(str(relation.to)) and not _route_cache.has(_slot_key(relation)):
 			last_route_error="Prepared geometry omitted a visible relation";return
+	_route_cache.make_read_only()
 	_source_records={}
 	group_members={};group_assignment={}
 
@@ -193,8 +182,8 @@ func _prepare_layer_routes()->void:
 		var bundle:Dictionary=bundles[key]
 		bundle.relations.append(relation)
 		var depth:float=points[b].z-points[a].z
-		var source_key:=_prepare_takeoff(a,true,depth)
-		var target_key:=_prepare_takeoff(b,false,-depth)
+		var source_key:=_prepare_takeoff(a,true,depth,layers[sa].ids)
+		var target_key:=_prepare_takeoff(b,false,-depth,layers[sb].ids)
 		bundle.starts[source_key]=cross_segments[source_key][-1]
 		bundle.ends[target_key]=cross_segments[target_key][0]
 		cross_parts[_slot_key(relation)]=[source_key,JSON.stringify([key,a,"departure"]),key,JSON.stringify([key,b,"arrival"]),target_key]
@@ -224,15 +213,15 @@ func _prepare_layer_routes()->void:
 				if curve.point_count==0 or not curve.get_point_position(curve.point_count-1).is_equal_approx(point):curve.add_point(point)
 			curve.get_baked_length();_bridge_curves[slot]=curve
 
-func _prepare_takeoff(id:String,outgoing:bool,depth:float)->String:
+func _prepare_takeoff(id:String,outgoing:bool,depth:float,layer_ids:Array)->String:
 	var key:=JSON.stringify([id,outgoing,signf(depth)])
 	if cross_segments.has(key):return key
 	var direction:=Vector3(1 if outgoing else -1,0,0)
 	var port:Vector3=points[id]+Vector3(direction.x*bounds[id].x*.5,signf(depth)*bounds[id].y*.15,PlaqueMesh.FRONT_Z+.012)
 	var run:=.55
 	var begin:=Vector2(port.x,port.y);var finish:=begin+Vector2(direction.x,0)*run
-	for obstacle in points:
-		if obstacle==id or _physical_layer(obstacle)!=_physical_layer(id):continue
+	for obstacle in layer_ids:
+		if obstacle==id:continue
 		var box:=Rect2(Vector2(points[obstacle].x,points[obstacle].y)-bounds[obstacle]*.5,bounds[obstacle]).grow(.06)
 		if not box.intersects(Rect2(begin,Vector2.ZERO).expand(finish).grow(.001)):continue
 		var polygon:=PackedVector2Array([box.position,Vector2(box.end.x,box.position.y),box.end,Vector2(box.position.x,box.end.y)])
@@ -256,7 +245,7 @@ func prepare_planar_routes(ids: Array, positions: Dictionary, extents: Dictionar
 		fixed[id]=Vector2(positions[id].x,-positions[id].y)/SCALE
 		sizes[id]=extents[id]/SCALE
 	for relation in relations:
-		if str(relation.from) in ids and str(relation.to) in ids:
+		if fixed.has(str(relation.from)) and fixed.has(str(relation.to)):
 			edges.append({"from":str(relation.from),"to":str(relation.to),"relation":relation})
 	if edges.is_empty():return {}
 	route_build_count+=1

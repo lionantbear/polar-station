@@ -1,5 +1,22 @@
 //! Durable Session identity and recovery facts. Native layout is not stored here.
 pub mod runtime;
+mod automatic;
+mod catalog;
+mod input;
+mod native_claude;
+pub use input::validate_pane_reference;
+mod pane_access;
+pub use pane_access::PaneAccess;
+pub use polar_tmux_core::TmuxSessionBinding;
+mod status_bar;
+pub(crate) mod pane_recovery;
+mod registration;
+use registration::Registration;
+mod recovery;
+pub(crate) mod shared_recovery;
+use recovery::Original;
+
+pub(crate) mod thread_repair;
 use super::session_registry::{DiscoveredSession, SessionRegistry};
 use anyhow::{Context, Result};
 use polar_tmux_core::{TmuxClient, TmuxErrorKind};
@@ -10,7 +27,7 @@ use polar_station_workspace::{
 };
 use polar_station_workspace::{
     ExecutionTargetId, ManagedSessionId, ManagedSessionRecord, ProcessRestoreSpec,
-    SessionLaunchSpec, SessionOperationReceipt, SessionRecoveryStatus, SessionRuntimeState,
+    SessionLaunchSpec, SessionRecoveryStatus, SessionRuntimeState,
     StableTmuxSessionId,
 };
 use std::collections::BTreeMap;
@@ -107,21 +124,83 @@ impl SessionOperationError {
 #[derive(Clone)]
 pub enum SessionRefreshRequest {
     Observe(ExecutionTargetId),
-    Project(ExecutionTargetId),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Unchanged,
+    Published { monitor: Option<String> },
+}
+
 enum RefreshAdmission {
-    Queued,
-    Running { invalidated: bool },
+    Queued(RefreshScope),
+    Running { current: RefreshScope, pending: Option<RefreshScope>, narrow: bool },
+}
+
+impl RefreshAdmission {
+    fn running(current: RefreshScope) -> Self {
+        let narrow = matches!(current, RefreshScope::Sessions(_) | RefreshScope::Clients);
+        Self::Running { current, pending: None, narrow }
+    }
+}
+
+enum RefreshScope {
+    Clients,
+    Sessions(std::collections::BTreeSet<String>),
+    Structure,
+    Full,
+}
+
+impl RefreshScope {
+    fn merge(&mut self, other: Self) {
+        use RefreshScope::*;
+        match (&mut *self, other) {
+            (Full, _) => {}
+            (_, Full) => *self = Full,
+            (Structure, _) => {}
+            (_, Structure) => *self = Structure,
+            (Clients, Clients) => {}
+            (Clients, Sessions(_)) | (Sessions(_), Clients) => *self = Structure,
+            (Sessions(ids), Sessions(more)) => {
+                ids.extend(more);
+                if ids.len() > 64 { *self = Structure; }
+            }
+        }
+    }
+}
+
+/// The validated runtime owns unique managed IDs. Replace the index only after a durable save.
+struct IndexedRuntime {
+    runtime: SessionRuntimeState,
+    by_id: BTreeMap<ManagedSessionId, usize>,
+}
+
+impl IndexedRuntime {
+    fn new(runtime: SessionRuntimeState) -> Self {
+        let by_id = runtime.sessions.iter().enumerate().map(|(i, row)| (row.id, i)).collect();
+        Self { runtime, by_id }
+    }
+
+    fn by_marker(&self, target: &str, marker: &str) -> Option<&ManagedSessionRecord> {
+        let id = ManagedSessionId::parse(marker).ok()?;
+        let record = self.runtime.sessions.get(*self.by_id.get(&id)?)?;
+        (record.execution_target_id.as_str() == target && record.id.to_string() == marker)
+            .then_some(record)
+    }
 }
 
 pub struct SessionLifecycle {
     store: SessionStore,
-    state: Mutex<SessionRuntimeState>,
+    settings: polar_station_store_sqlite::SettingsRepository,
+    pub(super) status_edits: tokio::sync::RwLock<()>,
+    state: Mutex<IndexedRuntime>,
     observations: Mutex<BTreeMap<String, ObservedTarget>>,
     observation_published: tokio::sync::Notify,
+    catalog_change: tokio::sync::watch::Sender<u64>,
+    #[cfg(feature = "codex-control")]
+    pub(super) codex: std::sync::OnceLock<std::sync::Weak<super::codex_control::CodexControlService>>,
+    pub(crate) recovery_events: tokio::sync::broadcast::Sender<(String, pane_recovery::Recheck)>,
     refreshes: StdMutex<BTreeMap<String, RefreshAdmission>>,
+    remote_refreshes: tokio::sync::Semaphore,
     refresh_requests: tokio::sync::broadcast::Sender<SessionRefreshRequest>,
     
 }
@@ -134,67 +213,151 @@ pub enum OperationAdmission {
 }
 
 /// One complete generation-verified observation, shared by recovery and projection.
-#[derive(Clone)]
+// No Clone: consumers must resolve an individual proof. Only catalog.rs
+// constructs the next target publication during an incremental update.
+#[derive(Default)]
 struct TargetObservation {
     generation: Option<String>,
     sessions: Vec<polar_station_protocol::TmuxSession>,
     markers: BTreeMap<String, Option<String>>,
+    by_id: BTreeMap<String, usize>,
+    by_name: BTreeMap<String, Vec<usize>>,
+    window_sessions: BTreeMap<String, std::collections::BTreeSet<String>>,
+    by_marker: BTreeMap<String, Vec<usize>>,
     clients: Vec<polar_station_protocol::TmuxClientInfo>,
-    panes: Vec<(String, String, bool)>,
+    foreground: BTreeMap<String, (String, bool)>,
+    panes: BTreeMap<String, Vec<polar_tmux_core::TmuxObservedPane>>,
 }
 
 struct ObservedTarget {
     facts: Vec<SessionFact>,
+    // A duplicate reference must stay ambiguous instead of selecting the last row.
+    by_reference: BTreeMap<String, Option<usize>>,
     available: bool,
     failure_kind: Option<polar_tmux_core::TmuxErrorKind>,
     snapshot: TargetObservation,
     transport: Option<polar_station_protocol::SshTransportGenerationV1>,
+    target_revision: Option<u64>,
+}
+
+impl ObservedTarget {
+    fn index_facts(facts: &[SessionFact]) -> BTreeMap<String, Option<usize>> {
+        let mut index = BTreeMap::new();
+        for (i, fact) in facts.iter().enumerate() {
+            index.entry(fact.identity.tmux_session_id.to_string())
+                .and_modify(|hit| *hit = None)
+                .or_insert(Some(i));
+        }
+        index
+    }
+
+    fn fact_index(&self, reference: &str) -> Option<usize> {
+        self.by_reference.get(reference).copied().flatten()
+    }
+}
+
+/// The existing Session fact and verified identity from one published observation.
+pub struct PublishedSession {
+    pub fact: SessionFact,
+    pub binding: Option<polar_tmux_core::TmuxSessionBinding>,
+    pub available: bool,
+    transport: Option<polar_station_protocol::SshTransportGenerationV1>,
+}
+
+pub(super) fn saved_session_fact(record: &ManagedSessionRecord) -> SessionFact {
+    SessionFact {
+        identity: SessionKey::new(
+            record.execution_target_id.clone(),
+            StableTmuxSessionId::new(record.reference()).expect("managed reference"),
+        ),
+        session_kind: SessionKind::from_restore_spec(&record.launch.process),
+        original_agent_id: record.launch.process.original_agent_id().map(str::to_owned),
+        display_name: record.launch.session_name.clone(),
+        target_label: record.execution_target_id.to_string(),
+        section: if record.execution_target_id == ExecutionTargetId::local() {
+            SessionSection::Local
+        } else {
+            SessionSection::Remote
+        },
+        attached_clients: 0,
+        transport_status: TransportStatus::Offline,
+        recovery_status: None,
+        replacement: None,
+    }
 }
 
 impl TargetObservation {
+    fn index_session(&mut self, session: polar_station_protocol::TmuxSession, marker: Option<String>) {
+        let i = self.sessions.len();
+        self.by_id.insert(session.id.clone(), i);
+        self.by_name.entry(session.name.clone()).or_default().push(i);
+        for pane in self.panes.get(&session.id).into_iter().flatten() {
+            self.window_sessions.entry(pane.window_id.clone()).or_default().insert(session.id.clone());
+        }
+        if let Some(value) = &marker {
+            self.by_marker.entry(value.clone()).or_default().push(i);
+        }
+        self.markers.insert(session.id.clone(), marker);
+        self.sessions.push(session);
+    }
+
+    fn replace_session(&mut self, i: usize, session: polar_station_protocol::TmuxSession) {
+        let previous = &self.sessions[i].name;
+        if previous != &session.name {
+            if let Some(indices) = self.by_name.get_mut(previous) {
+                indices.retain(|&idx| idx != i);
+                if indices.is_empty() { self.by_name.remove(previous); }
+            }
+            self.by_name.entry(session.name.clone()).or_default().push(i);
+        }
+        self.sessions[i] = session;
+    }
+
+    fn session(&self, id: &str) -> Option<&polar_station_protocol::TmuxSession> {
+        self.sessions.get(*self.by_id.get(id)?)
+    }
+
+    fn unique_managed_session(&self, reference: &str) -> Option<&polar_station_protocol::TmuxSession> {
+        let marker = reference.strip_prefix("station-session-")?;
+        ManagedSessionId::parse(marker).ok()?;
+        let mut matches = self.marker_hits(marker);
+        let session = matches.next()?;
+        matches.next().is_none().then_some(session)
+    }
+
     fn decision(&self, record: &ManagedSessionRecord) -> SessionRecoveryDecision {
         let same_server = self.generation.as_deref() == Some(record.server_generation.as_str());
         let marker = record.id.to_string();
-        let matches = self
-            .markers
-            .values()
-            .filter(|value| value.as_deref() == Some(marker.as_str()))
-            .count();
-        let occupied = self.sessions.iter().any(|session| {
-            if record.status == SessionRecoveryStatus::Ending {
-                same_server && session.id == record.runtime_tmux_session_id.as_str()
-                    && session.created_unix_seconds == record.created_unix_seconds
-            } else {
-                session.name == record.launch.session_name
-                    || (same_server && session.id == record.runtime_tmux_session_id.as_str())
-            }
-        });
+        let matches = self.by_marker.get(&marker).map_or(0, Vec::len);
+        let current = self.session(record.runtime_tmux_session_id.as_str());
+        let occupied = if record.status == SessionRecoveryStatus::Ending {
+            same_server && current.is_some_and(|s| s.created_unix_seconds == record.created_unix_seconds)
+        } else {
+            self.by_name.contains_key(&record.launch.session_name) || (same_server && current.is_some())
+        };
         decide_recovery(record, same_server, matches, occupied)
     }
 
     async fn read(client: &TmuxClient) -> Result<Self> {
         tracing::info!(target: "polar_station_operation", component="Sessions", event="session_observation_execute");
         let observed = client.observe_sessions().await?;
-        let generation = observed.generation;
-        let discovered = observed.sessions;
-        let mut sessions = Vec::with_capacity(discovered.len());
-        let mut markers = BTreeMap::new();
-        for (session, marker) in discovered {
-            anyhow::ensure!(
-                markers.insert(session.id.clone(), marker).is_none(),
-                "duplicate Session in observation"
-            );
-            sessions.push(session);
-        }
-        Ok(Self {
-            generation,
-            sessions,
-            markers,
+        let mut snapshot = Self {
+            generation: observed.generation,
+            sessions: Vec::with_capacity(observed.sessions.len()),
             clients: observed.clients,
+            foreground: observed.foreground,
             panes: observed.panes,
-        })
+            ..Self::default()
+        };
+        for (session, marker) in observed.sessions {
+            anyhow::ensure!(!snapshot.by_id.contains_key(&session.id), "duplicate Session in observation");
+            snapshot.index_session(session, marker);
+        }
+        Ok(snapshot)
     }
 }
+
+
 
 impl SessionLifecycle {
     /// Resolve the actual source Session directory through the existing target
@@ -310,7 +473,7 @@ impl SessionLifecycle {
                     let name = SessionKind::ClaudePlane.terminal_name(&session_id).context("Invalid Claude Session ID")?;
                     if let Some(fact) = self.existing_public_session(&client, target_id.as_str(), &name).await? { return Ok(Some(fact)); }
                     // Refuse to create a fake durable session when the CLI is missing.
-                    ensure_cli_launcher(client.target(), working_directory.as_deref(), "claude").await?;
+                    ensure_cli_launcher(&client, working_directory.as_deref(), "claude").await?;
                     let mut launch = SessionLaunchSpec::shell(name, working_directory.as_deref());
                     launch.process = ProcessRestoreSpec::Claude { session_id: session_id.clone() };
                     let initial = new.then(||claude_initial_command(&session_id));
@@ -323,8 +486,14 @@ impl SessionLifecycle {
                     replacement,
                     retire,
                 } => {
-                    self.use_existing_session(&client, &session, &replacement, retire)
-                        .await?;
+                    let replacement = self.use_existing_session(&client, &session, &replacement, retire).await?;
+                    if !retire {
+                        return Ok(Some(self.created_fact(
+                            &replacement,
+                            &target.descriptor().display_name,
+                            ssh.transport_generation(target_id.as_str()).await,
+                        ).await));
+                    }
                 }
                 SessionOperation::Restart { session } => {
                     self.restart(
@@ -365,6 +534,11 @@ impl SessionLifecycle {
             if error.to_string() == "Working directory is unavailable on the selected target" {
                 return SessionOperationError { code: "working_directory_unavailable", message: "The working directory is unavailable on the selected Host." };
             }
+            if let Some(choice) = error.downcast_ref::<pane_recovery::Choice>() {
+                if matches!(choice.message, pane_recovery::START_FAILED | native_claude::UNVERIFIED | native_claude::DIFFERENT) {
+                    return SessionOperationError { message: choice.message, ..SessionOperationError::failed() };
+                }
+            }
             error
                 .downcast_ref::<polar_tmux_core::TmuxError>()
                 .map_or_else(
@@ -375,15 +549,15 @@ impl SessionLifecycle {
     }
 
     pub fn request_refresh(&self, target: ExecutionTargetId) {
-        self.admit_refresh(target, true);
+        self.admit_refresh(target, true, RefreshScope::Full);
     }
 
     /// Missing readers share queued or running work without invalidating it.
     pub fn request_refresh_if_idle(&self, target: ExecutionTargetId) {
-        self.admit_refresh(target, false);
+        self.admit_refresh(target, false, RefreshScope::Full);
     }
 
-    fn admit_refresh(&self, target: ExecutionTargetId, invalidate: bool) {
+    fn admit_refresh(&self, target: ExecutionTargetId, invalidate: bool, scope: RefreshScope) {
         let reason = if invalidate {
             "invalidation"
         } else {
@@ -392,15 +566,18 @@ impl SessionLifecycle {
         tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_requested", target_id=target.as_str(), reason);
         let mut refreshes = self.refreshes.lock().expect("Session refresh lock");
         match refreshes.get_mut(target.as_str()) {
-            Some(RefreshAdmission::Running { invalidated }) => {
-                *invalidated |= invalidate;
+            Some(RefreshAdmission::Running { pending, narrow, .. }) => {
+                if invalidate || (*narrow && matches!(scope, RefreshScope::Structure)) {
+                    if let Some(next) = pending { next.merge(scope); } else { *pending = Some(scope); }
+                }
                 tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_coalesced", target_id=target.as_str(), reason);
             }
-            Some(RefreshAdmission::Queued) => {
+            Some(RefreshAdmission::Queued(current)) => {
+                current.merge(scope);
                 tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_coalesced", target_id=target.as_str(), reason);
             }
             None => {
-                refreshes.insert(target.to_string(), RefreshAdmission::Queued);
+                refreshes.insert(target.to_string(), RefreshAdmission::Queued(scope));
                 let _ = self
                     .refresh_requests
                     .send(SessionRefreshRequest::Observe(target));
@@ -418,34 +595,30 @@ impl SessionLifecycle {
 
     fn claim_refresh(&self, target: &str, queued_only: bool) -> bool {
         let mut refreshes = self.refreshes.lock().expect("Session refresh lock");
-        if queued_only && refreshes.get(target) != Some(&RefreshAdmission::Queued) {
+        if matches!(refreshes.get(target), Some(RefreshAdmission::Running { .. })) {
             return false;
         }
-        if matches!(
-            refreshes.get(target),
-            Some(RefreshAdmission::Running { .. })
-        ) {
-            return false;
-        }
-        refreshes.insert(
-            target.to_owned(),
-            RefreshAdmission::Running { invalidated: false },
-        );
+        let current = match refreshes.remove(target) {
+            Some(RefreshAdmission::Queued(scope)) if queued_only => scope,
+            None if queued_only => return false,
+            _ => RefreshScope::Full,
+        };
+        refreshes.insert(target.to_owned(), RefreshAdmission::running(current));
         tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_worker_started", target_id=target);
         true
     }
 
     pub fn finish_refresh(&self, target: &str) -> bool {
         let mut refreshes = self.refreshes.lock().expect("Session refresh lock");
-        if refreshes.get(target) == Some(&RefreshAdmission::Running { invalidated: true }) {
-            refreshes.insert(
-                target.to_owned(),
-                RefreshAdmission::Running { invalidated: false },
-            );
+        if let Some(RefreshAdmission::Running { pending: Some(next), .. }) = refreshes.remove(target) {
+            refreshes.insert(target.to_owned(), RefreshAdmission::running(next));
             tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_followup", target_id=target);
             true
         } else {
-            refreshes.remove(target);
+            drop(refreshes);
+            if target == "local" {
+                self.observation_published.notify_waiters();
+            }
             tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_worker_finished", target_id=target);
             false
         }
@@ -464,14 +637,16 @@ impl SessionLifecycle {
         // Completion is saved before removing the final pane, preventing replay
         // if that removal also terminates the tmux server.
         let dead: Vec<_> = observation.panes.iter()
-            .filter(|(session, _, dead)| *dead && selected_session.is_none_or(|id| id == session))
-            .cloned().collect();
-        for (session_id, pane_id, _) in &dead {
-            let Some(session) = observation.sessions.iter().find(|s| &s.id == session_id) else { continue };
+            .filter(|(session, _)| selected_session.is_none_or(|id| id == session.as_str()))
+            .flat_map(|(session, panes)| panes.iter().filter(|pane| pane.dead)
+                .map(move |pane| (session, &pane.id)))
+            .collect();
+        for &(session_id, pane_id) in &dead {
+            let Some(session) = observation.session(session_id) else { continue };
             let Some(created) = session.created_unix_seconds else { continue };
             let Some(generation) = observation.generation.clone() else { continue };
             let marker = observation.markers.get(session_id).cloned().flatten();
-            if observation.panes.iter().filter(|(id, _, _)| id == session_id).all(|(_, _, dead)| *dead) {
+            if observation.panes[session_id].iter().all(|pane| pane.dead) {
                 for mut record in self.snapshot().await.sessions {
                     if record.execution_target_id.as_str() == target && record.server_generation == generation
                         && record.runtime_tmux_session_id.as_str() == session_id
@@ -488,166 +663,155 @@ impl SessionLifecycle {
         Ok(!dead.is_empty())
     }
 
-    #[tracing::instrument(
-        target = "polar_station_operation",
-        name = "session_observation_reconcile",
-        skip_all,
-        fields(component = "Sessions")
-    )]
-    async fn reconcile_observation(
-        &self,
-        client: &TmuxClient,
-        target: &str,
-        mut observation: TargetObservation,
-    ) -> Result<TargetObservation> {
-        if self.retire_dead_panes(client, target, &observation, None).await? {
-            observation = TargetObservation::read(client).await?;
-        }
-        let mut changed = Vec::new();
-        let mut records = self.snapshot().await.sessions;
-        records.sort_by_key(|r| (r.created_unix_seconds, r.reference()));
-        let mut originals = std::collections::BTreeSet::new();
-        // Existing live duplicates are preserved. A lost duplicate must never
-        // allocate another terminal during automatic recovery.
-        for record in &records {
-            if record.execution_target_id.as_str() == target && observation.decision(record) == SessionRecoveryDecision::Adopt {
-                if let Some(key) = original_key(&record.launch.process) { originals.insert(key); }
-            }
-        }
-        for mut record in records {
-            if record.execution_target_id.as_str() != target {
-                continue;
-            }
-            if let Some(key) = original_key(&record.launch.process) {
-                if observation.decision(&record) == SessionRecoveryDecision::Restore && !originals.insert(key) {
-                    record.status = SessionRecoveryStatus::Manual;
-                    changed.push(record);
-                    continue;
-                }
-            }
-            self.recover_session(client, &mut record, &mut observation)
-                .await?;
-            record.created_unix_seconds =
-                Self::binding_from_snapshot(&observation, Some(&record), &record.reference())
-                    .ok()
-                    .flatten()
-                    .map(|binding| binding.created_unix_seconds);
-            changed.push(record);
-        }
-        self.save_sessions(changed).await?;
-        Ok(observation)
-    }
-
-    async fn recover_session(
-        &self,
-        client: &TmuxClient,
-        record: &mut ManagedSessionRecord,
-        observation: &mut TargetObservation,
-    ) -> Result<()> {
-        if record.status == SessionRecoveryStatus::Ended {
-            return Ok(());
-        }
-        let generation = &observation.generation;
-        let sessions = &observation.sessions;
-        let marker = record.id.to_string();
-        let matches = sessions
-            .iter()
-            .filter(|session| {
-                observation
-                    .markers
-                    .get(&session.id)
-                    .and_then(Option::as_deref)
-                    == Some(marker.as_str())
-            })
-            .collect::<Vec<_>>();
-        match observation.decision(record) {
-            SessionRecoveryDecision::KeepEnded => {}
-            SessionRecoveryDecision::Adopt => {
-                let session = matches[0];
-                record.runtime_tmux_session_id = StableTmuxSessionId::new(&session.id)?;
-                record.server_generation =
-                    generation.clone().context("observed server disappeared")?;
-                record.launch.session_name = session.name.clone();
-                record.status = SessionRecoveryStatus::Ready;
-            }
-            SessionRecoveryDecision::Conflict => record.status = SessionRecoveryStatus::Conflict,
-            SessionRecoveryDecision::End => record.status = SessionRecoveryStatus::Ended,
-            SessionRecoveryDecision::Manual => record.status = SessionRecoveryStatus::Manual,
-            SessionRecoveryDecision::Restore => {
-                let command = restore_command(&record.launch.process);
-                let session = client
-                    .create_managed_session(
-                        &record.launch.session_name,
-                        record.launch.working_directory.as_deref(),
-                        command.as_deref(),
-                        &record.id.to_string(),
-                    )
-                    .await?;
-                let created_generation = client
-                    .server_generation()
-                    .await?
-                    .context("recreated server disappeared")?;
-                anyhow::ensure!(
-                    observation
-                        .generation
-                        .as_ref()
-                        .is_none_or(|generation| generation == &created_generation),
-                    "tmux server changed during restore"
-                );
-                observation.generation = Some(created_generation.clone());
-                observation.markers.insert(session.id.clone(), Some(marker));
-                record.runtime_tmux_session_id = StableTmuxSessionId::new(&session.id)?;
-                record.server_generation = created_generation;
-                observation.sessions.push(session);
-                record.status = SessionRecoveryStatus::Ready;
-            }
-        }
-        Ok(())
-    }
-
     pub async fn list_sessions(&self, target: &str) -> (Vec<SessionFact>, bool) {
+        self.observed_session_facts(target).await.unwrap_or_default()
+    }
+
+    pub(super) async fn observed_session_facts(&self, target: &str) -> Option<(Vec<SessionFact>, bool)> {
         self.observations
             .lock()
             .await
             .get(target)
             .map(|observed| (observed.facts.clone(), observed.available))
-            .unwrap_or_default()
     }
 
-    pub async fn observe_attached_clients(
+    /// Select only facts of this original thread from one online target generation.
+    #[cfg(feature = "codex-control")]
+    pub(super) async fn thread_terminals(&self, target: &str, revision: u64, thread: &str) -> Option<Vec<PublishedSession>> {
+        let records = self.state.lock().await;
+        let observations = self.observations.lock().await;
+        let observed = observations.get(target).filter(|o| o.available && o.target_revision == Some(revision))?;
+        Some(observed.facts.iter().filter(|f| f.session_kind == SessionKind::CodexPlane
+            && f.original_agent_id.as_deref() == Some(thread)).filter_map(|fact| {
+                let record = fact.recovery_status.and_then(|_| fact.identity.tmux_session_id.as_str().strip_prefix("station-session-")
+                    .and_then(|marker| records.by_marker(target, marker)));
+                Self::published_fact(observed, fact, record)
+            }).filter(|p| p.available && p.binding.is_some()).collect())
+    }
+
+    /// Resolve a selected fact from the existing observation, without a target operation.
+    pub async fn published_session(
+        &self, target: &str, revision: u64, reference: &str,
+    ) -> Option<PublishedSession> {
+        let record = self.record_for(target, reference).await;
+        let observations = self.observations.lock().await;
+        let observed = observations.get(target).filter(|o| o.target_revision == Some(revision))?;
+        let fact = &observed.facts[observed.fact_index(reference)?];
+        Self::published_fact(observed, fact, record.as_ref())
+    }
+
+    /// A native origin may still carry the runtime tmux ID. Resolve its
+    /// published marker without projecting every Session on this target.
+    pub(super) async fn published_origin(
+        &self, target: &str, revision: u64, id: &str,
+    ) -> Option<PublishedSession> {
+        if id.starts_with("station-session-") {
+            return self.published_session(target, revision, id).await;
+        }
+        let reference = {
+            let observations = self.observations.lock().await;
+            let observed = observations.get(target).filter(|o| o.target_revision == Some(revision))?;
+            let managed = observed.snapshot.markers.get(id).and_then(Option::as_ref)
+                .map(|marker| format!("station-session-{marker}"));
+            let direct = observed.by_reference.get(id);
+            let alias = managed.as_deref().and_then(|key| observed.by_reference.get(key));
+            let index = match (direct, alias) {
+                (Some(Some(index)), None) | (None, Some(Some(index))) => *index,
+                _ => return None,
+            };
+            observed.facts[index].identity.tmux_session_id.to_string()
+        };
+        self.published_session(target, revision, &reference).await
+            .filter(|entry| entry.binding.as_ref().is_some_and(|binding| binding.session_id == id))
+    }
+
+    fn published_fact(observed: &ObservedTarget, fact: &SessionFact, record: Option<&ManagedSessionRecord>) -> Option<PublishedSession> {
+        let reference = fact.identity.tmux_session_id.as_str();
+        if fact.recovery_status.is_some()
+            && record.is_none_or(|record| record.status == SessionRecoveryStatus::Ended)
+        {
+            return None;
+        }
+        let binding = Self::binding_from_snapshot(&observed.snapshot, record, reference)
+            .ok()
+            .flatten()
+            .filter(|binding| {
+                record.is_some() || reference.starts_with("station-session-") || binding.session_id == reference
+            });
+        Some(PublishedSession {
+            transport: observed.transport.clone(),
+            available: observed.available && fact.transport_status == TransportStatus::Online,
+            fact: fact.clone(),
+            binding,
+        })
+    }
+
+    /// Catalog reads use the published desktop facts, even when the target's
+    /// operation gate is held or its last refresh failed.
+    pub async fn published_sessions(
         &self,
         target: &str,
-        reference: &str,
-        binding: &polar_tmux_core::TmuxSessionBinding,
-        transport: Option<&polar_station_protocol::SshTransportGenerationV1>,
-        count: u32,
-    ) {
-        let mut observations = self.observations.lock().await;
-        let Some(observed) = observations.get_mut(target) else {
-            return;
-        };
-        if observed.transport.as_ref() != transport
-            || observed.snapshot.generation.as_deref() != Some(&binding.server_generation)
-            || !observed.snapshot.sessions.iter().any(|s| {
-                s.id == binding.session_id
-                    && s.created_unix_seconds == Some(binding.created_unix_seconds)
-            })
+        target_revision: u64,
+    ) -> Vec<PublishedSession> {
+        let records: BTreeMap<_, _> = self
+            .state
+            .lock()
+            .await
+            .runtime
+            .sessions
+            .iter()
+            .filter(|record| record.execution_target_id.as_str() == target)
+            .map(|record| (record.reference(), record.clone()))
+            .collect();
+        let observations = self.observations.lock().await;
+        let mut sessions = Vec::new();
+        if let Some(observed) = observations
+            .get(target)
+            .filter(|observed| observed.target_revision == Some(target_revision))
         {
-            return;
+            sessions.extend(observed.facts.iter().filter_map(|fact| {
+                let reference = fact.identity.tmux_session_id.as_str();
+                let record = fact.recovery_status.and_then(|_| records.get(reference));
+                Self::published_fact(observed, fact, record)
+            }));
         }
-        if let Some(fact) = observed
-            .facts
-            .iter_mut()
-            .find(|f| f.identity.tmux_session_id.as_str() == reference)
-        {
-            if fact.attached_clients != count {
-                fact.attached_clients = count;
-                // Reuse the lifecycle event channel, with no remote observation.
-                let _ = self.refresh_requests.send(SessionRefreshRequest::Project(
-                    fact.identity.execution_target_id.clone(),
-                ));
+        drop(observations);
+        for record in records.values().filter(|record| record.status != SessionRecoveryStatus::Ended) {
+            let mut fact = saved_session_fact(record);
+            if !sessions.iter().any(|session| session.fact.identity == fact.identity) {
+                fact.recovery_status = Some(record.status);
+                sessions.push(PublishedSession {
+                    fact,
+                    binding: None,
+                    available: false,
+                    transport: None,
+                });
             }
         }
+        // The browse projection is about usable Sessions. Keep recovery records
+        // intact, but suppress a conflicted alias only when this target has
+        // the verified live presentation of the same original conversation.
+        let original = |session: &PublishedSession| {
+            records.get(session.fact.identity.tmux_session_id.as_str())
+                .and_then(|record| Original::of(&record.launch.process))
+        };
+        let live_originals = sessions.iter()
+            .filter(|session| session.available && session.binding.is_some())
+            .filter_map(original)
+            .collect::<std::collections::BTreeSet<_>>();
+        sessions.retain(|session| {
+            session.fact.recovery_status != Some(SessionRecoveryStatus::Conflict)
+                || original(session).is_none_or(|key| !live_originals.contains(&key))
+        });
+        sessions
+    }
+
+    pub fn catalog_revision(&self) -> u64 {
+        *self.catalog_change.borrow()
+    }
+
+    pub fn subscribe_catalog(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.catalog_change.subscribe()
     }
 
     pub async fn mark_unavailable(&self, target: &str) {
@@ -655,26 +819,55 @@ impl SessionLifecycle {
         let Some(observed) = observations.get_mut(target) else {
             return;
         };
+        let changed = observed.available;
         observed.available = false;
         for fact in &mut observed.facts {
             fact.transport_status = TransportStatus::Offline;
             fact.replacement = None;
         }
+        if changed { self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1)); }
     }
 
-    pub async fn observation_status(&self, target: &str) -> Option<(bool, Option<polar_tmux_core::TmuxErrorKind>)> {
+    pub async fn observation_status(&self, target: &str) -> Option<(bool, Option<TmuxErrorKind>)> {
         self.observations.lock().await.get(target).map(|o| (o.available, o.failure_kind))
+    }
+
+    pub(super) async fn target_presentation(
+        &self, target: &str, has_rows: bool,
+    ) -> polar_station_protocol::SessionTargetStateV1 {
+        use polar_station_protocol::SessionTargetStateV1 as State;
+        let observations = self.observations.lock().await;
+        let Some(observed) = observations.get(target) else { return State::Loading };
+        if !observed.available {
+            return match observed.failure_kind {
+                Some(TmuxErrorKind::ExecutableMissing) => State::MissingTmux,
+                _ => State::Failed,
+            };
+        }
+        // The desktop cache can briefly trail publication. Saved work can
+        // also be visible on a server that has no live tmux sessions.
+        if has_rows {
+            State::Ready
+        } else if observed.facts.is_empty() {
+            State::Empty
+        } else {
+            State::Loading
+        }
     }
 
     pub async fn mark_observation_failed(&self, target: &str, error: &anyhow::Error) {
         let mut observations = self.observations.lock().await;
         let observed = observations.entry(target.into()).or_insert_with(|| ObservedTarget {
-            facts: Vec::new(), available: false, failure_kind: None, transport: None,
-            snapshot: TargetObservation { generation: None, sessions: Vec::new(), markers: BTreeMap::new(), clients: Vec::new(), panes: Vec::new() },
+            by_reference: BTreeMap::new(), facts: Vec::new(), available: false, failure_kind: None, transport: None, target_revision: None,
+            snapshot: TargetObservation::default(),
         });
+        let changed = observed.available;
         observed.available = false;
         observed.failure_kind = error.downcast_ref::<polar_tmux_core::TmuxError>().map(|e| e.kind());
         for fact in &mut observed.facts { fact.replacement = None; }
+        if changed { self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1)); }
+        drop(observations);
+        self.observation_published.notify_waiters();
     }
 
     /// Normalize one verified target observation for both the list and terminal feed.
@@ -686,46 +879,73 @@ impl SessionLifecycle {
         client: &TmuxClient,
         target: &ExecutionTarget,
         label: &str,
+        target_revision: u64,
         registry: &SessionRegistry,
         transport: Option<polar_station_protocol::SshTransportGenerationV1>,
         ssh: &crate::ssh_connection_manager::SshConnectionManager,
         gate: &tokio::sync::RwLock<()>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<RefreshOutcome> {
         let mut read = Some(gate.read().instrument(tracing::info_span!(
             target: "polar_station_operation", "session_observation_gate_wait", component="Sessions"
         )).await);
-        // An invalidation received while awaiting lease/gate is covered by the
-        // query about to start. Only changes during or after its I/O need another.
-        {
+        // Take the union after acquiring the gate. Only later events require another pass.
+        let scope = {
             let mut refreshes = self.refreshes.lock().expect("Session refresh lock");
-            if let Some(RefreshAdmission::Running { invalidated }) =
-                refreshes.get_mut(target.as_str())
-            {
-                if std::mem::take(invalidated) {
-                    tracing::info!(target: "polar_station_operation", component="Sessions", event="refresh_invalidation_covered", target_id=target.as_str());
-                }
+            if let Some(RefreshAdmission::Running { current, pending, narrow }) = refreshes.get_mut(target.as_str()) {
+                let mut scope = std::mem::replace(current, RefreshScope::Full);
+                if let Some(next) = pending.take() { scope.merge(next); }
+                *narrow = matches!(scope, RefreshScope::Sessions(_) | RefreshScope::Clients);
+                scope
+            } else {
+                RefreshScope::Full
             }
-        }
-        let mut observation = TargetObservation::read(client).await.inspect_err(|_| {
-            tracing::Span::current().record("outcome", "failed");
-        })?;
-        let needs_restore = observation.panes.iter().any(|(_, _, dead)| *dead) || self.snapshot().await.sessions.iter().any(|record| {
+        };
+        let Some(mut observation) = self.read_scope(client, target.as_str(), target_revision, transport.as_ref(), scope, ssh)
+            .await.inspect_err(|_| { tracing::Span::current().record("outcome", "failed"); })? else {
+            tracing::Span::current().record("outcome", "unchanged");
+            return Ok(RefreshOutcome::Unchanged);
+        };
+        let needs_restore = self.state.lock().await.runtime.sessions.iter().any(|record| {
             record.execution_target_id.as_str() == target.as_str()
                 && (observation.decision(record) == SessionRecoveryDecision::Restore
-                    || (record.process_completed && record.status == SessionRecoveryStatus::Ready))
+                    || (record.process_completed && record.status == SessionRecoveryStatus::Ready
+                        && observation.decision(record) != SessionRecoveryDecision::Adopt))
         });
         let _write = if needs_restore {
             drop(read.take());
             let write = gate.write().await;
             // A mutation may have won the upgrade; re-observe before deciding work recovery.
             observation = TargetObservation::read(client).await?;
+            anyhow::ensure!(transport == ssh.transport_generation(target.as_str()).await,
+                "Session transport changed before recovery");
+            observation = self.restore_planned_commands(client, target.as_str(), observation).await?;
             Some(write)
         } else {
             None
         };
-        let observation = self
-            .reconcile_observation(client, target.as_str(), observation)
-            .await?;
+        anyhow::ensure!(transport == ssh.transport_generation(target.as_str()).await,
+            "Session transport changed during recovery");
+        self.reconcile_observation(target.as_str(), &observation).await?;
+        // Legacy launches may return to the original shell. A shell on its
+        // own (including startup) is insufficient evidence of Codex exit.
+        let returned_to_shell = {
+            let observations = self.observations.lock().await;
+            let previous = observations.get(target.as_str()).filter(|old| {
+                old.available && old.transport == transport && old.target_revision == Some(target_revision)
+                    && old.snapshot.generation == observation.generation
+            });
+            observation.foreground.iter().filter_map(|(id, (cmd, dead))| {
+                if *dead || !pane_recovery::shell(cmd) { return None; }
+                let old = &previous?.snapshot;
+                let (prior, was_dead) = old.foreground.get(id)?;
+                let [before] = old.panes.get(id)?.as_slice() else { return None };
+                let [after] = observation.panes.get(id)?.as_slice() else { return None };
+                (!was_dead && pane_recovery::running(SessionKind::CodexPlane, prior)
+                    && old.markers.get(id) == observation.markers.get(id)
+                    && before.id == after.id && before.pid.is_some() && before.pid == after.pid
+                    && !after.dead).then_some(id.as_str())
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
         let observed_server = &observation.generation;
         if self
             .observations
@@ -739,12 +959,10 @@ impl SessionLifecycle {
                 .mark_target_lifecycle(target, SessionLifecycleV1::Recovering, transport.clone())
                 .await?;
         }
-        let snapshot = observation.clone();
-        let generation = observation.generation;
-        let sessions = observation.sessions;
-        let observed_sessions = sessions.clone();
-        let clients = observation.clients;
-        let runtime = self.snapshot().await;
+        let generation = &observation.generation;
+        let observed_sessions = &observation.sessions;
+        let clients = &observation.clients;
+        let records = self.state.lock().await;
         let section = if target.is_local() {
             SessionSection::Local
         } else {
@@ -753,16 +971,18 @@ impl SessionLifecycle {
         let target_id = ExecutionTargetId::new(target.to_string())?;
         let mut facts = Vec::new();
         let mut discovered = Vec::new();
-        let mut monitors = Vec::new();
-        for session in sessions {
+        let mut monitor = None;
+        let mut live = std::collections::BTreeSet::new();
+        let mut attached = BTreeMap::new();
+        for client in clients.iter().filter(|c| !c.control_mode) {
+            *attached.entry(client.session_id.as_str()).or_insert(0u32) += 1;
+        }
+        for session in observed_sessions {
             let marker = observation
                 .markers
                 .get(&session.id)
                 .and_then(Option::as_deref);
-            let record = runtime.sessions.iter().find(|record| {
-                record.execution_target_id == target_id
-                    && marker == Some(record.id.to_string().as_str())
-            });
+            let record = marker.and_then(|marker| records.by_marker(target.as_str(), marker));
             // A conflicting or ended managed identity is never exposed as an external Ready.
             if record.is_some_and(|record| {
                 record.status != SessionRecoveryStatus::Ready
@@ -770,35 +990,60 @@ impl SessionLifecycle {
             }) {
                 continue;
             }
-            let identity =
-                record.map_or_else(|| session.id.clone(), ManagedSessionRecord::reference);
+            let identity = if let Some(record) = record {
+                record.reference()
+            } else {
+                marker
+                    .and_then(|value| ManagedSessionId::parse(value).ok())
+                    .map(|id| format!("station-session-{id}"))
+                    .filter(|reference| observation.unique_managed_session(reference).is_some())
+                    .unwrap_or_else(|| session.id.clone())
+            };
+            if let Some(record) = record { live.insert(record.id); }
+            // A retained tmux window can outlive its foreground process.
+            let stopped = observation.foreground.get(&session.id).is_some_and(|(cmd, dead)| {
+                *dead || (record.is_some_and(|r| r.launch.process.original_agent_id().is_some())
+                    && pane_recovery::shell(cmd))
+            });
             facts.push(SessionFact {
                 identity: SessionKey::new(target_id.clone(), StableTmuxSessionId::new(&identity)?),
-                session_kind: SessionKind::from_terminal_name(&session.name).map_or(SessionKind::Terminal, |(kind, _)| kind),
-                original_agent_id: SessionKind::from_terminal_name(&session.name).map(|(_, id)| id.to_owned()),
+                session_kind: record.map(|record| SessionKind::from_restore_spec(&record.launch.process))
+                    .or_else(|| marker.and_then(|_| SessionKind::from_terminal_name(&session.name).map(|(kind, _)| kind)))
+                    .unwrap_or_default(),
+                original_agent_id: record.map(|record| record.launch.process.original_agent_id())
+                    .unwrap_or_else(|| marker.and_then(|_| SessionKind::from_terminal_name(&session.name).map(|(_, id)| id))).map(str::to_owned),
                 display_name: session.name.clone(),
                 target_label: label.to_owned(),
                 section,
-                attached_clients: clients
-                    .iter()
-                    .filter(|c| c.session_id == session.id && !c.control_mode)
-                    .count() as u32,
-                transport_status: TransportStatus::Online,
+                attached_clients: attached.get(session.id.as_str()).copied().unwrap_or_default(),
+                transport_status: if stopped { TransportStatus::Offline } else { TransportStatus::Online },
                 recovery_status: record.map(|record| record.status),
                 replacement: None,
             });
-            discovered.push(DiscoveredSession::new(&identity, session.name)?);
-            monitors.push(identity);
+            let item = DiscoveredSession::new(&identity, &session.name)?;
+            if stopped {
+                let exited = record.is_some_and(|record| {
+                    SessionKind::from_restore_spec(&record.launch.process) == SessionKind::CodexPlane
+                        && record.runtime_tmux_session_id.as_str() == session.id
+                        && record.created_unix_seconds.is_some()
+                        && record.created_unix_seconds == session.created_unix_seconds
+                        && (returned_to_shell.contains(session.id.as_str())
+                            || observation.panes.get(&session.id).is_some_and(|panes| {
+                                !panes.is_empty() && panes.iter().all(|pane| pane.dead)
+                            }))
+                });
+                discovered.push(item.with_lifecycle(SessionLifecycleV1::Unavailable).with_codex_exit(exited));
+            } else {
+                discovered.push(item);
+                monitor.get_or_insert(identity);
+            }
         }
-        for record in runtime
+        for record in records.runtime
             .sessions
             .iter()
             .filter(|r| r.execution_target_id == target_id)
         {
-            if facts
-                .iter()
-                .any(|f| f.identity.tmux_session_id.as_str() == record.reference())
-            {
+            if live.contains(&record.id) {
                 continue;
             }
             let lifecycle = match record.status {
@@ -809,7 +1054,10 @@ impl SessionLifecycle {
             };
             discovered.push(
                 DiscoveredSession::new(record.reference(), &record.launch.session_name)?
-                    .with_lifecycle(lifecycle),
+                    .with_lifecycle(lifecycle)
+                    .with_codex_exit(lifecycle == SessionLifecycleV1::Ended && record.process_completed
+                        && generation.as_deref() == Some(record.server_generation.as_str())
+                        && SessionKind::from_restore_spec(&record.launch.process) == SessionKind::CodexPlane),
             );
             if record.status != SessionRecoveryStatus::Ended {
                 facts.push(SessionFact {
@@ -823,29 +1071,22 @@ impl SessionLifecycle {
                     target_label: label.to_owned(),
                     section,
                     attached_clients: 0,
-                    transport_status: if record.status == SessionRecoveryStatus::Ending && observed_sessions.iter().any(|s|
-                        s.id == record.runtime_tmux_session_id.as_str() && generation.as_deref() == Some(record.server_generation.as_str())) {
+                    transport_status: if record.status == SessionRecoveryStatus::Ending && observation.session(record.runtime_tmux_session_id.as_str()).is_some()
+                        && generation.as_deref() == Some(record.server_generation.as_str()) {
                         TransportStatus::Online
                     } else { TransportStatus::Offline },
                     recovery_status: Some(record.status),
                     replacement: if record.status == SessionRecoveryStatus::Conflict
                         && generation.as_deref() != Some(record.server_generation.as_str())
                     {
-                        let named = observed_sessions
-                            .iter()
-                            .filter(|session| session.name == record.launch.session_name)
-                            .collect::<Vec<_>>();
-                        if named.len() == 1
-                            && observation
-                                .markers
-                                .get(&named[0].id)
-                                .is_some_and(Option::is_none)
+                        if let Some(named) = observation.named(&record.launch.session_name).ok().flatten()
+                            .filter(|s| observation.markers.get(&s.id).is_some_and(Option::is_none))
                         {
-                            named[0].created_unix_seconds.zip(generation.as_ref()).map(
+                            named.created_unix_seconds.zip(generation.as_ref()).map(
                                 |(created_unix_seconds, server_generation)| {
                                     polar_station_protocol::SessionReplacementV1 {
                                         execution_target_id: target.to_string(),
-                                        tmux_session_id: named[0].id.clone(),
+                                        tmux_session_id: named.id.clone(),
                                         server_generation: server_generation.clone(),
                                         created_unix_seconds,
                                     }
@@ -860,6 +1101,7 @@ impl SessionLifecycle {
                 });
             }
         }
+        drop(records);
         anyhow::ensure!(
             transport == ssh.transport_generation(target.as_str()).await,
             "Session transport changed during observation"
@@ -867,20 +1109,23 @@ impl SessionLifecycle {
         self.observations.lock().await.insert(
             target.to_string(),
             ObservedTarget {
+                by_reference: ObservedTarget::index_facts(&facts),
                 facts,
                 available: true,
                 failure_kind: None,
-                snapshot,
+                snapshot: observation,
                 transport: transport.clone(),
+                target_revision: Some(target_revision),
             },
         );
         registry
             .replace_target_sessions_with_generation(target, discovered, transport)
             .instrument(tracing::info_span!(target: "polar_station_operation", "session_observation_publish", component="Sessions"))
             .await?;
+        self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1));
         self.observation_published.notify_waiters();
         tracing::Span::current().record("outcome", "ok");
-        Ok(monitors)
+        Ok(RefreshOutcome::Published { monitor })
     }
 
     /// Explicit replacement never adopts a marker or executes the saved recipe.
@@ -891,7 +1136,7 @@ impl SessionLifecycle {
         session: &SessionKey,
         replacement: &polar_station_protocol::SessionReplacementV1,
         retire: bool,
-    ) -> Result<()> {
+    ) -> Result<ManagedSessionRecord> {
         let record = self
             .record_for(
                 session.execution_target_id.as_str(),
@@ -934,20 +1179,14 @@ impl SessionLifecycle {
                 && named[0].created_unix_seconds == Some(replacement.created_unix_seconds),
             "replacement Session changed"
         );
-        anyhow::ensure!(
-            observation
-                .markers
-                .get(&replacement.tmux_session_id)
-                .is_some_and(Option::is_none),
-            "replacement ownership changed"
-        );
+        let registered = self.register_selected(client, replacement, &observation, !retire).await?;
         if retire && record.status != SessionRecoveryStatus::Ended {
             // Existing durable Ended state is the tombstone: no kill or recipe transfer.
             self.end(&session.execution_target_id, &record.reference())
                 .await?;
             self.request_refresh(session.execution_target_id.clone());
         }
-        Ok(())
+        Ok(registered)
     }
 
     pub async fn rename_session(
@@ -958,8 +1197,8 @@ impl SessionLifecycle {
         name: String,
     ) -> Result<()> {
         let id = self.resolve(client, target, reference).await?;
-        let original = client.list_sessions().await?.into_iter().find(|s| s.id == id).context("Session missing")?;
-        if SessionKind::from_terminal_name(&original.name).is_some() {
+        let saved = self.record_for(target, reference).await;
+        if saved.as_ref().is_some_and(|record| record.launch.process.original_agent_id().is_some()) {
             let window = client.list_windows(&id).await?.into_iter().next().context("Session has no window")?;
             client.rename_window(&window.id, &name).await?;
             self.request_refresh(ExecutionTargetId::new(target)?);
@@ -998,6 +1237,9 @@ impl SessionLifecycle {
         if let Some(expected) = expected {
             anyhow::ensure!(*expected == prepared.binding, "Session identity changed; confirm the original Session again");
         }
+        let shared = if let Some(record) = self.record_for(target.as_str(),reference).await {
+            shared_recovery::ClaimedRecovery::for_record(client,&record).await?.map(|claim|(claim,record))
+        } else { None };
         self.mark_ending(target.as_str(), reference).await?;
         let attempted = client.kill_bound_session(&prepared.binding).await;
         let after = client.observe_sessions().await?;
@@ -1007,6 +1249,10 @@ impl SessionLifecycle {
             && session.created_unix_seconds == Some(prepared.binding.created_unix_seconds)), "The original Session is still present; refresh before retrying");
         // Fresh absence resolves even a lost final reply from an exiting tmux server.
         let _ = attempted;
+        if let Some((claim,mut record))=shared {
+            record.status=SessionRecoveryStatus::Ended;
+            claim.finish(client,&record).await?;
+        }
         if self.record_for(target.as_str(), reference).await.is_some() { self.end(target, reference).await?; }
         self.request_refresh(target.clone());
         Ok(())
@@ -1051,39 +1297,14 @@ impl SessionLifecycle {
         key: String,
         fingerprint: String,
     ) -> Result<OperationAdmission> {
-        let mut state = self.state.lock().await;
-        if let Some(receipt) = state.operation_receipts.iter().find(|r| r.key == key) {
-            return Ok(if receipt.fingerprint != fingerprint {
-                OperationAdmission::Conflict
-            } else if let Some(response) = &receipt.response {
-                OperationAdmission::Completed(response.clone())
-            } else {
-                OperationAdmission::Unknown
-            });
-        }
-        let mut next = state.clone();
-        next.operation_receipts.push(SessionOperationReceipt {
-            key,
-            fingerprint,
-            response: None,
-        });
-        self.store.save_runtime(&next)?;
-        *state = next;
-        Ok(OperationAdmission::Started)
+        self.store.admit_operation(key, fingerprint)
     }
 
     pub async fn complete_operation(&self, key: &str, response: String) -> Result<()> {
-        let mut state = self.state.lock().await;
-        let mut next = state.clone();
-        next.operation_receipts
-            .iter_mut()
-            .find(|r| r.key == key)
-            .context("operation receipt missing")?
-            .response = Some(response);
-        self.store.save_runtime(&next)?;
-        *state = next;
-        Ok(())
+        self.store.finish_operation(key.to_owned(), response)
     }
+
+    pub(super) fn operation_store(&self) -> &SessionStore { &self.store }
 
     pub async fn create(
         &self,
@@ -1105,13 +1326,27 @@ impl SessionLifecycle {
     }
 
     pub async fn create_with_public_name(
-        &self, client: &TmuxClient, target: ExecutionTargetId, mut launch: SessionLaunchSpec,
+        &self, client: &TmuxClient, target: ExecutionTargetId, launch: SessionLaunchSpec,
         initial_command: Option<String>, reuse_public_name: bool,
+    ) -> Result<ManagedSessionRecord> {
+        self.create_claimed(client,target,launch,initial_command,reuse_public_name,None).await
+    }
+
+    pub(crate) async fn create_claimed(
+        &self, client: &TmuxClient, target: ExecutionTargetId, mut launch: SessionLaunchSpec,
+        initial_command: Option<String>, reuse_public_name: bool, claim:Option<shared_recovery::ClaimedRecovery>,
     ) -> Result<ManagedSessionRecord> {
         launch.validate()?;
         anyhow::ensure!(initial_command.is_some() || !matches!(&launch.process, ProcessRestoreSpec::CodexForwardedCli { .. }),
             "A forwarded local CLI requires a live, owned socket at creation time");
-        let id = ManagedSessionId::new();
+        let saved = if reuse_public_name { self.saved_agent_id(&target,&launch).await? } else { None };
+        let claim = match (claim, shared_recovery::Work::from_process(&launch.process)) {
+            (Some(claim),Some(_)) => { anyhow::ensure!(saved.is_none_or(|id|id==claim.id()),"Stale recovery identity"); Some(claim) }
+            (None,Some(work)) => Some(shared_recovery::ClaimedRecovery::acquire(client,work,saved,&launch.session_name,launch.working_directory.clone(),None).await?),
+            (None,None) => None,
+            (Some(_),None) => anyhow::bail!("Unexpected recovery claim"),
+        };
+        let id = claim.as_ref().map(|c|c.id()).or(saved).unwrap_or_default();
         let command = initial_command.or_else(||match &launch.process {
             ProcessRestoreSpec::CodexAppServer { .. } => restore_command(&launch.process),
             ProcessRestoreSpec::CodexForwardedCli { .. } => None,
@@ -1123,22 +1358,49 @@ impl SessionLifecycle {
             }
         });
         anyhow::ensure!(!matches!(&launch.process, ProcessRestoreSpec::Codex { .. }), "Codex creation uses its explicit resume flow");
-        let session = if reuse_public_name {
-            client.create_unique_managed_session(&launch.session_name, launch.working_directory.as_deref(),
+        let (session, created) = if reuse_public_name {
+            client.allocate_unique_managed_session(&launch.session_name, launch.working_directory.as_deref(),
                 command.as_deref(), &id.to_string()).await?
         } else {
-            client.create_managed_session(&launch.session_name, launch.working_directory.as_deref(), command.as_deref(), &id.to_string()).await?
+            (client.create_managed_session(&launch.session_name, launch.working_directory.as_deref(), command.as_deref(), &id.to_string()).await?, true)
         };
         // Another Station may have won allocation. Adopt its durable marker and
         // observed cwd/name; never respawn or rename the existing process.
         let allocated_id = id;
-        let marker = client.managed_session_marker(&session.id).await?;
+        if reuse_public_name && !created {
+            if let Some(marker) = client.managed_session_marker(&session.id).await? {
+                if let Some(saved) = self.record_for(target.as_str(), &format!("station-session-{marker}")).await {
+                    anyhow::ensure!(
+                        Original::of(&saved.launch.process) == Original::of(&launch.process)
+                            && SessionKind::from_restore_spec(&saved.launch.process) == SessionKind::from_restore_spec(&launch.process),
+                        "A different registered Session already uses this name. The existing terminal was preserved."
+                    );
+                }
+            }
+        }
+        // Publish the foreground observed at CLI acknowledgement with the identity.
+        // Otherwise a Pane mounted before the next refresh can still see the old Shell.
+        let (marker, generation, foreground) = if reuse_public_name && launch.process.original_agent_id().is_some() {
+            let (binding, foreground) = if created {
+                pane_recovery::wait_agent(client, &session.id, SessionKind::from_restore_spec(&launch.process), launch.process.original_agent_id()).await?
+            } else {
+                self.ensure_agent(client, &session.id, &launch, id, command.as_deref()).await?
+            };
+            anyhow::ensure!(binding.session_id == session.id
+                && Some(binding.created_unix_seconds) == session.created_unix_seconds
+                && (!created || binding.managed_marker.as_deref() == Some(id.to_string().as_str())),
+                "Terminal changed while waiting for the agent");
+            (binding.managed_marker, binding.server_generation, Some(foreground))
+        } else {
+            (client.managed_session_marker(&session.id).await?,
+             client.server_generation().await?.context("created server disappeared")?, None)
+        };
         anyhow::ensure!(!reuse_public_name || marker.is_some(),
             "An external terminal won allocation; refresh and connect to its existing public name");
         let id = marker.map(|value|ManagedSessionId::parse(&value)).transpose()?.unwrap_or(id);
         launch.session_name = session.name.clone();
         if reuse_public_name && id != allocated_id {
-            launch.working_directory = client.list_panes(&session.id).await?.first().map(|p|p.current_path.clone());
+            launch.working_directory = client.list_panes(&session.id).await?.first().map(|p|p.current_path.clone()).filter(|p|!p.is_empty());
         }
         if launch.working_directory.is_none() {
             launch.working_directory = client
@@ -1148,83 +1410,164 @@ impl SessionLifecycle {
                 .map(|pane| pane.current_path.clone())
                 .filter(|path| !path.is_empty());
         }
+        if id == allocated_id {
+            launch.startup_git = status_bar::read_startup_git(client, launch.working_directory.as_deref()).await;
+        } else if let Some(existing) = self.record_for(target.as_str(), &format!("station-session-{id}")).await {
+            launch.startup_git = existing.launch.startup_git;
+            launch.startup_permission = existing.launch.startup_permission;
+        } else {
+            launch.startup_permission = None;
+        }
         let record = ManagedSessionRecord {
             id,
             execution_target_id: target,
             launch,
             created_unix_seconds: session.created_unix_seconds,
             runtime_tmux_session_id: StableTmuxSessionId::new(&session.id)?,
-            server_generation: client
-                .server_generation()
-                .await?
-                .context("created server disappeared")?,
+            server_generation: generation,
             status: SessionRecoveryStatus::Ready,
             process_completed: false,
         };
-        self.save_session(record.clone()).await?;
+        if let Some(claim) = claim { claim.finish(client,&record).await?; }
+        // Only an acknowledged new agent process can clear completion on a
+        // surviving session. Ordinary observation writes stay monotonic.
+        let resumed_codex = reuse_public_name && foreground.is_some()
+            && matches!(record.launch.process, ProcessRestoreSpec::CodexAppServer { .. } | ProcessRestoreSpec::CodexForwardedCli { .. });
+        self.persist_sessions(vec![record.clone()], resumed_codex).await?;
+        self.publish_registered_terminal(&record, session, foreground).await;
+        tracing::info!(target: "polar_station_operation", component="Sessions", event="session_create_committed", target_id=record.execution_target_id.as_str(), session_id=record.reference());
+        Ok(record)
+    }
+
+    pub(crate) async fn created_terminal(&self, record: &ManagedSessionRecord) -> Option<polar_station_protocol::TmuxSession> {
+        let observations = self.observations.lock().await;
+        let snapshot = &observations.get(record.execution_target_id.as_str())?.snapshot;
+        let id = record.runtime_tmux_session_id.as_str();
+        if snapshot.generation.as_deref() != Some(record.server_generation.as_str())
+            || snapshot.markers.get(id)?.as_deref()? != record.id.to_string() {
+            return None;
+        }
+        snapshot.sessions.get(*snapshot.by_id.get(id)?).cloned()
+    }
+
+    async fn publish_registered_terminal(
+        &self, record: &ManagedSessionRecord, session: polar_station_protocol::TmuxSession,
+        foreground: Option<String>,
+    ) {
         // The target operation write gate excludes an older observation commit.
         // Merge the exact create response into the existing canonical observation.
         let mut observations = self.observations.lock().await;
         let observed = observations
             .entry(record.execution_target_id.to_string())
             .or_insert_with(|| ObservedTarget {
+                by_reference: BTreeMap::new(),
                 facts: Vec::new(),
                 available: true,
                 failure_kind: None,
                 snapshot: TargetObservation {
                     generation: Some(record.server_generation.clone()),
-                    sessions: Vec::new(),
-                    markers: BTreeMap::new(),
-                    clients: Vec::new(),
-                    panes: Vec::new(),
+                    ..TargetObservation::default()
                 },
                 transport: None,
+                target_revision: None,
             });
         if observed.snapshot.generation.as_deref() != Some(record.server_generation.as_str()) {
             observed.facts.clear();
+            observed.by_reference.clear();
             observed.snapshot = TargetObservation {
                 generation: Some(record.server_generation.clone()),
-                sessions: Vec::new(),
-                markers: BTreeMap::new(),
-                clients: Vec::new(),
-                    panes: Vec::new(),
+                ..TargetObservation::default()
             };
         }
-        observed
-            .snapshot
-            .markers
-            .insert(session.id.clone(), Some(record.id.to_string()));
-        observed.snapshot.sessions.retain(|s| s.id != session.id);
-        observed.snapshot.sessions.push(session);
+        let snapshot = &mut observed.snapshot;
+        snapshot.panes.remove(&session.id);
+        if let Some(command) = foreground {
+            snapshot.foreground.insert(session.id.clone(), (command, false));
+        }
+        let marker = record.id.to_string();
+        if let Some(&i) = snapshot.by_id.get(&session.id) {
+            if let Some(Some(old)) = snapshot.markers.insert(session.id.clone(), Some(marker.clone())) {
+                if let Some(hits) = snapshot.by_marker.get_mut(&old) {
+                    hits.retain(|index| *index != i);
+                }
+            }
+            snapshot.by_marker.entry(marker).or_default().push(i);
+            snapshot.replace_session(i, session);
+        } else {
+            snapshot.index_session(session, Some(marker));
+        }
         drop(observations);
+        self.catalog_change.send_modify(|revision| *revision = revision.wrapping_add(1));
         self.observation_published.notify_waiters();
-        tracing::info!(target: "polar_station_operation", component="Sessions", event="session_create_committed", target_id=record.execution_target_id.as_str(), session_id=record.reference());
-        Ok(record)
     }
-    /// Resolve a convention-named terminal from current tmux facts, including
-    /// an external terminal that has not reached the local observation cache yet.
+
+    /// Reuse a verified original only. A name alone is never an agent identity.
     pub async fn existing_public_session(
         &self, client: &TmuxClient, target: &str, name: &str,
     ) -> Result<Option<SessionFact>> {
         let Some((kind, original)) = SessionKind::from_terminal_name(name) else { return Ok(None); };
+        let runtime = self.snapshot().await;
+        let select = |observation: &TargetObservation| observation.resolve_public(&runtime, target, kind, original, name);
         let mut observed = TargetObservation::read(client).await?;
-        let Some(selected) = observed.sessions.iter().find(|s| s.name == name) else { return Ok(None); };
-        if self.retire_dead_panes(client, target, &observed, Some(&selected.id)).await? {
+        let Some(id) = select(&observed)? else { return Ok(None); };
+        if self.retire_dead_panes(client, target, &observed, Some(&id)).await? {
             observed = TargetObservation::read(client).await?;
             self.request_refresh(ExecutionTargetId::new(target)?);
         }
-        let Some(session) = observed.sessions.iter().find(|s| s.name == name) else { return Ok(None); };
-        anyhow::ensure!(observed.panes.iter().any(|(id, _, dead)| id == &session.id && !dead),
+        let Some(id) = select(&observed)? else { return Ok(None); };
+        let session = observed.sessions.iter().find(|s| s.id == id).context("Terminal identity changed")?;
+        anyhow::ensure!(observed.panes.get(&session.id).is_some_and(|panes| panes.iter().any(|pane| !pane.dead)),
             "Existing terminal has no verified live pane; refresh before retrying");
-        let marker = observed.markers.get(&session.id).and_then(|value| value.as_deref());
-        let runtime = self.snapshot().await;
-        let record = runtime.sessions.iter().find(|r| r.execution_target_id.as_str() == target
+        let (foreground, dead) = observed.foreground.get(&id).context("Terminal foreground process is unknown")?;
+        let marker = observed.markers.get(&session.id).and_then(Option::as_deref);
+        let incumbent = runtime.sessions.iter().find(|r| r.execution_target_id.as_str() == target
             && marker == Some(r.id.to_string().as_str()));
-        if let Some(record) = record {
+        match recovery::foreground(kind, foreground, *dead)? {
+            recovery::Foreground::Running => {}
+            recovery::Foreground::VerifyClaude => {
+                // First registration and unmarked repair verify their own fresh binding below.
+                if incumbent.is_some() {
+                    observed.verify_native(client, &id, foreground, original).await?;
+                }
+            }
+            recovery::Foreground::IdleShell => {
+                if let (SessionKind::CodexPlane, Some(marker), None) = (kind, marker, incumbent) {
+                    // Resolve a previously unplaced binding before New / Resume
+                    // takes the shared claim. Its marker must survive the launch.
+                    let saved = self.register_reference(client, target, &format!("station-session-{marker}"),
+                        &observed, Registration::ResumeBoundShell).await?
+                        .context("Cannot verify this terminal's original session")?;
+                    anyhow::ensure!(saved.launch.process.original_agent_id() == Some(original),
+                        "The terminal belongs to a different conversation");
+                }
+                return Ok(None);
+            }
+            recovery::Foreground::Exited => anyhow::bail!("The terminal process has exited"),
+        }
+        let record = if let Some(record) = incumbent {
             anyhow::ensure!(record.status == SessionRecoveryStatus::Ready && observed.generation.as_deref() == Some(&record.server_generation),
                 "Existing terminal is awaiting recovery; no duplicate was created");
-        }
-        let id = record.map_or_else(|| session.id.clone(), ManagedSessionRecord::reference);
+            Some(record.clone())
+        } else if let Some(marker) = marker {
+            let reference = format!("station-session-{marker}");
+            Some(self.register_reference(client,target,&reference,&observed,Registration::Observe).await?
+                .context("Cannot verify this terminal's original session")?)
+        } else {
+            let mut candidates = runtime.sessions.iter().filter(|r| r.execution_target_id.as_str()==target
+                && r.launch.process.original_agent_id()==Some(original)
+                && SessionKind::from_restore_spec(&r.launch.process) == kind);
+            let first = candidates.next();
+            anyhow::ensure!(candidates.next().is_none(),"Multiple records match this conversation");
+            if let Some(record) = first {
+                let repair = self.unmarked_thread(client,record,&observed,session,false).await?;
+                Some(repair.apply(self,client).await?)
+            } else { None }
+        };
+        let record = record.as_ref().context("This tmux terminal is not registered to this conversation. Open it as Shell in Sessions.")?;
+        anyhow::ensure!(record.launch.process.original_agent_id() == Some(original)
+            && SessionKind::from_restore_spec(&record.launch.process) == kind,
+            "The terminal belongs to a different conversation");
+        let id = record.reference();
         let target_id = ExecutionTargetId::new(target)?;
         self.request_refresh(target_id.clone());
         Ok(Some(SessionFact {
@@ -1233,7 +1576,7 @@ impl SessionLifecycle {
             target_label: target.into(),
             section: if target_id == ExecutionTargetId::local() { SessionSection::Local } else { SessionSection::Remote },
             attached_clients: observed.clients.iter().filter(|c| c.session_id == session.id && !c.control_mode).count() as u32,
-            transport_status: TransportStatus::Online, recovery_status: record.map(|r| r.status), replacement: None,
+            transport_status: TransportStatus::Online, recovery_status: Some(record.status), replacement: None,
         }))
     }
 
@@ -1268,8 +1611,13 @@ impl SessionLifecycle {
             .await
             .get_mut(record.execution_target_id.as_str())
         {
-            observed.facts.retain(|f| f.identity != fact.identity);
-            observed.facts.push(fact.clone());
+            if let Some(i) = observed.fact_index(fact.identity.tmux_session_id.as_str()) {
+                observed.facts[i] = fact.clone();
+            } else {
+                observed.facts.retain(|f| f.identity != fact.identity);
+                observed.facts.push(fact.clone());
+                observed.by_reference = ObservedTarget::index_facts(&observed.facts);
+            }
             observed.available = true;
             observed.failure_kind = None;
             observed.transport = transport;
@@ -1285,7 +1633,7 @@ impl SessionLifecycle {
         target: &str,
         reference: &str,
     ) -> Result<()> {
-        let mut record = self
+        let record = self
             .record_for(target, reference)
             .await
             .context("saved Session is unknown")?;
@@ -1293,42 +1641,7 @@ impl SessionLifecycle {
             record.status == SessionRecoveryStatus::Manual,
             "Session is not awaiting manual recovery"
         );
-        anyhow::ensure!(!matches!(&record.launch.process, ProcessRestoreSpec::CodexForwardedCli { .. }),
-            "A forwarded CLI plane must be reopened with a fresh SSH socket lease; the original Codex Thread is unchanged");
-        if let Some(key) = original_key(&record.launch.process) {
-            anyhow::ensure!(!self.snapshot().await.sessions.iter().any(|other| other.id != record.id
-                && other.execution_target_id == record.execution_target_id
-                && other.status != SessionRecoveryStatus::Ended && original_key(&other.launch.process).as_ref() == Some(&key)),
-                "This original conversation already has a terminal on this Host; use that Session instead");
-        }
-        let sessions = client.list_sessions().await?;
-        for session in sessions {
-            let marker = client.managed_session_marker(&session.id).await?;
-            anyhow::ensure!(
-                session.name != record.launch.session_name
-                    && marker.as_deref() != Some(record.id.to_string().as_str()),
-                "Session already exists; refresh before running the saved command"
-            );
-        }
-        record.launch.validate()?;
-        let command = restore_command(&record.launch.process);
-        let session = client
-            .create_managed_session(
-                &record.launch.session_name,
-                record.launch.working_directory.as_deref(),
-                command.as_deref(),
-                &record.id.to_string(),
-            )
-            .await?;
-        record.created_unix_seconds = session.created_unix_seconds;
-        record.runtime_tmux_session_id = StableTmuxSessionId::new(session.id)?;
-        record.server_generation = client
-            .server_generation()
-            .await?
-            .context("created server disappeared")?;
-        record.process_completed = false;
-        record.status = SessionRecoveryStatus::Ready;
-        self.save_session(record).await
+        self.recover_pane(client,target,reference,polar_station_protocol::TerminalRecoveryActionV1::Resume).await
     }
 
     pub async fn observe_completion(
@@ -1345,12 +1658,20 @@ impl SessionLifecycle {
     }
 
     pub fn open(store: SessionStore) -> Result<Self> {
+        store.interrupt_previous_operations()?;
         Ok(Self {
-            state: Mutex::new(store.load_runtime_or_initialize()?),
+            state: Mutex::new(IndexedRuntime::new(store.load_runtime_or_initialize()?)),
+            settings: store.settings_repository(),
+            status_edits: Default::default(),
             store,
             observations: Mutex::new(BTreeMap::new()),
             observation_published: tokio::sync::Notify::new(),
+            catalog_change: tokio::sync::watch::channel(0).0,
+            #[cfg(feature = "codex-control")]
+            codex: Default::default(),
+            recovery_events: tokio::sync::broadcast::channel(64).0,
             refreshes: StdMutex::new(BTreeMap::new()),
+            remote_refreshes: tokio::sync::Semaphore::new(runtime::REMOTE_REFRESH_LIMIT),
             refresh_requests: tokio::sync::broadcast::channel(64).0,
             
         })
@@ -1364,8 +1685,19 @@ impl SessionLifecycle {
         self.refresh_requests.subscribe()
     }
 
+    #[cfg(feature = "codex-control")]
+    pub(super) async fn codex_restart_sessions(&self) -> BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut available = BTreeMap::<_, std::collections::BTreeSet<_>>::new();
+        for record in &self.state.lock().await.runtime.sessions {
+            if record.can_restart_codex_in_place() {
+                available.entry(record.execution_target_id.to_string()).or_default().insert(record.reference());
+            }
+        }
+        available
+    }
+
     pub async fn snapshot(&self) -> SessionRuntimeState {
-        self.state.lock().await.clone()
+        self.state.lock().await.runtime.clone()
     }
 
     pub async fn save_session(&self, record: ManagedSessionRecord) -> Result<()> {
@@ -1373,13 +1705,22 @@ impl SessionLifecycle {
     }
 
     async fn save_sessions(&self, records: Vec<ManagedSessionRecord>) -> Result<()> {
+        self.persist_sessions(records, false).await
+    }
+
+    async fn persist_sessions(&self, records: Vec<ManagedSessionRecord>, launched: bool) -> Result<()> {
         let mut state = self.state.lock().await;
-        let mut next = state.clone();
+        if records.iter().all(|record| state.by_id.get(&record.id)
+            .is_some_and(|&i| state.runtime.sessions[i] == *record))
+        {
+            return Ok(());
+        }
+        let mut next = state.runtime.clone();
         for mut record in records {
             if let Some(current) = next.sessions.iter().find(|current| {
                 current.id == record.id && current.server_generation == record.server_generation
             }) {
-                record.process_completed |= current.process_completed;
+                record.process_completed |= !launched && current.process_completed;
             }
             if next.sessions.iter().any(|current| current == &record) {
                 continue;
@@ -1390,14 +1731,45 @@ impl SessionLifecycle {
                 next.sessions.push(record);
             }
         }
-        if next.sessions == state.sessions {
+        if next.sessions == state.runtime.sessions {
             return Ok(());
         }
+        self.commit_runtime(&mut state,next)
+    }
+
+    fn commit_runtime(&self, state: &mut IndexedRuntime, mut next: SessionRuntimeState) -> Result<()> {
         next.revision = next.revision.saturating_add(1);
         next.validate()?;
-        self.store.save_runtime(&next)?;
-        *state = next;
+        self.store.save_runtime(&state.runtime, &next)?;
+        *state = IndexedRuntime::new(next);
         Ok(())
+    }
+
+    /// Existing registered launch identity, never a title or a foreground guess.
+    pub(super) async fn terminal_capabilities(
+        &self,
+        target: &str,
+        reference: &str,
+        identity: &polar_tmux_core::TmuxSessionBinding,
+    ) -> (bool, bool) {
+        let Some(marker) = reference.strip_prefix("station-session-") else { return (false, false) };
+        let state = self.state.lock().await;
+        let Some(record) = state.by_marker(target, marker) else { return (false, false) };
+        if identity.managed_marker.as_deref() != Some(marker)
+            || record.status != SessionRecoveryStatus::Ready
+            || record.server_generation != identity.server_generation
+            || record.runtime_tmux_session_id.as_str() != identity.session_id
+            || record.created_unix_seconds != Some(identity.created_unix_seconds)
+        {
+            return (false, false);
+        }
+        // Program reports and Codex reading are independent capabilities.
+        match record.launch.process {
+            ProcessRestoreSpec::Codex { .. } | ProcessRestoreSpec::CodexForwardedCli { .. } => (true, true),
+            ProcessRestoreSpec::CodexAppServer { .. } => (false, true),
+            ProcessRestoreSpec::Claude { .. } => (true, false),
+            _ => (false, false),
+        }
     }
 
     pub async fn record_for(
@@ -1405,13 +1777,8 @@ impl SessionLifecycle {
         target: &str,
         reference: &str,
     ) -> Option<ManagedSessionRecord> {
-        self.state
-            .lock()
-            .await
-            .sessions
-            .iter()
-            .find(|s| s.execution_target_id.as_str() == target && s.reference() == reference)
-            .cloned()
+        let marker = reference.strip_prefix("station-session-")?;
+        self.state.lock().await.by_marker(target, marker).cloned()
     }
 
     pub async fn managed_reference(
@@ -1423,23 +1790,14 @@ impl SessionLifecycle {
         if reference.starts_with("station-session-") {
             return Ok(reference.to_owned());
         }
-        let session = client
-            .list_sessions()
-            .await?
-            .into_iter()
-            .find(|s| s.id == reference || s.name == reference)
-            .context("Session missing")?;
-        let marker = client.managed_session_marker(&session.id).await?;
-        Ok(self
-            .snapshot()
-            .await
-            .sessions
-            .iter()
-            .find(|r| {
-                r.execution_target_id.as_str() == target
-                    && marker.as_deref() == Some(r.id.to_string().as_str())
-            })
-            .map_or(session.id, ManagedSessionRecord::reference))
+        let (id, marker) = client.exact_session(reference).await?.context("Session missing")?;
+        if let Some(marker) = marker {
+            let reference = format!("station-session-{marker}");
+            if self.record_for(target, &reference).await.is_some() {
+                return Ok(reference);
+            }
+        }
+        Ok(id)
     }
 
     /// Read the shared observation; actual tmux attachment checks this identity
@@ -1526,7 +1884,22 @@ impl SessionLifecycle {
         target: &str,
         reference: &str,
     ) -> Option<polar_tmux_core::TmuxSessionBinding> {
-        let record = self.record_for(target, reference).await;
+        // An SSH receipt proves only the tmux instance. Conversations need
+        // the current observation and foreground check before publication.
+        let record = self.record_for(target, reference).await?;
+        if !matches!(record.launch.process, ProcessRestoreSpec::Shell) {
+            return None;
+        }
+        self.retained_binding(target, reference, Some(record)).await
+    }
+
+    pub(crate) async fn export_binding(&self, target: &str, reference: &str)
+        -> Option<polar_tmux_core::TmuxSessionBinding> {
+        self.retained_binding(target, reference, self.record_for(target, reference).await).await
+    }
+
+    async fn retained_binding(&self, target: &str, reference: &str, record: Option<ManagedSessionRecord>)
+        -> Option<polar_tmux_core::TmuxSessionBinding> {
         let observations = self.observations.lock().await;
         if let Some(observed) = observations.get(target) {
             // An observed conflict/end must never fall back to older stored facts.
@@ -1560,17 +1933,20 @@ impl SessionLifecycle {
                 "Session recovery is pending"
             );
             record.runtime_tmux_session_id.as_str()
+        } else if reference.starts_with("station-session-") {
+            let session = snapshot.unique_managed_session(reference)
+                .context("Managed Session is awaiting a verified attachment")?;
+            session.id.as_str()
         } else {
-            anyhow::ensure!(
-                !reference.starts_with("station-session-"),
-                "managed Session is unknown"
-            );
             reference
         };
-        let Some(session) = snapshot
-            .sessions
-            .iter()
-            .find(|s| s.id == id || (record.is_none() && s.name == id))
+        let Some(session) = snapshot.session(id).or_else(|| {
+            if record.is_none() && !reference.starts_with("station-session-") && !id.starts_with('$') {
+                snapshot.named(id).ok().flatten()
+            } else {
+                None
+            }
+        })
         else {
             return Ok(None);
         };
@@ -1603,20 +1979,27 @@ impl SessionLifecycle {
         reference: &str,
     ) -> Result<String> {
         let Some(record) = self.record_for(target, reference).await else {
-            anyhow::ensure!(
-                !reference.starts_with("station-session-"),
-                "managed Session is unknown"
-            );
+            if reference.starts_with("station-session-") {
+                let binding = {
+                    let observations = self.observations.lock().await;
+                    let observed = observations.get(target).filter(|observed| observed.available)
+                        .context("Session observation is unavailable")?;
+                    Self::binding_from_snapshot(&observed.snapshot, None, reference)?
+                        .context("Session is missing")?
+                };
+                anyhow::ensure!(
+                    client.server_generation().await?.as_deref() == Some(binding.server_generation.as_str())
+                        && client.managed_session_marker(&binding.session_id).await? == binding.managed_marker,
+                    "Session identity changed"
+                );
+                return Ok(binding.session_id);
+            }
             // Exact physical IDs already discovered by the target owner do
             // not trigger another full target scan for each terminal consumer.
             let known = {
                 let observations = self.observations.lock().await;
                 observations.get(target).is_some_and(|observed| {
-                    observed.available
-                        && observed
-                            .facts
-                            .iter()
-                            .any(|fact| fact.identity.tmux_session_id.as_str() == reference)
+                    observed.available && observed.fact_index(reference).is_some()
                 })
             };
             if known && reference.starts_with('$') {
@@ -1632,13 +2015,9 @@ impl SessionLifecycle {
                 );
                 return Ok(reference.to_owned());
             }
-            let session = client
-                .list_sessions()
-                .await?
-                .into_iter()
-                .find(|session| session.id == reference || session.name == reference)
+            let (id, _) = client.exact_session(reference).await?
                 .context("Session is missing; select an existing Session to rebind this Pane")?;
-            return Ok(session.id);
+            return Ok(id);
         };
         anyhow::ensure!(
             record.status == SessionRecoveryStatus::Ready,
@@ -1669,18 +2048,17 @@ impl SessionLifecycle {
     }
 }
 
-fn original_key(process: &ProcessRestoreSpec) -> Option<(String, String, String)> {
-    match process {
-        ProcessRestoreSpec::CodexAppServer { owner_host_id, endpoint_id, thread_id, .. }
-        | ProcessRestoreSpec::CodexForwardedCli { owner_host_id, endpoint_id, thread_id, .. } =>
-            Some((owner_host_id.clone(), endpoint_id.clone(), thread_id.clone())),
+#[cfg(feature = "codex-control")]
+pub(super) fn codex_key(process: &ProcessRestoreSpec) -> Option<(String, String, String)> {
+    match Original::of(process)? {
+        Original::Codex(owner, endpoint, thread) => Some((owner.into(), endpoint.into(), thread.into())),
         _ => None,
     }
 }
 
 pub fn restore_command(process: &ProcessRestoreSpec) -> Option<String> {
     match process {
-        ProcessRestoreSpec::CodexAppServer { thread_id, socket_path, .. } => Some(codex_remote_cli_command(socket_path, thread_id)),
+        ProcessRestoreSpec::CodexAppServer { thread_id, socket_path, .. } => Some(codex_cli_command(socket_path, thread_id, None)),
         ProcessRestoreSpec::CodexForwardedCli { .. } => None,
 
         ProcessRestoreSpec::Shell => None,
@@ -1705,7 +2083,7 @@ pub fn codex_remote_cli_command(socket_path: &str, thread_id: &str) -> String {
 pub(super) fn codex_cli_command(socket_path: &str, thread_id: &str, cwd: Option<&str>) -> String {
     let directory = cwd.map(|path| format!("--cd {}", shell_quote(path)))
         .unwrap_or_else(|| format!("-c {}", shell_quote("tui.resume_cwd=\"session\"")));
-    format!("{}; exec \"$station_codex\" --remote {} {directory} resume {}",super::target_tools::CODEX_RESOLVE, shell_quote(&format!("unix://{socket_path}")), shell_quote(thread_id))
+    format!("{}; exec \"$station_codex\" --remote {} {directory} resume {}", super::target_tools::CODEX_RESOLVE, shell_quote(&format!("unix://{socket_path}")), shell_quote(thread_id))
 }
 
 fn claude_initial_command(session_id: &str) -> String {
@@ -1725,15 +2103,15 @@ fn shell_quote(value: &str) -> String {
 
 /// Probe the already selected transport. This never starts or installs Codex.
 #[cfg(feature = "codex-control")]
-pub(super) async fn ensure_codex_launcher(target: &polar_tmux_core::TmuxTarget, directory: Option<&str>) -> Result<()> {
-    ensure_cli_launcher(target, directory, "codex").await
+pub(super) async fn ensure_codex_launcher(client: &TmuxClient, directory: Option<&str>) -> Result<()> {
+    ensure_cli_launcher(client, directory, "codex").await
 }
 
-async fn ensure_cli_launcher(target: &polar_tmux_core::TmuxTarget, directory: Option<&str>, tool: &'static str) -> Result<()> {
+async fn ensure_cli_launcher(client: &TmuxClient, directory: Option<&str>, tool: &'static str) -> Result<()> {
     if tool == "claude" {
         let directory_check=directory.map(|path|format!("if ! cd {}; then printf directory; exit 0; fi; ",shell_quote(path))).unwrap_or_default();
         let probe=format!("{directory_check}{}; if command -v \"$station_claude\" >/dev/null 2>&1; then printf available; else printf missing; fi", super::target_tools::CLAUDE_RESOLVE);
-        let output=tokio::time::timeout(std::time::Duration::from_secs(10),super::target_directory::target_output(target,&probe)).await.context("Target check timed out")??;
+        let output=tokio::time::timeout(std::time::Duration::from_secs(10),super::target_directory::client_output(client,&probe)).await.context("Target check timed out")??;
         return match output.as_slice() {
             b"available" => Ok(()),
             b"missing" => anyhow::bail!("Claude launcher is unavailable on the selected target"),
@@ -1741,45 +2119,23 @@ async fn ensure_cli_launcher(target: &polar_tmux_core::TmuxTarget, directory: Op
             _ => anyhow::bail!("Unable to check Claude on the selected target"),
         };
     }
-    let probe=directory.map(|path|format!("cd {} && command -v {tool} >/dev/null",shell_quote(path))).unwrap_or_else(||format!("command -v {tool} >/dev/null"));
-    let probe=if tool=="codex" {let check=format!("{}; command -v \"$station_codex\" >/dev/null",super::target_tools::CODEX_RESOLVE);directory.map(|path|format!("cd {} && {check}",shell_quote(path))).unwrap_or(check)}else{probe};
-    let remote=format!("sh -lc {}",shell_quote(&probe));
-    use polar_tmux_core::TmuxTarget;
-    let mut command = match target {
-        TmuxTarget::Local => {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-lc", &probe]);
-            c
-        }
-        TmuxTarget::Ssh { .. } => anyhow::bail!("A verified shared SSH lease is required"),
-        TmuxTarget::MultiplexedSsh { destination, control_socket } => {
-            let spec = polar_ssh::SshEndpoint::managed(destination, control_socket)?
-                .command(remote, polar_ssh::RemotePty::None);
-            let mut command = tokio::process::Command::new(spec.program);
-            command.args(spec.args);
-            command
-        }
-        TmuxTarget::Wsl { distribution } => {
-            let mut c = tokio::process::Command::new("wsl.exe");
-            if let Some(d) = distribution {
-                c.args(["-d", d]);
-            }
-            c.args(["--", "sh", "-lc", &probe]);
-            c
-        }
+    let resolve = format!("{}; command -v \"$station_codex\" >/dev/null", super::target_tools::CODEX_RESOLVE);
+    let probe = directory
+        .map(|path| format!("cd {} && {resolve}", shell_quote(path)))
+        .unwrap_or(resolve);
+    let script = if matches!(client.target(), polar_tmux_core::TmuxTarget::Local) {
+        probe
+    } else {
+        format!("sh -lc {}", shell_quote(&probe))
     };
-    command
-        .kill_on_drop(true)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let status = tokio::time::timeout(std::time::Duration::from_secs(10), command.status()).await;
-    anyhow::ensure!(
-        matches!(status, Ok(Ok(s)) if s.success()),
-        format!("{} launcher or working directory is unavailable on the selected target", if tool == "codex" { "Codex" } else { "Claude" })
-    );
+    super::target_directory::client_output(client, &script).await
+        .context("Codex launcher or working directory is unavailable on the selected target")?;
     Ok(())
 }
+
+
+
+
 
 
 

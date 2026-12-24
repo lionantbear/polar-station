@@ -18,10 +18,7 @@ impl Preferences {
             value.validate()?;
         }
         if let Some(endpoint) = &self.selected_backend {
-            anyhow::ensure!(
-                endpoint.socket_path.is_absolute(),
-                "Invalid saved backend path"
-            );
+            validate_backend_path(&endpoint.socket_path).context("Invalid saved backend path")?;
             polar_station_protocol::validate_stable_identifier(
                 endpoint
                     .host_id
@@ -36,7 +33,7 @@ impl Preferences {
 #[derive(Debug)]
 pub(super) enum Change {
     Initialize(AppearanceSettingsV1),
-    Appearance(SettingsRequestEnvelopeV1),
+    Appearance(SettingsRequestEnvelopeV1, u64),
     Connected(backend::Endpoint),
 }
 pub(super) async fn load(path: Option<PathBuf>) -> Result<Preferences> {
@@ -81,18 +78,26 @@ pub(super) async fn save(
             next.selected_backend = Some(endpoint.clone());
             None
         }
-        Change::Appearance(request) => {
-            let polar_station_protocol::SettingsCommandV1::UpdateAppearance { value } =
-                &request.command
-            else {
-                return;
-            };
-            next.appearance = Some(value.clone());
-            Some(request.clone())
+        Change::Appearance(request, attempt) => {
+            // Merge only at the serialized writer, after earlier changes have committed.
+            if next.appearance.is_none() {
+                next.appearance = state.lock().unwrap_or_else(|v| v.into_inner())
+                    .settings_snapshot.as_ref().map(|s| s.appearance.clone());
+            }
+            Some((request.clone(), *attempt))
         }
     };
-    let written = next.clone();
     let result: Result<()> = async {
+        if let Some((request, _)) = &request {
+            use polar_station_protocol::SettingsCommandV1;
+            match &request.command {
+                SettingsCommandV1::UpdateAppearance { value } => next.appearance = Some(value.clone()),
+                SettingsCommandV1::PatchAppearance { patch } => {
+                    patch.clone().apply(next.appearance.as_mut().context("Appearance has not loaded")?)?;
+                }
+                _ => anyhow::bail!("Unsupported preference update"),
+            }
+        }
         next.validate()?;
         let path = path.context("Client preference storage is not configured")?;
         let document = serde_json::to_string(&next)?;
@@ -103,6 +108,7 @@ pub(super) async fn save(
         Ok(())
     }
     .await;
+    let written = next;
     if result.is_ok() {
         backend
             .lock()
@@ -110,19 +116,23 @@ pub(super) async fn save(
             .preferences = written.clone();
     }
     let mut state = state.lock().unwrap_or_else(|v| v.into_inner());
-    if let Some(request) = request {
+    if let Some((request, attempt)) = request {
         let result = match result {
             Ok(()) => {
                 let mut projection = state.settings_snapshot.clone().unwrap_or_default();
                 projection.appearance = written.appearance.unwrap_or_default();
                 state.present_settings(&mut projection);
                 SettingsResultV1::Projection {
+                    tmux_status_bar: Some(projection.tmux_status_bar.clone()),
+                    tmux_status_warning: None,
+                    tmux_status_facts: None,
                     theme_projection: Box::new(projection.appearance.theme.projection()),
                     projection,
                 }
             }
             Err(error) => SettingsResultV1::Error {
                 error: ProtocolError::new("client_preferences_failed", error.to_string(), false),
+                tmux_status_bar: state.settings_snapshot.as_ref().map(|settings| settings.tmux_status_bar.clone()),
                 projection: state.settings_snapshot.clone(),
             },
         };
@@ -135,9 +145,10 @@ pub(super) async fn save(
                 result,
             })),
         };
-        let _ = state.requests.response(&frame);
-        let generation = state.current_generation();
-        let _ = state.accept_host_frame(generation, frame);
+        if state.requests.response_attempt(&frame, Some(attempt)) == Ok(Some(true)) {
+            let generation = state.current_generation();
+            let _ = state.accept_host_frame(generation, frame);
+        }
     } else if let Err(error) = result {
         state
             .content_events

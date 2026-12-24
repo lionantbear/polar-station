@@ -369,6 +369,7 @@ public enum PolarTmuxLocalClientFrame:
     case notificationRequest(NotificationRequestEnvelopeV1)
     case codexRequest(CodexRequestEnvelopeV1)
     case settingsRequest(SettingsRequestEnvelopeV1)
+    case columbusRequest(ColumbusRequest)
     case inboxRequest(InboxRequestEnvelopeV1)
     case subscribeSessionFeed(
         knownEpoch: String?,
@@ -392,6 +393,8 @@ public enum PolarTmuxLocalClientFrame:
         case capabilities
         case frontendInstanceID = "frontend_instance_id"
         case frontendGeneration = "frontend_generation"
+        case sshOnboarding = "ssh_onboarding"
+        case sshAddressLists = "ssh_address_lists"
         case hostControlVersions = "host_control_versions"
         case extensions
         case request
@@ -416,8 +419,14 @@ public enum PolarTmuxLocalClientFrame:
             let frontendGeneration
         ):
             try container.encode("register", forKey: .type)
+            try container.encode(true, forKey: .sshOnboarding)
+            try container.encode(true, forKey: .sshAddressLists)
             try container.encode(["notification": 1, "codex": 2], forKey: .hostControlVersions)
-            try container.encode([StationExtensionOffer()], forKey: .extensions)
+            var offers = [StationExtensionOffer(name: "polar_access")]
+            if capabilities.contains(polarTmuxWorkspaceRelayCapability) {
+                offers.append(StationExtensionOffer(name: "polar.station.workspace-tabs", max_payload_bytes: 1024))
+            }
+            try container.encode(offers, forKey: .extensions)
             try container.encode(frontendID, forKey: .frontendID)
             try container.encode(platform, forKey: .platform)
             try container.encode(supportedActions, forKey: .supportedActions)
@@ -448,6 +457,9 @@ public enum PolarTmuxLocalClientFrame:
             try container.encode("application_request", forKey: .type)
             try container.encode(request, forKey: .request)
         case .settingsRequest(let request):
+            try container.encode("application_request", forKey: .type)
+            try container.encode(request, forKey: .request)
+        case .columbusRequest(let request):
             try container.encode("application_request", forKey: .type)
             try container.encode(request, forKey: .request)
         case .inboxRequest(let request):
@@ -492,6 +504,7 @@ public enum PolarTmuxLocalHostFrame:
     case notificationResponse(NotificationResponseEnvelopeV1)
     case codexResponse(CodexResponseEnvelopeV1)
     case settingsResponse(SettingsResponseEnvelopeV1)
+    case columbusResponse(ColumbusResponse)
     case inboxResponse(InboxResponseEnvelopeV1)
     case applicationStateChanged(
         api: PolarTmuxApplicationStateAPI,
@@ -587,6 +600,8 @@ public enum PolarTmuxLocalHostFrame:
                         forKey: .response
                     )
                 )
+            case "columbus_v1":
+                self = try .columbusResponse(container.decode(ColumbusResponse.self, forKey: .response))
             case "inbox_v1":
                 self = try .inboxResponse(
                     container.decode(
@@ -758,7 +773,7 @@ private struct PolarTmuxCurrentApplicationDiscriminator:
 }
 
 private struct StationExtensionOffer: Encodable {
-    let name = "polar_access"
+    let name: String
     let version: UInt16 = 1
-    let max_payload_bytes: UInt32 = 65_536
+    var max_payload_bytes: UInt32 = 65_536
 }

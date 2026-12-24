@@ -30,6 +30,7 @@ pub enum SigningPurpose {
     LegacyLgpRouteV1 = 0x0025,
     TrustRequestV1 = 0x0030,
     TrustDecisionV1 = 0x0031,
+    ControlBusAdmissionV1 = 0x0032,
     RealmEnrollmentV1 = 0x0040,
     RealmMemberTrustV1 = 0x0041,
     AccessReceiptV1 = 0x0042,
@@ -61,6 +62,7 @@ impl SigningPurpose {
         Self::LegacyLgpRouteV1,
         Self::TrustRequestV1,
         Self::TrustDecisionV1,
+        Self::ControlBusAdmissionV1,
         Self::RealmEnrollmentV1,
         Self::RealmMemberTrustV1,
         Self::AccessReceiptV1,
@@ -81,6 +83,7 @@ impl SigningPurpose {
             Self::LgpAuthorDigestV6 => Some(b"PLGA0001"),
             Self::WirePacketDigestV3 => Some(b"PWPK0001"),
             Self::CaAuthorizationV1 => Some(b"PCAUTH01"),
+            Self::ControlBusAdmissionV1 => Some(b"PCBA0001"),
             _ => None,
         }
     }
@@ -305,6 +308,10 @@ pub enum SignerError {
     InvalidBatch,
     #[error("device rejected the request before signing")]
     PolicyDenied,
+    #[error("Hear already has a bound signer session")]
+    SessionAlreadyBound,
+    #[error("device trust storage is full; the requested change was not committed")]
+    TrustStorageFull,
     #[error("device queue is full")]
     QueueFull,
     #[error("deadline elapsed before execution")]

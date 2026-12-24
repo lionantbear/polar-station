@@ -146,7 +146,7 @@ impl IoContext {
     pub fn reserve(&self, bytes: usize) -> Result<(), ResourceError> {
         self.check(bytes)?;
         self.reserved
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |old| {
                 old.checked_add(bytes as u64)
                     .filter(|next| self.total_limit.is_none_or(|limit| *next <= limit))
             })

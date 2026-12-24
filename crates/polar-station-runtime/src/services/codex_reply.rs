@@ -25,16 +25,10 @@ impl CodexControlService {
         if let Some(id) = observed {
             return self.persist_binding(&id);
         }
-        let digest = Sha256::digest(
-            serde_json::to_vec(&(&self.owner, endpoint, thread)).map_err(|_| "invalid_thread")?,
-        );
-        let id = format!("codex-{digest:x}");
-        if let Some(row) = self.ledger.binding(&id).map_err(|_| "ledger_unavailable")? {
-            if !row.enabled {
-                return Err("thread_released");
-            }
+        if let Some(row) = self.stored_thread(endpoint, thread)? {
             return Ok(row);
         }
+        let id = self.new_binding_id(endpoint, thread)?;
         let row = polar_station_store_sqlite::CodexBindingRow {
             id,
             owner_host_id: self.owner.clone(),
@@ -363,12 +357,16 @@ impl CodexControlService {
             ),
         };
         let mut preparation = if direct {
-            match super::codex_control::loaded(&client).await {
-                Ok(threads) if threads.contains(&thread) => Ok(()),
-                Ok(_) => Self::resume_original_thread(&client, &thread)
-                    .await
-                    .map(|_| ()),
-                Err(code) => Err(code),
+            // A single metadata read replaces the paginated endpoint inventory.
+            // Never infer the recipient from a terminal, title or another thread.
+            match client.thread_metadata(&thread).await {
+                Ok(value) if value["thread"]["id"].as_str() != Some(thread.as_str()) => Err("thread_mismatch"),
+                Ok(value) => match value["thread"]["status"]["type"].as_str() {
+                    Some("notLoaded") => self.resume_original_thread(&endpoint,&client, &thread).await.map(|_| ()),
+                    Some("idle" | "active" | "systemError") => Ok(()),
+                    _ => Err("invalid_codex_response"),
+                },
+                Err(error) => Err(error.code()),
             }
         } else {
             Ok(())
@@ -376,8 +374,7 @@ impl CodexControlService {
         if preparation.is_ok() {
             if let Some(route)=direct_route {
                 let config=self.config.read().await;
-                if !config.enabled { preparation=Err("control_disabled"); }
-                else if !config.endpoints.contains(&route) { preparation=Err("settings_conflict"); }
+                if !config.endpoints.contains(&route) { preparation=Err("settings_conflict"); }
                 else {
                     let binding=self.ledger.binding(&binding_id).map_err(|_|"ledger_unavailable")?;
                     if binding.is_none_or(|b|!b.enabled || b.owner_host_id!=self.owner || b.endpoint_id!=endpoint || b.thread_id!=thread) {
@@ -387,7 +384,7 @@ impl CodexControlService {
             }
         }
         if let Err(code) = preparation {
-            // Preparation has not submitted user text. A lost list/resume reply
+            // Preparation has not submitted user text. A lost read/resume reply
             // leaves the original intent Received, eligible for explicit Retry.
             if code != "codex_result_unknown" {
                 self.ledger.transition_submission(
@@ -445,6 +442,7 @@ impl CodexControlService {
                 None => ("unknown", None, None, Some("invalid_codex_response")),
             },
             Ok(_) => ("accepted", None, expected_turn, None),
+            Err(RpcFailure::Timeout) => ("unknown", None, None, Some("codex_request_timeout")),
             Err(RpcFailure::Unknown) => ("unknown", None, None, Some("codex_result_unknown")),
             Err(error) => ("rejected", None, None, Some(error.code())),
         };

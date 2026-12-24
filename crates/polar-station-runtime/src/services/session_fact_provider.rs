@@ -4,7 +4,7 @@ pub use super::session_lifecycle::{SessionOperation, SessionOperationError};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use polar_tmux_core::TmuxErrorKind;
-use polar_station_protocol::ExecutionTargetKind;
+use polar_station_protocol::{ExecutionTargetDescriptor, ExecutionTargetKind};
 use polar_station_workspace::{
     ControlConnectionStatus, ExecutionTargetId, SessionDiscoveryStatus, SessionFact, SessionKey,
     SessionSection, SessionTargetFact, StableTmuxSessionId, TransportStatus,
@@ -13,7 +13,7 @@ use tracing::warn;
 
 use crate::{
     ssh_connection_manager::{SshConnectionManager, SshConnectionStatus},
-    target_registry::TargetRegistry,
+    target_registry::{session_targets, TargetRegistry},
 };
 
 pub type SessionFactFuture =
@@ -74,6 +74,7 @@ pub trait SessionFactProvider: Send + Sync {
 
 #[derive(Clone)]
 pub struct TargetRegistrySessionFactProvider {
+    host_name: Option<String>,
     lifecycle: Option<Arc<SessionLifecycle>>,
     targets: TargetRegistry,
     ssh_connections: SshConnectionManager,
@@ -84,7 +85,21 @@ impl TargetRegistrySessionFactProvider {
         Self {
             targets,
             ssh_connections,
+            host_name: None,
             lifecycle: None,
+        }
+    }
+
+    pub fn with_host_name(mut self, host_name: String) -> Self {
+        self.host_name = Some(host_name);
+        self
+    }
+
+    fn descriptors(&self) -> Vec<ExecutionTargetDescriptor> {
+        let registered = self.targets.descriptors();
+        match self.host_name.as_deref() {
+            Some(name) => session_targets(registered, name, None),
+            None => registered,
         }
     }
 
@@ -106,7 +121,7 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
     }
 
     fn initial_snapshot(&self) -> SessionFactSnapshot {
-        let targets = session_target_facts(&self.targets);
+        let targets = session_target_facts(self.descriptors());
         let has_remote_target = targets
             .iter()
             .any(|target| target.section == SessionSection::Remote);
@@ -129,6 +144,7 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
     }
 
     fn list_session_facts(&self, requested_section: SessionSection) -> SessionFactFuture {
+        let descriptors = self.descriptors();
         let targets = self.targets.clone();
         let ssh_connections = self.ssh_connections.clone();
         let lifecycle = self.lifecycle.clone();
@@ -136,9 +152,10 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
             let mut facts = Vec::new();
             let mut remote_target_ids = Vec::new();
             let mut targets_facts = Vec::new();
+            let mut loading = false;
             let mut failed = false;
             let mut error_message = None;
-            for descriptor in targets.descriptors() {
+            for descriptor in descriptors {
                 let target_id = descriptor.id.as_str().to_owned();
                 let target_label = descriptor.display_name.clone();
                 let section = if descriptor.kind == ExecutionTargetKind::Local {
@@ -160,7 +177,10 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
                     });
                 }
                 if let Some(lifecycle) = &lifecycle {
-                    let (observed, available) = lifecycle.list_sessions(&target_id).await;
+                    let Some((observed, available)) = lifecycle.observed_session_facts(&target_id).await else {
+                        loading = true;
+                        continue;
+                    };
                     facts.extend(observed);
                     failed |= !available;
                     if !available {
@@ -213,8 +233,8 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
                     };
                     facts.push(SessionFact {
                         identity: SessionKey::new(execution_target_id.clone(), tmux_session_id),
-                        session_kind: polar_station_workspace::SessionKind::from_terminal_name(&session.name).map_or(polar_station_workspace::SessionKind::Terminal, |(kind, _)| kind),
-                        original_agent_id: polar_station_workspace::SessionKind::from_terminal_name(&session.name).map(|(_, id)| id.to_owned()),
+                        session_kind: polar_station_workspace::SessionKind::Terminal,
+                        original_agent_id: None,
                         display_name: session.name,
                         target_label: target_label.clone(),
                         section,
@@ -247,25 +267,10 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
                     {
                         continue;
                     }
-                    let identity = SessionKey::new(
-                        record.execution_target_id.clone(),
-                        StableTmuxSessionId::new(record.reference()).expect("managed reference"),
-                    );
-                    if facts.iter().any(|fact| fact.identity == identity) {
-                        continue;
+                    let saved = super::session_lifecycle::saved_session_fact(&record);
+                    if !facts.iter().any(|fact| fact.identity == saved.identity) {
+                        facts.push(saved);
                     }
-                    facts.push(SessionFact {
-                        identity,
-                        session_kind: polar_station_workspace::SessionKind::from_restore_spec(&record.launch.process),
-                        original_agent_id: record.launch.process.original_agent_id().map(str::to_owned),
-                        display_name: record.launch.session_name,
-                        target_label: record.execution_target_id.to_string(),
-                        section,
-                        attached_clients: 0,
-                        transport_status: TransportStatus::Offline,
-                        recovery_status: None,
-                        replacement: None,
-                    });
                 }
             }
             facts.sort_by(|left, right| {
@@ -304,6 +309,8 @@ impl SessionFactProvider for TargetRegistrySessionFactProvider {
                 targets: targets_facts,
                 discovery: if failed {
                     SessionDiscoveryStatus::Failed
+                } else if loading {
+                    SessionDiscoveryStatus::Loading
                 } else {
                     SessionDiscoveryStatus::Ready
                 },
@@ -437,9 +444,8 @@ fn session_discovery_error_message(error: &polar_tmux_core::TmuxError) -> String
 
 
 
-fn session_target_facts(targets: &TargetRegistry) -> Vec<SessionTargetFact> {
+fn session_target_facts(targets: Vec<ExecutionTargetDescriptor>) -> Vec<SessionTargetFact> {
     targets
-        .descriptors()
         .into_iter()
         .filter_map(|descriptor| {
             Some(SessionTargetFact {

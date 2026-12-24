@@ -22,7 +22,6 @@ use crate::MAX_APPLICATION_PAYLOAD_BYTES;
 const FRAME_MAGIC: &[u8; 4] = b"PTM1";
 const FRAME_HEADER_BYTES: usize = 13;
 const AEAD_TAG_BYTES: usize = 16;
-const LEGACY_CLIENT_PROOF_DOMAIN: &str = "leotmux-companion-v1";
 const PRODUCTION_PAIRING_DOMAIN: &str = "polar-tmux-pairing-v1";
 const PRODUCTION_SESSION_DOMAIN: &str = "polar-tmux-session-v1";
 
@@ -54,25 +53,6 @@ impl fmt::Display for PairingCryptoError {
 }
 
 impl Error for PairingCryptoError {}
-
-/// Produce the client proof preserved from the legacy Companion protocol.
-///
-/// UUID text is used exactly as supplied. Callers must not parse and
-/// re-serialize it before calling this function because the compatibility
-/// fixture intentionally fixes its casing.
-pub fn legacy_client_proof(
-    root_secret: &[u8; 32],
-    challenge_id: &str,
-    nonce_base64: &str,
-    device_id: &str,
-) -> Result<[u8; 32], PairingCryptoError> {
-    validate_identifier(challenge_id, PairingCryptoError::InvalidChallenge)?;
-    validate_identifier(device_id, PairingCryptoError::InvalidDeviceId)?;
-    decode_canonical_nonce(nonce_base64)?;
-
-    let payload = format!("{LEGACY_CLIENT_PROOF_DOMAIN}|{challenge_id}|{nonce_base64}|{device_id}");
-    Ok(hmac_sha256(root_secret, payload.as_bytes()))
-}
 
 /// The immutable transcript bound into every production pairing proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,11 +109,7 @@ impl PairingProofDirection {
     }
 }
 
-/// Produce a production mutual-authentication proof.
-///
-/// This is deliberately distinct from [`legacy_client_proof`]. The legacy
-/// function exists only for the compatibility vector and does not authenticate
-/// a production protocol-v1 connection.
+/// Produce a proof for the selected step of the mutual-authentication exchange.
 pub fn production_pairing_proof(
     root_secret: &[u8; 32],
     transcript: &PairingTranscript,
@@ -185,7 +161,7 @@ pub fn verify_proof(
         .map_err(|_| PairingCryptoError::InvalidProof)
 }
 
-fn hmac_sha256(root_secret: &[u8; 32], payload: &[u8]) -> [u8; 32] {
+pub(crate) fn hmac_sha256(root_secret: &[u8; 32], payload: &[u8]) -> [u8; 32] {
     let mut mac =
         <HmacSha256 as Mac>::new_from_slice(root_secret).expect("HMAC accepts a 32-byte key");
     mac.update(payload);

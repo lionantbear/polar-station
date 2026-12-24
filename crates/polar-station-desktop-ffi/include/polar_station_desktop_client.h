@@ -15,16 +15,38 @@ void polar_station_trace_native(uint32_t stage, const uint8_t *identity, size_t 
 void polar_station_trace_native_grid(uint32_t stage, uint64_t key, uint32_t columns, uint32_t rows, uint32_t pixel_width, uint32_t pixel_height);
 void polar_station_trace_presentation(uint64_t key, int64_t frame_counter, int64_t presentation_us);
 
+/* Desktop-local pairing events are UTF-8 JSON, borrowed during the worker callback.
+ * Tokens identify one native presentation. Actions: 1 approve, 2 reject, 3 close. */
+typedef void (*StationDesktopPairingEvent)(uint64_t token, const char *json);
+bool polar_station_desktop_pairing_open(uint64_t token, StationDesktopPairingEvent event);
+void polar_station_desktop_pairing_action(uint64_t token, uint8_t action);
+
 /* Shared local Station action catalog. Strings have static lifetime.
  * platform: 1 macOS physical keycode, 2 Linux normalized GDK keyval. */
 typedef struct StationShortcutView {
     uint32_t action;
     uint8_t number;
     bool repeatable;
+    bool shows_pane_identity;
     const char *key;
     const char *label;
 } StationShortcutView;
-typedef struct StationShortcutHintContext { uint32_t panes; uint32_t tabs; bool idea; } StationShortcutHintContext;
+typedef struct StationShortcutHintContext {
+    uint32_t panes;
+    uint32_t tabs;
+    bool idea;
+    bool panel_visible;
+    bool compact_layout;
+} StationShortcutHintContext;
+/* Open compact Layout = 0, show Sessions = 1, close Control Center = 2. */
+bool polar_station_control_center_page_shortcut_closes(bool visible, bool selected);
+uint8_t polar_station_control_center_shortcut(bool visible, bool compact_layout);
+enum {
+    STATION_FILE_BROWSER_OPEN = 0,
+    STATION_FILE_BROWSER_FOCUS = 1,
+    STATION_FILE_BROWSER_CLOSE = 2,
+};
+uint8_t polar_station_file_browser_toggle(bool present, bool focused);
 size_t polar_station_shortcut_hint_count(StationShortcutHintContext);
 StationShortcutView polar_station_shortcut_hint_at(StationShortcutHintContext, size_t index);
 size_t polar_station_shortcut_count(void);
@@ -42,6 +64,7 @@ ResourceFileOpenHandle *polar_station_resource_file_open_new(void);
 char *polar_station_resource_file_open_dispatch(ResourceFileOpenHandle *, const uint8_t *, size_t);
 void polar_station_resource_file_open_free(ResourceFileOpenHandle *);
 uint32_t polar_station_shortcut_lookup(uint32_t platform, uint32_t key);
+char *polar_station_tmux_status_bar_view(const uint8_t *bytes, size_t len);
 StationShortcutView polar_station_shortcut_at(size_t index);
 
 typedef struct DesktopClientHandle DesktopClientHandle;
@@ -56,6 +79,25 @@ LgpClientHandle *polar_station_lgp_client_new(void);
 char *polar_station_lgp_client_dispatch(LgpClientHandle *, const uint8_t *, size_t);
 void polar_station_lgp_client_free(LgpClientHandle *);
 typedef void (*PolarStationDesktopWakeFn)(void *context);
+
+/* Dequeue bytes until read returns zero. The wake callback signals the native
+ * event loop and cannot reenter this API. Calls on each handle are serialized.
+ * Closing the handle also ends callbacks and releases the tmux attachment. */
+typedef struct DesktopTerminalHandle DesktopTerminalHandle;
+DesktopTerminalHandle *polar_station_desktop_terminal_open(
+    DesktopClientHandle *client, const char *config_json,
+    PolarStationDesktopWakeFn wake, void *context);
+DesktopTerminalHandle *polar_station_desktop_terminal_open_selected(
+    const char *config_json, const char *terminal_type, const char *locale,
+    PolarStationDesktopWakeFn wake, void *context);
+uint64_t polar_station_desktop_terminal_read_revision(const DesktopTerminalHandle *);
+size_t polar_station_desktop_terminal_read(DesktopTerminalHandle *, uint8_t *, size_t);
+bool polar_station_desktop_terminal_write(const DesktopTerminalHandle *, const uint8_t *, size_t);
+bool polar_station_desktop_terminal_viewport(
+    const DesktopTerminalHandle *, uint16_t columns, uint16_t rows,
+    uint16_t pixel_width, uint16_t pixel_height, bool focused);
+char *polar_station_desktop_terminal_status(const DesktopTerminalHandle *);
+void polar_station_desktop_terminal_close(DesktopTerminalHandle *);
 
 /* All strings have static lifetime; callers must not free or modify them. */
 typedef struct PolarStationRecoveryView {
@@ -88,6 +130,9 @@ uint64_t polar_station_desktop_client_generation(DesktopClientHandle *handle);
 void polar_station_desktop_client_cancel_request(DesktopClientHandle *handle, uint64_t generation, const char *request_id);
 char *polar_station_terminal_status_unavailable_json(void);
 char *polar_station_desktop_client_pop_event_json(DesktopClientHandle *handle);
+bool polar_station_desktop_lease(void);
+/* 0 query, 1 background, 2 follow app, 3 start, 4 stop, 5 restart. Run 3-5 off the UI thread. */
+char *polar_station_host_lifetime(bool local, uint8_t action);
 char *polar_station_backend_view(const uint8_t *bytes, size_t len);
 char *polar_station_desktop_client_backend_socket(DesktopClientHandle *handle);
 
@@ -95,7 +140,7 @@ bool polar_station_desktop_client_backend_json(DesktopClientHandle *handle, cons
 
 bool polar_station_desktop_client_session_json(DesktopClientHandle *handle, const char *request_json);
 
-bool polar_station_desktop_client_native_state_json(DesktopClientHandle *handle, const char *request_json);
+bool polar_station_desktop_client_layout_request_json(DesktopClientHandle *handle, const char *request_json);
 bool polar_station_desktop_client_send_content_json(
     DesktopClientHandle *handle,
     const char *request_json
@@ -141,6 +186,8 @@ bool polar_station_dictate_speech_append_metered(const DictateSpeech *handle, co
 /* Reserve synchronously before dispatching a worker; every successful reserve
  * requires exactly one transcribe call, even if cancelled before it starts. */
 bool polar_station_dictate_speech_finish(const DictateSpeech *handle, const uint8_t *id, size_t length);
+bool polar_station_dictate_speech_interrupt_with_reason(const DictateSpeech *handle, const uint8_t *id, size_t length, const uint8_t *reason, size_t reason_length);
+bool polar_station_dictate_speech_interrupt(const DictateSpeech *handle, const uint8_t *id, size_t length);
 bool polar_station_dictate_speech_reserve(const DictateSpeech *handle, const uint8_t *id, size_t length);
 char *polar_station_dictate_speech_transcribe(const DictateSpeech *handle,
     const uint8_t *id, size_t id_length, const uint8_t *pcm, size_t pcm_length);
@@ -182,6 +229,7 @@ AttentionHandle *polar_station_attention_new(void);
 char *polar_station_attention_dispatch(AttentionHandle *, const uint8_t *, size_t);
 void polar_station_attention_free(AttentionHandle *);
 char *polar_station_agent_catalog_project(const uint8_t *bytes, size_t len);
+char *polar_station_session_list_project(const uint8_t *bytes, size_t len);
 typedef struct DiagnosticsHandle DiagnosticsHandle;
 typedef struct SettingsTextHandle SettingsTextHandle;
 SettingsTextHandle *polar_station_settings_text_new(void);
@@ -192,6 +240,7 @@ SettingsEditHandle *polar_station_settings_edit_new(void);
 char *polar_station_settings_edit_dispatch(SettingsEditHandle *, const uint8_t *, size_t);
 void polar_station_settings_edit_free(SettingsEditHandle *);
 typedef struct SettingsNavigationHandle SettingsNavigationHandle;
+char *polar_station_voice_menu_values(const uint8_t *bytes, size_t len);
 SettingsNavigationHandle *polar_station_settings_navigation_new(void);
 char *polar_station_settings_navigation_dispatch(SettingsNavigationHandle *handle, const uint8_t *bytes, size_t len);
 void polar_station_settings_navigation_free(SettingsNavigationHandle *handle);
@@ -202,6 +251,56 @@ char *polar_station_diagnostics_dispatch(DiagnosticsHandle *handle, const uint8_
 void polar_station_diagnostics_free(DiagnosticsHandle *handle);
 char *polar_station_diagnostics_project(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_lifecycle(const uint8_t *bytes, size_t len);
+typedef struct StationLayoutFile StationLayoutFile;
+StationLayoutFile *polar_station_layout_new(void);
+void polar_station_layout_free(StationLayoutFile *handle);
+bool polar_station_layout_read(const StationLayoutFile *handle, const char *path, char **output);
+char *polar_station_layout_edit(const StationLayoutFile *handle, const char *path, const uint8_t *bytes, size_t len);
+
+char *polar_station_pane_switcher(const uint8_t *bytes, size_t len);
+/* A source shares the desktop connection's fact index. A view has one reader.
+ * Passing NULL as source gives a layout-only view (no live terminal facts).
+ * Bindings index a borrowed UTF-8 buffer, used only when replace_bindings is true.
+ * Rows and text are immutable until batch_free, independent of source/view lifetime.
+ * A reset replaces this view only. Otherwise merge by tab and id. */
+typedef struct StationLayoutAdmissions StationLayoutAdmissions;
+StationLayoutAdmissions *polar_station_layout_admissions_new(void);
+bool polar_station_layout_reserve(StationLayoutAdmissions *owner, uint64_t token, size_t size);
+void polar_station_layout_ack(StationLayoutAdmissions *owner, uint64_t token);
+void polar_station_layout_admissions_free(StationLayoutAdmissions *owner);
+
+typedef struct StationWorkspaceSource StationWorkspaceSource;
+typedef struct StationWorkspaceView StationWorkspaceView;
+typedef struct StationRowBatch StationRowBatch;
+typedef struct { uint32_t offset, length; } StationRowSpan;
+typedef struct {
+    StationRowSpan tab, id, target, session, thread, kind, host, cwd;
+    bool hidden;
+} StationRowBinding;
+typedef struct { const uint8_t *data; size_t len; } StationRowText;
+typedef struct {
+    StationRowText tab, id, kind, icon_path, title, label, host, project, cwd, preview;
+    StationRowText replacement, visibility_label, session_name;
+    int64_t updated_at;
+    uint32_t number, up, down;
+    uint8_t transport;
+    bool remote, can_restart, hidden, can_toggle, file;
+} StationPaneRow;
+typedef struct {
+    const StationPaneRow *rows;
+    size_t count;
+    uint64_t generation, start, end;
+    bool reset;
+} StationRowChanges;
+StationWorkspaceSource *polar_station_workspace_source(DesktopClientHandle *client);
+void polar_station_workspace_source_free(StationWorkspaceSource *source);
+StationWorkspaceView *polar_station_workspace_view_new(const StationWorkspaceSource *source);
+void polar_station_workspace_view_free(StationWorkspaceView *view);
+StationRowBatch *polar_station_workspace_read(StationWorkspaceView *view, uint64_t sequence,
+    bool replace_bindings, const StationRowBinding *bindings, size_t count,
+    const uint8_t *text, size_t len, StationRowChanges *changes);
+void polar_station_workspace_batch_free(StationRowBatch *batch);
+char *polar_station_plan_pane_placement(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_manager_view(const uint8_t *bytes, size_t len);
 char *polar_station_workspace_transfer(const uint8_t *bytes, size_t len);
 void polar_station_desktop_string_free(char *value);

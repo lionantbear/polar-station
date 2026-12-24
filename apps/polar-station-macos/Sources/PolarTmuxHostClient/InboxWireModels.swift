@@ -42,19 +42,19 @@ public struct InboxPageV1: Codable, Equatable, Sendable {
 }
 public enum InboxCommandV1: Encodable, Equatable, Sendable {
     case observeAttention(origin: TerminalOriginHandleV1)
-    case getPage(before: UInt64?, limit: UInt16)
+    case getMessage(messageID: InboxMessageIDV1)
     case reply(messageID: InboxMessageIDV1, expectedRevision: UInt64, reply: String)
     case regenerate(messageID: InboxMessageIDV1, expectedRevision: UInt64)
     case editDraft(messageID: InboxMessageIDV1, expectedRevision: UInt64, draft: String)
     case approve(messageID: InboxMessageIDV1, expectedRevision: UInt64, deliveryMode: TerminalDeliveryModeV1, approvalNonce: String)
     case recordDelivery(messageID: InboxMessageIDV1, expectedRevision: UInt64, state: DeliveryReceiptStateV1)
     case acknowledge(messageID: InboxMessageIDV1, expectedRevision: UInt64)
-    enum CodingKeys: String, CodingKey { case kind, origin, messageID = "message_id", expectedRevision = "expected_revision", before = "before_created_at_ms", limit, reply, draft, deliveryMode = "delivery_mode", approvalNonce = "approval_nonce", state }
+    enum CodingKeys: String, CodingKey { case kind, origin, messageID = "message_id", expectedRevision = "expected_revision", reply, draft, deliveryMode = "delivery_mode", approvalNonce = "approval_nonce", state }
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case .observeAttention(let origin): try c.encode("observe_attention", forKey: .kind); try c.encode(origin, forKey: .origin)
-        case .getPage(let before, let limit): try c.encode("get_page", forKey: .kind); try c.encodeIfPresent(before, forKey: .before); try c.encode(limit, forKey: .limit)
+        case .getMessage(let id): try c.encode("get_message", forKey: .kind); try c.encode(id, forKey: .messageID)
         case .reply(let id, let revision, let reply): try c.encode("reply", forKey: .kind); try c.encode(id, forKey: .messageID); try c.encode(revision, forKey: .expectedRevision); try c.encode(reply, forKey: .reply)
         case .regenerate(let id, let revision): try c.encode("regenerate", forKey: .kind); try c.encode(id, forKey: .messageID); try c.encode(revision, forKey: .expectedRevision)
         case .editDraft(let id, let revision, let draft): try c.encode("edit_draft", forKey: .kind); try c.encode(id, forKey: .messageID); try c.encode(revision, forKey: .expectedRevision); try c.encode(draft, forKey: .draft)

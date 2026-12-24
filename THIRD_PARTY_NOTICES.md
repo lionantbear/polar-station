@@ -3,14 +3,14 @@
 ## Ghostty
 
 - Repository: https://github.com/ghostty-org/ghostty.git
-- Tag: v1.3.1
-- Revision: 332b2aefc6e72d363aa93ab6ecfc86eeeeb5ed28
+- Tag: v1.4.0
+- Revision: 83fb95624b0439ee660c2679b43b38c8b63769cd
 - Ghostty is MIT-licensed; its official full LICENSE must accompany
   the fetched upstream source and redistributed binaries.
 
 ## Other reviewed source-level license claims
 
-- **ghostty-macos-and-linux**: `MIT`; pinned/input version: `v1.3.1 / 332b2aefc6e72d363aa93ab6ecfc86eeeeb5ed28`.
+- **ghostty-macos-and-linux**: `MIT`; pinned/input version: `v1.4.0 / 83fb95624b0439ee660c2679b43b38c8b63769cd`.
   Official evidence: https://github.com/ghostty-org/ghostty/blob/main/LICENSE
   License text in this source tree: licenses/pinned/ghostty/LICENSE.
   Additional conditions: Exact pinned LICENSE fetched and hashed; recursively linked dependencies and binary notices remain to verify.
@@ -49,7 +49,7 @@
   Source/evidence: https://codeberg.org/Lonami/grammers; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.
 - `https://github.com/helix-editor/nucleo.git@4253de9faabb4e5c6d81d946a5e35a90f87347ee`: MPL-2.0.
   Source/evidence: https://github.com/helix-editor/nucleo/blob/master/LICENSE; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.
-- `https://github.com/leoricshcn/codex.git@7eea594e1264e37e08f029633f2f476f03fbda6c`: Upstream Codex Apache-2.0; fork's pinned source to verify.
+- `https://github.com/openai/codex.git@def35dcf1e9d26e96d542cbe87d9db15d088cb6b`: Codex (Apache-2.0), modified by the runtime patches in `patches/codex`.
   Source/evidence: https://github.com/openai/codex; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.
 - `https://github.com/microsoft/mxc@6cd3d58f05d3447e67109cfb75e042803b843ca4`: MIT.
   Source/evidence: https://github.com/microsoft/mxc; exact commit license: exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify.

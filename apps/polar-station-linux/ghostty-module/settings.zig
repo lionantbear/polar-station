@@ -1,5 +1,58 @@
 //! Settings v1 codec for the thin GTK adapter. Rust owns validation and persistence.
 const std = @import("std");
+const c = @import("polar_station_c");
+
+pub const TmuxStatusView = struct {
+    fields: []const struct { id: []const u8, label: []const u8, selected: bool },
+    preview: []const u8,
+};
+
+pub fn tmuxStatusView(allocator: std.mem.Allocator, fields: []const []const u8, facts: ?std.json.Value, purpose: ?[]const u8) !std.json.Parsed(TmuxStatusView) {
+    const input = try std.json.Stringify.valueAlloc(allocator, .{ .fields = fields, .facts = facts, .purpose = purpose }, .{});
+    defer allocator.free(input);
+    const output = c.polar_station_tmux_status_bar_view(input.ptr, input.len);
+    if (output == null) return error.InvalidTmuxStatusFields;
+    defer c.polar_station_desktop_string_free(output);
+    return std.json.parseFromSlice(TmuxStatusView, allocator, std.mem.span(output), .{ .allocate = .alloc_always });
+}
+
+pub const WorkspaceSessionBinding = struct {
+    execution_target: []const u8,
+    tmux_session_id: []const u8,
+    source: ?@import("portable_content.zig").Source,
+};
+
+pub const TmuxPreviewTarget = struct {
+    binding: WorkspaceSessionBinding,
+    workspace_name: []const u8,
+};
+
+pub const TmuxPurposeEdit = struct {
+    pane: WorkspaceSessionBinding,
+    text: []const u8,
+};
+
+pub const tmux_preview_prefix = "tmux-preview-";
+pub const TmuxPreviewReply = struct {
+    response: struct {
+        request_id: []const u8,
+        result: struct { tmux_status_facts: ?std.json.Value = null },
+    },
+};
+
+pub fn encodeTmuxPreview(allocator: std.mem.Allocator, request_id: []const u8, target: TmuxPreviewTarget) ![]u8 {
+    return encodeRead(allocator, request_id, .{ .kind = "get_projection", .tmux_preview = target.binding, .workspace_name = target.workspace_name });
+}
+
+pub fn encodeUpdateTmuxStatusBar(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, fields: []const []const u8, sessions: []const WorkspaceSessionBinding, workspace_name: []const u8, purpose: ?TmuxPurposeEdit) ![]u8 {
+    return encodeMutation(allocator, request_id, revision, .{
+        .kind = "update_tmux_status_bar",
+        .value = fields,
+        .workspace_sessions = sessions,
+        .workspace_name = workspace_name,
+        .tmux_purpose = purpose,
+    });
+}
 
 pub const ChatCache = struct { message_mib: u32 = 512, presentation_mib: u32 = 32 };
 pub const Theme = struct { mode: []const u8 = "system", preset: []const u8 = "catppuccin_mocha", terminal_theme: ?[]const u8 = null };
@@ -37,22 +90,26 @@ pub const Projection = struct {
     attention: Attention,
     monitoring: Monitoring = .{},
     session_summary: SessionSummary,
+    tmux_status_bar: ?[]const []const u8 = null,
+    tmux_status_warning: ?[]const u8 = null,
 };
 const ErrorBody = struct { code: []const u8, message: []const u8, retryable: bool };
 pub const CodexNotifyStatus = enum { missing, configured, conflict, invalid, unsafe, unsupported };
-const Result = struct { kind: []const u8, theme_projection: ?ThemeProjection = null, projection: ?Projection = null, summary: ?[]const u8 = null, execution_target_id: ?[]const u8 = null, status: ?CodexNotifyStatus = null, @"error": ?ErrorBody = null };
+const Result = struct { kind: []const u8, tmux_status_bar: ?[]const []const u8 = null, tmux_status_warning: ?[]const u8 = null, theme_projection: ?ThemeProjection = null, projection: ?Projection = null, summary: ?[]const u8 = null, execution_target_id: ?[]const u8 = null, status: ?CodexNotifyStatus = null, @"error": ?ErrorBody = null };
 const Response = struct { protocol_version: u32, api: []const u8, request_id: []const u8, revision: u64, result: Result };
 const Frame = struct { type: []const u8, response: Response };
 
 pub const Model = struct {
     allocator: std.mem.Allocator,
     current: ?std.json.Parsed(Frame) = null,
+    provider_result: ?[]u8 = null,
     codex_notify_status: ?CodexNotifyStatus = null,
     pub fn init(allocator: std.mem.Allocator) Model {
         return .{ .allocator = allocator };
     }
     pub fn deinit(self: *Model) void {
         if (self.current) |*value| value.deinit();
+        if (self.provider_result) |value| self.allocator.free(value);
         self.* = undefined;
     }
     pub fn projection(self: *const Model) ?*const Projection {
@@ -68,8 +125,19 @@ pub const Model = struct {
         if (!std.mem.eql(u8, parsed.value.type, "application_response") or
             !std.mem.eql(u8, parsed.value.response.api, "settings_v1") or parsed.value.response.protocol_version != 1)
             return error.InvalidSettingsResponse;
+        const result = parsed.value.response.result;
+        const feedback = if (std.mem.eql(u8,result.kind,"provider_tested")) result.summary else if (result.@"error") |failure|
+            if (std.mem.eql(u8,failure.code,"provider_test_failed")) failure.message else null
+        else null;
+        if (feedback) |message| {
+            const owned = try self.allocator.dupe(u8,message);
+            if (self.provider_result) |old| self.allocator.free(old);
+            self.provider_result = owned;
+        }
         if (parsed.value.response.result.projection) |*projected| {
             projected.theme_projection = parsed.value.response.result.theme_projection;
+            projected.tmux_status_bar = parsed.value.response.result.tmux_status_bar;
+            projected.tmux_status_warning = parsed.value.response.result.tmux_status_warning;
             if(self.projection()) |current| if(projected.revision<current.revision) {parsed.deinit();return;};
             if (self.current) |*value| value.deinit();
             self.current = parsed;
@@ -85,6 +153,10 @@ pub const Model = struct {
 pub fn encodeGetProjection(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
     return encodeRead(allocator, request_id, .{ .kind = "get_projection" });
 }
+pub fn encodeAppearancePatch(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, field: []const u8, value: anytype) ![]u8 {
+    return encodeMutation(allocator, request_id, revision, .{ .kind = "patch_appearance", .patch = .{ .field = field, .value = value } });
+}
+
 pub fn encodeUpdateAppearance(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, value: Appearance) ![]u8 {
     return encodeMutation(allocator, request_id, revision, .{ .kind = "update_appearance", .value = value });
 }
@@ -103,10 +175,7 @@ pub fn encodeTestSessionSummary(allocator: std.mem.Allocator, request_id: []cons
 pub fn encodeGetCodexNotifyStatus(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
     return encodeRead(allocator, request_id, .{ .kind = "get_codex_notify_status", .execution_target_id = "local" });
 }
-pub fn encodeConfigureCodexNotify(allocator: std.mem.Allocator, request_id: []const u8) ![]u8 {
-    return encodeRead(allocator, request_id, .{ .kind = "configure_codex_notify", .execution_target_id = "local" });
-}
-fn encodeRead(allocator: std.mem.Allocator, request_id: []const u8, command: anytype) ![]u8 {
+pub fn encodeRead(allocator: std.mem.Allocator, request_id: []const u8, command: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{ .type = "application_request", .request = .{
         .protocol_version = 1,
         .api = "settings_v1",
@@ -115,7 +184,7 @@ fn encodeRead(allocator: std.mem.Allocator, request_id: []const u8, command: any
         .command = command,
     } }, .{ .whitespace = .minified });
 }
-fn encodeMutation(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, command: anytype) ![]u8 {
+pub fn encodeMutation(allocator: std.mem.Allocator, request_id: []const u8, revision: u64, command: anytype) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{ .type = "application_request", .request = .{
         .protocol_version = 1,
         .api = "settings_v1",

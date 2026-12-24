@@ -17,7 +17,7 @@ pub const Lifecycle = enum {
 
 pub const AttentionState = enum { idle, unknown, working, review_ready, needs_attention, approval_required, decision_required, permission_required, failed };
 pub const SummaryFreshness = enum { analyzing, fresh, stale, unavailable };
-pub const AttentionSource = enum { unspecified, tmux_activity, tmux_bell, pane_title, agent_hook, ai_classification };
+pub const AttentionSource = enum { unspecified, tmux_activity, tmux_bell, pane_title, agent_hook, ai_classification, program_status };
 pub const AttentionConfidence = enum { direct, inferred };
 pub const MonitorHealth = enum { connected, degraded, disconnected };
 pub const Attention = struct {
@@ -42,6 +42,7 @@ const SessionWire = struct {
     key: KeyWire,
     display_name: []const u8,
     lifecycle: Lifecycle,
+    close_codex_panes: bool = false,
     revision: u64,
     attention: ?Attention = null,
 };
@@ -81,6 +82,7 @@ const Entry = struct {
     tmux_session_id: []u8,
     display_name: []u8,
     lifecycle: Lifecycle,
+    close_codex_panes: bool = false,
     revision: u64,
     attention: ?Attention,
 };
@@ -122,6 +124,14 @@ pub const Cache = struct {
         var key_buffer: [1024]u8 = undefined;
         const key = cacheKey(&key_buffer, execution_target, tmux_session_id) catch return null;
         return if (self.entries.get(key)) |entry| entry.attention else null;
+    }
+
+    pub fn shouldCloseCodexPane(self: *const Cache, target: []const u8, id: []const u8) bool {
+        if (!std.mem.startsWith(u8, id, "station-session-")) return false;
+        var buffer: [1024]u8 = undefined;
+        const key = cacheKey(&buffer, target, id) catch return false;
+        const entry = self.entries.get(key) orelse return false;
+        return entry.close_codex_panes and (entry.lifecycle == .ended or entry.lifecycle == .unavailable);
     }
 
     pub fn lifecycle(
@@ -185,6 +195,11 @@ pub const Cache = struct {
     /// Returns without mutation for a duplicate delta. A gap or Host epoch
     /// change is explicit so the caller can request one replacement snapshot.
     pub fn applyEvent(self: *Cache, json: []const u8) !void {
+        _ = try self.applyFeedChange(json);
+    }
+
+    /// Only transitions into or out of notification sources need Inbox origins.
+    pub fn applyFeedChange(self: *Cache, json: []const u8) !bool {
         var parsed = try std.json.parseFromSlice(
             EventFrame,
             self.allocator,
@@ -202,7 +217,7 @@ pub const Cache = struct {
         {
             return error.FeedGap;
         }
-        if (frame.event.revision <= self.revision) return;
+        if (frame.event.revision <= self.revision) return false;
         if (frame.event.revision != self.revision + 1 or
             frame.event.changes.len == 0)
         {
@@ -237,14 +252,23 @@ pub const Cache = struct {
             } else return error.InvalidFrame;
         }
 
+        var observe = false;
         for (frame.event.changes) |change| {
+            const key = try changeKey(change);
+            if (self.attention(key.execution_target, key.tmux_session_id)) |prior| {
+                if (prior.primary_source != .program_status) observe = true;
+            }
             if (std.mem.eql(u8, change.type, "upsert")) {
+                if (change.session.?.attention) |next| {
+                    if (next.primary_source != .program_status) observe = true;
+                }
                 try self.put(change.session.?);
             } else {
                 try self.remove(change.key.?);
             }
         }
         self.revision = frame.event.revision;
+        return observe;
     }
 
     pub fn encodeSubscription(
@@ -280,6 +304,7 @@ pub const Cache = struct {
             self.allocator.free(existing.display_name);
             existing.display_name = display_name;
             existing.lifecycle = session.lifecycle;
+            existing.close_codex_panes = session.close_codex_panes;
             existing.revision = session.revision;
             freeAttention(self.allocator, existing.attention);
             existing.attention = try cloneAttention(self.allocator, session.attention);
@@ -304,6 +329,7 @@ pub const Cache = struct {
             .tmux_session_id = tmux_session_id,
             .display_name = display_name,
             .lifecycle = session.lifecycle,
+            .close_codex_panes = session.close_codex_panes,
             .revision = session.revision,
             .attention = try cloneAttention(self.allocator, session.attention),
         });
@@ -404,6 +430,10 @@ fn cacheKey(
         .{ execution_target, tmux_session_id },
     );
 }
+
+
+
+
 
 
 

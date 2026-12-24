@@ -9,6 +9,8 @@ default = []
 runtime = ["dep:polar-voice", "dep:tokio", "dep:tracing"]
 
 [dependencies]
+polar-voice-profile.workspace = true
+polar-voice-codec.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 serde.workspace = true

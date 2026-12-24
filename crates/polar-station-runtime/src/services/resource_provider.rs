@@ -264,7 +264,7 @@ impl FileMappingOwnershipReceiptV1 {
 }
 
 enum ResourceReceipt {
-    Port(PortReceipt),
+    Port(Box<PortReceipt>),
     Android(Box<AndroidReceipt>),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     File(Box<FileReceipt>),
@@ -364,13 +364,18 @@ impl SystemResourceProvider {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     async fn verify_source_directory(&self, spec: &FileMappingSpec, lease: &SshConnectionLease) -> Result<(), ResourceProviderError> {
-        let transport = polar_tmux_core::TmuxTarget::from(lease.endpoint());
-        super::target_directory::read(&transport, &spec.execution_target_id, Some(&spec.remote_path), false)
+        self.ssh_connections.open_sftp_directory(lease, &spec.remote_path)
             .await.map_err(|_| ResourceProviderError::new(
                 "resource_source_directory_unavailable",
                 "The configured source directory is unavailable on the selected machine. Check the machine and remote path.",
             ))?;
         self.ssh_connections.validate(lease).await.map_err(|_| ResourceProviderError::ssh())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn mount_sftp_command(&self, executable: &Path, lease: &SshConnectionLease) -> Result<String, ResourceProviderError> {
+        self.ssh_connections.prepare_mount_command(lease, executable).await
+            .map_err(|_| ResourceProviderError::ssh())
     }
 
     pub async fn update(
@@ -606,10 +611,10 @@ impl SystemResourceProvider {
         let rules = expand_forward_rules(&spec);
         self.receipts.insert(
             spec.id,
-            ResourceReceipt::Port(PortReceipt {
+            ResourceReceipt::Port(Box::new(PortReceipt {
                 lease: lease.clone(),
                 rules: Vec::new(),
-            }),
+            })),
         );
         for rule in &rules {
             if let Err(error) = self
@@ -729,12 +734,7 @@ impl SystemResourceProvider {
         let port = reserve_loopback_port().await?;
         let current_exe = env::current_exe().map_err(|_| ResourceProviderError::start())?;
         let sftp_executable = prepare_sftp_executable(&resource_dir, &current_exe)?;
-        let sftp_command = format!(
-            "{} sftp-channel --target-id {} --generation {}",
-            sftp_executable.display(),
-            lease.target_id(),
-            lease.generation()
-        );
+        let sftp_command = self.mount_sftp_command(&sftp_executable, &lease).await?;
         use rand_core::RngCore;
         let password = format!("{:016x}{:016x}", rand_core::OsRng.next_u64(), rand_core::OsRng.next_u64());
         let mut control = RcloneControlReceipt { version:"v1.74.4".into(), socket:control_socket.to_string_lossy().into_owned(), password,
@@ -785,21 +785,20 @@ impl SystemResourceProvider {
         if started.get("addr").and_then(serde_json::Value::as_str) != Some(format!("127.0.0.1:{port}").as_str()) { return Err(ResourceProviderError::start()); }
         ownership.rclone_control = Some(control.clone());
         write_ownership_receipt(&ownership_receipt_path, &ownership)?;
-        if let Err(error) = observe_listener_and_child(
+        // A listening server may already be handling a write despite an
+        // ambiguous probe. Keep its private receipt and cache intact.
+        observe_listener_and_child(
             SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
             &mut child,
         )
-        .await
-        {
-            // A listening server may already be handling a write despite an
-            // ambiguous probe. Keep its private receipt and cache intact.
-            return Err(error);
-        }
+        .await?;
         let volume = format!("polar-{}", &spec.id.to_string()[..8]);
         let output = run_command_output(
             &mount_webdav,
             [
                 OsString::from("-S"),
+                OsString::from("-o"),
+                OsString::from("nobrowse"),
                 OsString::from("-v"),
                 volume.into(),
                 url.into(),
@@ -807,10 +806,27 @@ impl SystemResourceProvider {
             ],
         )
         .await?;
-        if !output.status.success() || !is_mounted(&mount_path).await? {
+        if !output.status.success() {
             // The mount command can have succeeded despite an ambiguous
             // result. Retain the provider and receipt for a later safe check.
             return Err(ResourceProviderError::start());
+        }
+        if let Err(error) = disable_spotlight_search(&mount_path, &ownership).await {
+            if let Err(cleanup) = recover_owned_file_mapping(&spec, &resource_dir).await {
+                tracing::warn!(
+                    target: "polar_station_operation",
+                    resource_id = %spec.id,
+                    check_error = error.code,
+                    cleanup_error = cleanup.code,
+                    "Spotlight verification failed and owned mount cleanup was blocked"
+                );
+                return Err(ResourceProviderError::new(
+                    "resource_spotlight_cleanup_blocked",
+                    "Spotlight search could not be disabled and the mapping could not be safely unmounted. Close apps using this volume, then retry.",
+                ));
+            }
+            let _ = child.wait().await;
+            return Err(error);
         }
         Ok(ResourceReceipt::File(Box::new(FileReceipt {
             lease,
@@ -844,13 +860,8 @@ impl SystemResourceProvider {
         }
         let current_exe = env::current_exe().map_err(|_| ResourceProviderError::start())?;
         let sftp_executable = prepare_sftp_executable(&resource_dir, &current_exe)?;
-        let arguments = linux_sshfs_arguments(
-            &sftp_executable,
-            lease.target_id(),
-            lease.generation(),
-            &spec.remote_path,
-            &mount_path,
-        );
+        let sftp_command = self.mount_sftp_command(&sftp_executable, &lease).await?;
+        let arguments = linux_sshfs_arguments(&sftp_command, &spec.remote_path, &mount_path);
         let mut command = Command::new(&sshfs);
         command
             .args(arguments)
@@ -1027,12 +1038,12 @@ impl SystemResourceProvider {
             tracing::info!(target:"polar_station_operation", component="Resources", event="resource_cleanup_already_gone");
             return Ok(());
         }
-        let output = run_command_output(
-            Path::new("/usr/bin/ssh"),
-            lease.forward_control_args(operation == ForwardOperation::Cancel, &rule.argument()),
-        )
-        .await;
-        if output.as_ref().is_ok_and(|out| out.status.success()) {
+        let endpoints = polar_ssh::SshLocalForward {
+            bind: polar_ssh::SshForwardAddress::Tcp { host: rule.bind_address.clone(), port: rule.local_port },
+            target: polar_ssh::SshForwardAddress::Tcp { host: rule.remote_host.clone(), port: rule.remote_port },
+        };
+        let output = lease.change_local_forward(operation == ForwardOperation::Cancel, &endpoints).await;
+        if output.is_ok() {
             return Ok(());
         }
         if operation == ForwardOperation::Cancel {
@@ -1043,7 +1054,7 @@ impl SystemResourceProvider {
                 return Ok(());
             }
         }
-        Err(output.err().unwrap_or_else(ResourceProviderError::start))
+        Err(ResourceProviderError::start())
     }
 
     async fn refresh_processes(&mut self) {
@@ -1179,9 +1190,76 @@ fn running_message(receipt: &ResourceReceipt) -> &'static str {
             "ADB forwarding and scrcpy are running."
         }
         ResourceReceipt::Android(_) => "ADB forwarding is running. The mirror can be reopened.",
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        ResourceReceipt::File(_) => "Remote files are mounted. Spotlight search is off.",
+        #[cfg(target_os = "linux")]
         ResourceReceipt::File(_) => "Remote files are mounted.",
     }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn spotlight_search_disabled(output: &[u8], mount_path: &Path) -> bool {
+    let output = String::from_utf8_lossy(output);
+    let mut lines = output.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(reported) = lines.next().and_then(|line| line.strip_suffix(':')) else {
+        return false;
+    };
+    let reported = Path::new(reported);
+    let same_mount = reported == mount_path
+        || reported
+            .strip_prefix("/System/Volumes/Data")
+            .is_ok_and(|relative| mount_path.strip_prefix("/").ok() == Some(relative));
+    same_mount && lines.next() == Some("Indexing and searching disabled.")
+}
+
+#[cfg(target_os = "macos")]
+async fn disable_spotlight_search(
+    mount_path: &Path,
+    ownership: &FileMappingOwnershipReceiptV1,
+) -> Result<(), ResourceProviderError> {
+    if !verified_owned_mount(mount_path, ownership).await? {
+        return Err(ResourceProviderError::ownership());
+    }
+    let failed = || {
+        ResourceProviderError::new(
+            "resource_spotlight_unverified",
+            "macOS did not confirm Spotlight search is off for this volume. Retry this File Mapping.",
+        )
+    };
+    // Pin the mounted directory while mdutil resolves the path. Normal unmount
+    // cannot turn the target into an ordinary folder halfway through the check.
+    let observed_path =
+        mount_observation_path(mount_path)?.ok_or_else(ResourceProviderError::ownership)?;
+    let _directory = tokio::time::timeout(COMMAND_TIMEOUT, tokio::fs::File::open(&observed_path))
+        .await
+        .map_err(|_| failed())?
+        .map_err(|_| failed())?;
+    if !verified_owned_mount(mount_path, ownership).await? {
+        return Err(ResourceProviderError::ownership());
+    }
+    let path = observed_path.as_os_str();
+    // macOS may report an unsuccessful change while the new volume is still
+    // registering. Only the subsequent per-volume state decides readiness.
+    let _ = run_command_output("/usr/bin/mdutil", [OsStr::new("-d"), path]).await;
+    if !verified_owned_mount(mount_path, ownership).await? {
+        return Err(ResourceProviderError::ownership());
+    }
+    tokio::time::timeout(COMMAND_TIMEOUT, async {
+        loop {
+            let status = run_command_output("/usr/bin/mdutil", [OsStr::new("-s"), path]).await?;
+            if status.status.success() && spotlight_search_disabled(&status.stdout, &observed_path) {
+                return Ok::<_, ResourceProviderError>(());
+            }
+            tokio::time::sleep(PROVIDER_START_POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| failed())?
+    .map_err(|_| failed())?;
+    if !verified_owned_mount(mount_path, ownership).await? {
+        return Err(ResourceProviderError::ownership());
+    }
+    Ok(())
 }
 
 fn failure_runtime_state(error: &ResourceProviderError) -> ResourceRuntimeState {
@@ -1883,19 +1961,7 @@ async fn unmount_file_mapping(path: &Path) -> Result<(), ResourceProviderError> 
 }
 
 #[cfg(target_os = "linux")]
-fn linux_sshfs_arguments(
-    current_exe: &Path,
-    target_id: &str,
-    generation: u64,
-    remote_path: &str,
-    mount_path: &Path,
-) -> Vec<OsString> {
-    let ssh_command = format!(
-        "{} sftp-channel --target-id {} --generation {}",
-        current_exe.display(),
-        target_id,
-        generation
-    );
+fn linux_sshfs_arguments(ssh_command: &str, remote_path: &str, mount_path: &Path) -> Vec<OsString> {
     vec![
         format!("polar-resource:{remote_path}").into(),
         mount_path.as_os_str().to_owned(),

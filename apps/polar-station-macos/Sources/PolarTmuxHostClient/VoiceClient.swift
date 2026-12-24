@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import CPolarStationDesktopClient
 
 /// Local Host transport only; recording and inference live in the Rust service.
@@ -17,5 +18,33 @@ public final class VoiceClient: @unchecked Sendable {
                 return Data(bytes: reply, count: strlen(reply))
             }
         }.value
+    }
+}
+
+// Both settings surfaces observe the same Host account snapshot.
+@MainActor public final class VoiceAccountObservation: ObservableObject {
+    public static let shared = VoiceAccountObservation()
+    @Published public private(set) var snapshot: [String: Any] = [:]
+    @Published public private(set) var checking = false
+    @Published public private(set) var failure: String?
+    private var revision = 0
+    private let client = VoiceClient()
+
+    public func read(recheck: Bool = false) async {
+        guard !checking else { return }
+        revision += 1
+        let requestRevision = revision
+        if recheck { checking = true }
+        defer { if recheck { checking = false } }
+        let request = recheck ? #"{"op":"voice_refresh"}"# : #"{"op":"voice_status"}"#
+        let data = await client.request(Data(request.utf8))
+        guard revision == requestRevision else { return }
+        let reply = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if reply?["ok"] as? Bool == true, let payload = reply?["payload"] as? [String: Any] {
+            snapshot = payload
+            if recheck { failure = nil }
+        } else {
+            failure = reply?["error"] as? String ?? "Could not read the account status."
+        }
     }
 }

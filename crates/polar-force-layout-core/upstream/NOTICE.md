@@ -1,12 +1,10 @@
 # Force layout source provenance and adaptation boundary
 
-This directory is a **development-only oracle**, not a JavaScript runtime shipped
-inside the Godot application. `PROVENANCE.json` records the upstream commit and Git
-blob identity of every vendored source. The sole byte normalization is a final LF
-added to `d3-octree/src/index.js` by patch transport; its original source lacks
-that LF. `oracle.mjs` reconstructs and verifies that exact original byte sequence
-and verifies all other files verbatim before comparing the native executable
-against the upstream functions. No upstream algorithm statements are modified.
+The native Rust regression uses the committed cases in `golden.json`.
+`PROVENANCE.json` records the exact upstream commits and source blob identities
+used to generate those cases. The archived JavaScript oracle handled the single
+final-line-ending difference in `d3-octree/src/index.js` when verifying the
+source bytes.
 
 ## Source-derived native code
 
@@ -18,8 +16,7 @@ against the upstream functions. No upstream algorithm statements are modified.
   `add.js`, `cover.js`, `visit.js`, `visitAfter.js` provide the insertion,
   coincident-point ordering, bounds and traversal behavior adapted by native
   `src/octree.rs`. Copyright (c) 2017 Vasco Asturiano, MIT; full license retained in
-  `d3-octree/LICENSE`. The other vendored octree files complete the unchanged JS
-  reference module, but are not independently reimplemented in native code.
+  `d3-octree/LICENSE`. The remaining upstream octree files were part of the original reference module.
 
 The Rust implementation is an **adaptation**, not unchanged reuse. It preserves
 the numerical update order and supports the 3D subset. Deliberate differences:
@@ -42,10 +39,3 @@ at https://github.com/godot-rust/gdext/tree/v0.4.5 . Their licenses and Cargo.lo
 are shipped with the source package; they have not been relicensed as MIT. The
 core uses serde / serde_json (MIT OR Apache-2.0). No upstream Rust dependency is
 modified here. Generated Linux binaries are built from the accompanying sources.
-
-## Test-only dependencies
-
-`package-lock.json` locks d3-dispatch, d3-timer, d3-quadtree and d3-binarytree needed
-to load the unchanged upstream reference. They are not used by the product.
-Do not run lifecycle scripts when installing the oracle (`npm ci --ignore-scripts`).
-

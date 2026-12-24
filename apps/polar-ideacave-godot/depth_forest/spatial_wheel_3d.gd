@@ -4,7 +4,6 @@ var forest
 var detail_sheet
 var per_source_views: Dictionary={}
 var _selection_initialized:=false
-var capture_stage:=""
 var _forest_built:=false
 var _placing_camera:=false
 var overview_button: Button
@@ -21,24 +20,29 @@ var touch_start_pan:=Vector2.ZERO
 var touch_start_zoom:=1.0
 const TOUCH_DEPTH_UNITS:=18.0
 
+static var _spatial_font: FontFile
+
+static func prepare_font() -> FontFile:
+	if OS.get_name() != "macOS" or _spatial_font != null: return _spatial_font
+	# The reserved system fallback cannot be loaded by FreeType on macOS 26.
+	var font := FontFile.new()
+	font.allow_system_fallback = false
+	if font.load_dynamic_font("/System/Library/Fonts/STHeiti Medium.ttc") == OK and font.has_char("树".unicode_at(0)):
+		_spatial_font = font
+	else:
+		push_error("Cannot load the installed CJK font; tree titles would be incomplete")
+	return _spatial_font
+
 func _ready() -> void:
 	# The approved Retina experiment used 232 backing pixels (116 points).
 	# Keep that reading footprint at every display scale, not only on Mac.
 	wheel_width=116.0
 	min_wheel_width=116.0
 	touch_quiet=preload("res://addons/polar_graphics/deadline.gd").new(_finish_touch_depth,.18)
-	if OS.get_name()=="macOS":
-		# macOS 26's reserved PingFangUI system fallback is not loadable by
-		# this Godot/FreeType build. Load the installed CJK face directly,
-		# before both title measurement and Label3D construction.
-		var cjk:=FontFile.new()
-		cjk.allow_system_fallback=false
-		var loaded:=cjk.load_dynamic_font("/System/Library/Fonts/STHeiti Medium.ttc")
-		if loaded==OK and cjk.has_char("树".unicode_at(0)):
-			ThemeDB.fallback_font=cjk
-			theme=Theme.new();theme.default_font=cjk
-			print("SPATIAL_FONT direct Heiti CJK glyphs verified")
-		else:push_error("Cannot load the installed CJK font; tree titles would be incomplete")
+	var spatial_font := prepare_font()
+	if spatial_font != null:
+		if ThemeDB.fallback_font != spatial_font: ThemeDB.fallback_font = spatial_font
+		theme=Theme.new();theme.default_font=spatial_font
 	super._ready()
 
 func _build_chrome() -> void:
@@ -82,7 +86,7 @@ func _build_chrome() -> void:
 			style.content_margin_top=7;style.content_margin_bottom=7
 			button.add_theme_stylebox_override(state,style)
 	related.position.x=580
-	detail_sheet=load("res://depth_forest/spatial_node_detail.gd").new();forest.world.add_child(detail_sheet);detail_sheet.setup(self)
+	detail_sheet=preload("res://depth_forest/spatial_node_detail.gd").new();forest.world.add_child(detail_sheet);detail_sheet.setup(self)
 
 func _settle_source_transition() -> void:
 	if touch_previewing or (transition and transition.is_valid() and transition.is_running()):
@@ -101,7 +105,7 @@ func _open_relationships() -> void:
 	# rectangles to the native diagnostic driver. The GUI itself is unchanged.
 	await get_tree().process_frame
 	await get_tree().process_frame
-	_trace_state()
+	_publish_browser_state()
 
 func _toggle_overview() -> void:
 	_settle_source_transition()
@@ -110,7 +114,7 @@ func _toggle_overview() -> void:
 	_mode_control_pan=tree_pan;_mode_control_zoom=tree_zoom
 	overview_button.text="Reading view" if forest.overview_mode else "Forest overview"
 	_sync_source_controls()
-	_trace_state()
+	_publish_browser_state()
 
 func _sync_source_controls() -> void:
 	wheel_marks.queue_redraw()
@@ -159,7 +163,7 @@ func _place_sources() -> void:
 		plaques[i].visible=forest.source_plaques[str(sources[i].id)].visible
 	width_grip.position=Vector2(wheel_width+51,90);width_grip.size=Vector2(8,size.y-145)
 	if wheel_marks:wheel_marks.queue_redraw()
-	_trace_state()
+	_publish_browser_state()
 
 func select_source(index: int, animate: bool=true, requested_depth: float=NAN, duration: float=.62, preserve_selection:bool=false, refresh_selection:bool=true) -> void:
 	if sources.is_empty():return
@@ -190,7 +194,7 @@ func select_source(index: int, animate: bool=true, requested_depth: float=NAN, d
 			forest.selector_depth=wheel_value
 			tree_pan=start_pan.lerp(goal_pan,value);tree_zoom=lerpf(start_zoom,goal_zoom,value)
 			_place_sources(),0.0,1.0,duration)
-		transition.finished.connect(_trace_state)
+		transition.finished.connect(_publish_browser_state)
 	else:wheel_value=goal_depth;forest.selector_depth=goal_depth;tree_pan=goal_pan;tree_zoom=goal_zoom
 	if refresh_selection:_rebuild_tree()
 	_place_sources()
@@ -215,9 +219,9 @@ func _refresh_selection() -> void:
 	if forest==null or not _forest_built:return
 	forest.set_selection(navigation.selected_id)
 	var root:=str(sources[active_index].id)
-	context_label.text="%s   ·   %d nodes   ·   %d direct relationships" % [str(sources[active_index].title),forest.cached_source_layouts[root].ids.size(),forest.selected_edges.size()]
+	context_label.text="%s   ·   %d nodes   ·   %d direct relationships" % [str(sources[active_index].title),forest.source_node_ids[root].size(),forest.selected_edges.size()]
 	if detail_sheet and detail_sheet.active:detail_sheet.present(navigation.selected_id)
-	_trace_state()
+	_publish_browser_state()
 
 func _place_tree() -> void:
 	if forest==null or not _forest_built:return
@@ -237,7 +241,7 @@ func _place_tree() -> void:
 		var rectangle: Rect2=forest.source_rect(i)
 		plaques[i].position=rectangle.position;plaques[i].size=rectangle.size
 		plaques[i].visible=forest.source_plaques[str(sources[i].id)].visible
-	_trace_state()
+	_publish_browser_state()
 
 func _resize() -> void:
 	if forest==null or forest.camera==null or not forest.camera.is_inside_tree():return
@@ -250,7 +254,7 @@ func _resize() -> void:
 	if preserve_relation:forest.focus_related()
 	elif preserve_overview:forest.focus_overview()
 	if preserve_overview:
-		_mode_control_pan=tree_pan;_mode_control_zoom=tree_zoom;_sync_source_controls();_trace_state()
+		_mode_control_pan=tree_pan;_mode_control_zoom=tree_zoom;_sync_source_controls();_publish_browser_state()
 
 func _select_node(key: String) -> void:
 	if not forest.points.has(key):return
@@ -284,7 +288,7 @@ func _locate_endpoint(id: String) -> void:
 		forest.fit_keys([id],false);forest.orbit_distance=19.0/(2.0*tan(deg_to_rad(43.0)*.5));forest._update_camera()
 		forest.focus_callout.text="Unloaded reference · "+str(forest.record_for(id).uuid)
 		forest.focus_callout.position=Vector2(size.x*.5-250,size.y*.5+60);forest.focus_callout.size=Vector2(500,36);forest.focus_callout.add_theme_font_size_override("font_size",15);forest.focus_callout.show()
-		forest._place_wheel();_sync_source_controls();_trace_state();return
+		forest._place_wheel();_sync_source_controls();_publish_browser_state();return
 	var root_id: String=forest.source_by_node.get(id,"")
 	for i in sources.size():
 		if str(sources[i].id)==root_id:
@@ -327,13 +331,13 @@ func _animate_bridge_navigation(previous:String,before:Dictionary)->void:
 func show_details() -> void:
 	_settle_source_transition()
 	var id: String=inspected_reference if not inspected_reference.is_empty() else navigation.selected_id
-	detail_sheet.present(id);_trace_state()
+	detail_sheet.present(id);_publish_browser_state()
 
 func _activate_node(id:String)->void:
 	_select_node(id);show_details()
 
 func _close_details() -> void:
-	detail_sheet.close();_trace_state()
+	detail_sheet.close();_publish_browser_state()
 
 func displayed_selection()->String:return navigation.selected_id
 
@@ -343,7 +347,7 @@ func _input(event: InputEvent) -> void:
 	var owner := get_viewport().gui_get_focus_owner()
 	if owner is LineEdit or owner is TextEdit or (owner!=null and owner!=self and not is_ancestor_of(owner)):return
 	if detail_sheet and detail_sheet.handle_pointer(event):
-		get_viewport().set_input_as_handled();_trace_state();return
+		get_viewport().set_input_as_handled();_publish_browser_state();return
 	if detail_sheet and detail_sheet.active:
 		# Detail gestures belong to the reader/group under the pointer, not to
 		# the obscured browsing canvas or its remembered pan/depth state.
@@ -356,7 +360,7 @@ func _input(event: InputEvent) -> void:
 		if not event.echo:
 			if event.keycode==KEY_ESCAPE:_close_details()
 			elif has_signal("instruction_requested"):emit_signal("instruction_requested")
-		get_viewport().set_input_as_handled();_trace_state();return
+		get_viewport().set_input_as_handled();_publish_browser_state();return
 	if event is InputEventKey and event.pressed and not event.echo and event.keycode in [KEY_ENTER,KEY_SPACE] and focused is Button and (forest.port_popup.is_ancestor_of(focused) or forest.port_handles.values().any(func(handle):return handle.hit==focused)):
 		focused.pressed.emit();get_viewport().set_input_as_handled();return
 	if event is InputEventKey and event.pressed and event.keycode==KEY_ESCAPE:
@@ -371,9 +375,9 @@ func _input(event: InputEvent) -> void:
 	# must not independently reinterpret the same arrows after node selection.
 	if event is InputEventKey and event.pressed and event.keycode in [KEY_UP,KEY_DOWN,KEY_LEFT,KEY_RIGHT,KEY_SPACE]:
 		if event.keycode!=KEY_SPACE or not event.echo:_keyboard_node(event.keycode)
-		get_viewport().set_input_as_handled();_trace_state();return
+		get_viewport().set_input_as_handled();_publish_browser_state();return
 	super._input(event)
-	if event is InputEventKey:_trace_state()
+	if event is InputEventKey:_publish_browser_state()
 
 func _handle_touch_pan(event: InputEventPanGesture) -> void:
 	if bool(event.get_meta("scroll_started",false)):_finish_touch_depth()
@@ -486,36 +490,3 @@ func _draw_wheel_marks() -> void:
 	var marker:=Vector2(17,rectangle.get_center().y)
 	wheel_marks.draw_circle(marker,3.0,Color(color,.85))
 	wheel_marks.draw_line(Vector2(rectangle.position.x+8,rectangle.end.y+7),Vector2(rectangle.end.x-8,rectangle.end.y+7),Color(color,.42),1.0,true)
-
-func _trace_state() -> void:
-	if forest==null or not _forest_built or sources.is_empty():return
-	var path:=OS.get_environment("POLAR_LAB_STATE_PATH")
-	if path.is_empty():return
-	var state: Dictionary={"stage":capture_stage,"ready":initialized,"active_index":active_index,"wheel_value":wheel_value,"active_source":sources[active_index].id,"selected_id":navigation.selected_id,"zoom":tree_zoom,"pan":[tree_pan.x,tree_pan.y],"size":[size.x,size.y],"continuous_frames":needs_continuous_frames(),"sources":[],"nodes":[],"reader_visible":reader.visible,"reader_text":reader_text.text if reader.visible else "","controls":{},"forest_membership":forest.points.size(),"model_membership":model.records.size(),"projected_membership":forest.projected_node_count,"typed_slots":model.relation_edges.size(),"rendered_relation_membership":forest.edge_paths.size(),"visible_membership":forest.visible_nodes.size(),"camera_projection":forest.camera.projection,"camera_position":[forest.camera.position.x,forest.camera.position.y,forest.camera.position.z],"in_frustum_membership":0,"readable_membership":0,"camera_size":forest.camera.size,"direct_relations":forest.selected_edges.size(),"overview_mode":forest.overview_mode,"boundary_hints":forest.boundary_hints,"last_route_error":forest.last_route_error,"relation_mode":forest.relation_mode,"relation_annotations":[],"inspected_reference":inspected_reference}
-	for child in get_children():
-		if child is Button and child.text=="Selected relationships":
-			var point: Vector2=child.get_global_rect().get_center();state.controls["relationships"]=[point.x,point.y]
-	if detail_sheet and detail_sheet.active:
-		var box: Rect2=detail_sheet._reader_rect()
-		state["detail_context"]={"roles":detail_sheet.roles,"peers":detail_sheet.peers,"shown":detail_sheet.shown,"offsets":detail_sheet.offsets,"focus":detail_sheet.focus_id,"bands":detail_sheet.band_ids,"zoom":detail_sheet.detail_zoom,"reader_rect":[box.position.x,box.position.y,box.size.x,box.size.y]}
-	for annotation in forest.relation_annotations:
-		var button: Button=annotation.button
-		state.relation_annotations.append({"target":annotation.target,"external":bool(forest.record_for(annotation.target).external),"from":annotation.relation.from,"to":annotation.relation.to,"slot":annotation.relation.slot,"font_size":annotation.font_size,"point":[forest.screen_point(annotation.target).x,forest.screen_point(annotation.target).y],"label_rect":[button.global_position.x,button.global_position.y,button.size.x,button.size.y],"visible":button.is_visible_in_tree()})
-	for i in sources.size():
-		var rectangle: Rect2=forest.source_rect(i)
-		state.sources.append({"index":i,"id":sources[i].id,"point":[rectangle.get_center().x,rectangle.get_center().y],"visible":plaques[i].visible if plaques.size()>i else true})
-	for id in forest.points:
-		var point: Vector2=forest.screen_point(id)
-		var p: Vector3=forest.points[id]
-		var in_frustum: bool=forest.camera.is_position_in_frustum(p)
-		if in_frustum:state.in_frustum_membership+=1
-		if in_frustum and forest.labels[id].visible:state.readable_membership+=1
-		state.nodes.append({"in_frustum":in_frustum,"label_visible":forest.labels[id].visible,"id":id,"key":forest.record_for(id).key,"point":[point.x,point.y],"world":[p.x,p.y,p.z],"source":forest.record_for(id).source,"sha256":forest.record_for(id).source_sha256,"visible":forest.plaques_3d[id].visible,"font_px":forest.reading_font_pixels(id),"scale":[forest.plaques_3d[id].scale.x,forest.plaques_3d[id].scale.y,forest.plaques_3d[id].scale.z]})
-	if forest.plaques_3d.has(navigation.selected_id):
-		var skin: Node3D=forest.plaques_3d[navigation.selected_id].skin
-		state["selected_skin_pose"]={"position":[skin.position.x,skin.position.y,skin.position.z],"rotation":[skin.rotation.x,skin.rotation.y,skin.rotation.z]}
-	var temporary:=path+".tmp"
-	var file:=FileAccess.open(temporary,FileAccess.WRITE)
-	if file:
-		file.store_string(JSON.stringify(state));file.close()
-		DirAccess.rename_absolute(temporary,path)

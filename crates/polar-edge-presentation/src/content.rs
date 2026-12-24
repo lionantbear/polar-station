@@ -78,6 +78,47 @@ pub fn external_link(target: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
 }
 
+/// A mobile message can span several transport pages. Keep source offsets absolute
+/// while applying the existing parser limits independently to each top-level block.
+pub fn parse_message(source: &str) -> ContentDocument {
+    if let Ok(doc) = parse_content(source, SourceFormat::Markdown) { return doc; }
+    let mut nodes = Vec::new();
+    let mut depth = 0usize;
+    for (event, range) in Parser::new_ext(source, Options::all()).into_offset_iter() {
+        if matches!(event, Event::End(_)) { depth = depth.saturating_sub(1); continue; }
+        if depth == 0 {
+            let block = &source[range.clone()];
+            match parse_content(block, SourceFormat::Markdown) {
+                Ok(mut doc) => {
+                    for node in &mut doc.nodes { shift_source(node, range.start); }
+                    nodes.extend(doc.nodes);
+                }
+                Err(_) => {
+                    let code = matches!(event, Event::Start(Tag::CodeBlock(_)));
+                    let contents = if code {
+                        Parser::new(block).filter_map(|e| match e { Event::Text(text) => Some(text), _ => None })
+                            .fold(String::new(), |mut out, text| { out.push_str(&text); out })
+                    } else { block.to_owned() };
+                    let text = ContentNode { kind: ContentKind::Text, start: range.start, end: range.end,
+                        text: contents, children: Vec::new(), level: None, ordinal: None, language: None, target: None, checked: None };
+                    let mut container = ContentNode { kind: if code { ContentKind::CodeBlock } else { ContentKind::Paragraph },
+                        text: String::new(), ..text.clone() };
+                    container.children.push(text);
+                    nodes.push(container);
+                }
+            }
+        }
+        if matches!(event, Event::Start(_)) { depth += 1; }
+    }
+    ContentDocument { version: 1, nodes }
+}
+
+fn shift_source(node: &mut ContentNode, offset: usize) {
+    node.start += offset;
+    node.end += offset;
+    for child in &mut node.children { shift_source(child, offset); }
+}
+
 pub fn parse_content(source: &str, _: SourceFormat) -> Result<ContentDocument, ProjectionError> {
     if source.is_empty() {
         return Err(ProjectionError::EmptySource);

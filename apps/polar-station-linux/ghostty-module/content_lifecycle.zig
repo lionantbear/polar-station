@@ -10,11 +10,9 @@ const std = @import("std");
 pub const Channel = struct {
     channel_id: []u8,
     channel_generation: u64,
-    control_socket: []u8,
 
     pub fn deinit(self: *Channel, allocator: std.mem.Allocator) void {
         allocator.free(self.channel_id);
-        allocator.free(self.control_socket);
         self.* = undefined;
     }
 };
@@ -107,13 +105,16 @@ pub const Lifecycle = struct {
     }
 
     pub fn submitOperation(self: *Lifecycle, socket: []const u8, channel: []const u8, generation: u64, operation: []const u8) !void {
+        return self.submitCommand(socket, channel, generation, 1, .{ .operation = operation });
+    }
+    pub fn submitCommand(self: *Lifecycle, socket: []const u8, channel: []const u8, generation: u64, revision: u64, command: anytype) !void {
         const allocator = self.allocator;
         const request_id = try self.allocateRequestId(allocator);
         defer allocator.free(request_id);
         const json = try std.json.Stringify.valueAlloc(allocator, .{
             .protocol_version = @as(u32, 1), .api = "pane_content_v1", .request_id = request_id,
-            .channel_id = channel, .channel_generation = generation, .content_revision = @as(u64, 1),
-            .command = .{ .operation = operation },
+            .channel_id = channel, .channel_generation = generation, .content_revision = revision,
+            .command = command,
         }, .{});
         defer allocator.free(json);
         try self.submit(socket, json);
@@ -125,7 +126,6 @@ pub const Lifecycle = struct {
     pub fn allocateChannel(
         self: *Lifecycle,
         allocator: std.mem.Allocator,
-        runtime_dir: []const u8,
     ) !Channel {
         const sequence = takeSequence(&self.next_channel_sequence);
         const channel_id = try std.fmt.allocPrint(
@@ -133,20 +133,9 @@ pub const Lifecycle = struct {
             "linux-surface-{d}-{x}-{d}",
             .{ self.process_id, self.run_nonce, sequence },
         );
-        errdefer allocator.free(channel_id);
-        const socket_name = try std.fmt.allocPrint(
-            allocator,
-            "pane-{d}-{x}-{d}.sock",
-            .{ self.process_id, self.run_nonce, sequence },
-        );
-        defer allocator.free(socket_name);
         return .{
             .channel_id = channel_id,
             .channel_generation = 1,
-            .control_socket = try std.fs.path.join(
-                allocator,
-                &.{ runtime_dir, "polar-tmux", socket_name },
-            ),
         };
     }
 

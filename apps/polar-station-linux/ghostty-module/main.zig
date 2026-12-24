@@ -3,6 +3,8 @@
 //! The native adapter owns Workspace behavior and Ghostty GTK reconciliation;
 //! Rust owns Session runtime, terminal bytes, transport recovery, and relays.
 
+const global = @import("../../../global.zig");
+
 const std = @import("std");
 const adw = @import("adw");
 const gio = @import("gio");
@@ -30,6 +32,7 @@ pub const DisplaySurface = @import("display_surface.zig").DisplaySurface;
 const protocol = @import("protocol.zig");
 const resources = @import("resources.zig");
 const resources_panel = @import("resources_window.zig");
+const file_browser = @import("file_browser_pane.zig");
 const native_file_launcher = @import("native_file_launcher.zig");
 const settings = @import("settings.zig");
 const station_theme = @import("theme.zig");
@@ -39,7 +42,7 @@ const shortcuts = @import("shortcuts.zig");
 const workspace_relay = @import("workspace_relay.zig");
 const diagnostics_page = @import("diagnostics_page.zig");
 const native_hooks = @import("native_content_hooks.zig");
-const desktop_ffi = @cImport({ @cInclude("polar_station_desktop_client.h"); });
+const desktop_ffi = @import("polar_station_c");
 
 const DiagnosticsEntry = struct {
     owner: *State,
@@ -51,19 +54,41 @@ const DiagnosticsEntry = struct {
 
 const DiagnosticSelection = struct {
     entry: *DiagnosticsEntry,
-    group: []u8,
-    row: []u8,
+    group: []const u8,
+    row: []const u8,
 };
+const PendingDiagnosticEditor = struct {
+    selection: DiagnosticSelection,
+    action: []u8,
+
+    fn deinit(self: PendingDiagnosticEditor, allocator: std.mem.Allocator) void {
+        allocator.free(self.selection.group);
+        allocator.free(self.selection.row);
+        allocator.free(self.action);
+    }
+};
+const DiagnosticEditorKind = enum { voice, connection };
 const DiagnosticAttachment = struct {
     page: *diagnostics_page.Page,
     widget: *gtk.Widget,
     lease: ?@import("auxiliary_window.zig").ContentLease = null,
+    group: []u8,
+    row: []u8,
+};
+const DiagnosticsDictateTrial = struct {
+    page: *diagnostics_page.Page,
+    has_saved_audio: bool = false,
+    result: *gtk.TextView,
+    phase: enum { starting, recording, transcribing, rewriting, delivering, failed, cancelled, review, pending, unknown } = .starting,
 };
 
 const PendingControlEffectKind = enum {
     connection_update,
     ssh_target,
     session_create,
+    session_restart,
+    resume_lookup,
+    session_registration,
     quick_create,
     session_rename,
     session_kill,
@@ -107,23 +132,30 @@ const State = struct {
     window_executors: std.ArrayListUnmanaged(*presentation_executor.Executor) = .empty,
     lgp: ?*lgp_workspace.Workspace = null,
     diagnostics: std.StringHashMapUnmanaged(*DiagnosticsEntry) = .empty,
+    workspace_font_save: ?struct { revision: u64, controller_id: u64 } = null,
+    columbus_prompt_request: ?[]u8 = null,
+    columbus_prompt_saving: bool = false,
     prompt_editor: ?*@import("settings_text_editor.zig").Panel = null,
     prompt_pane: ?struct { id: []u8, field: []u8, display: *DisplaySurface, host: *Window } = null,
-    diagnostic_selection: ?DiagnosticSelection = null,
-    diagnostic_attachment: ?DiagnosticAttachment = null,
-    diagnostic_host: @import("auxiliary_window.zig").EmbeddedHost = .{ .close = diagnosticEditorClosed },
+    pending_diagnostic_editor: ?PendingDiagnosticEditor = null,
+    diagnostic_editor_idle: c_uint = 0,
+    diagnostic_editors: std.EnumArray(DiagnosticEditorKind, ?DiagnosticAttachment) = .initFill(null),
+    diagnostic_trial: ?DiagnosticsDictateTrial = null,
+    diagnostic_host: @import("auxiliary_window.zig").EmbeddedHost = .{
+        .close = diagnosticConnectionClosed,
+        .keep_editing = diagnosticEditorKept,
+    },
     diagnostics_engine: @import("diagnostics_interaction.zig").Engine = .{},
     controller_model: controller_model.Model,
     session_cache: session_runtime.Cache,
     attention_engine: attention_interaction.Engine = .{},
+    file_browsers: std.StringHashMapUnmanaged(struct { pane: *file_browser.Pane, display: *DisplaySurface }) = .empty,
     resources_model: resources.Model,
     resources_panel: resources_panel.Panel,
     theme: station_theme.Controller,
     settings_model: settings.Model,
     settings_panel: settings_panel.Panel,
     inbox_model: inbox.Model,
-    inbox_refresh: application_refresh.Gate = .{},
-    inbox_refresh_request_id: ?[]u8 = null,
     codex_window: codex_window.Window,
     connector_window: connector_window.Panel,
     resources_refresh: application_refresh.Gate = .{},
@@ -135,19 +167,22 @@ const State = struct {
     next_controller_sequence: u64 = 1,
     next_request_sequence: u64 = 1,
     backend_state: BackendState = .starting,
+    workspace_tabs_enabled: bool = false,
+    workspace_tabs_sent: ?struct { id: u64, revision: u64 } = null,
+    workspace_tabs_sequence: u64 = 0,
+    ssh_startup_notified: bool = false,
     native_dirty: bool = true,
     closing: bool = false,
     quitting: bool = false,
-    quit_revision: ?u64 = null,
+    pending_resume: ?struct { controller: u64, token: u64, revision: u64 } = null,
+    pending_relay: ?struct { request: workspace_relay.Request, revision: u64, initial: u64 } = null,
     quit_ready: bool = false,
     restore_initialized: bool = false,
-    number_badges_visible: bool = false,
     pending_unbound_windows: usize = 0,
     resource_file_flow: @import("resource_file_open.zig").Adapter = .{},
     resource_file_presentation: @import("file_open_presentation.zig").Presentation = .{},
     repairing_native_transfer: bool = false,
     backend_page: ?*@import("backend_window.zig").Page = null,
-    workspace_manager: ?*@import("workspace_manager_window.zig").Manager = null,
 
     fn executorForWindow(self: *State, window: *Window) ?*presentation_executor.Executor {
         if (self.executor.managed_window == window) return &self.executor;
@@ -204,7 +239,7 @@ const State = struct {
         return executor;
     }
     fn initializeWindowRestoration(self: *State) void {
-        if (self.restore_initialized) return;
+        if (!self.executor.catalog_loaded or self.restore_initialized) return;
         self.restore_initialized = true;
         // Startup mounts only the selected Workspace. Saved open IDs are
         // bookkeeping, never an instruction to create additional windows.
@@ -244,12 +279,13 @@ const State = struct {
     }
 
     fn deinit(self: *State) void {
+        if (self.pending_relay) |*relay| relay.request.deinit();
         if(self.pending_session_show) |pending| pending.deinit(self.allocator);
-        clearDiagnosticAttachment(self);
-        clearDiagnosticSelection(self);
+        clearPendingDiagnosticEditor(self);
+        for (std.enums.values(DiagnosticEditorKind)) |kind| detachDiagnosticEditor(self, kind, false);
+        clearDiagnosticTrial(self);
         self.closing = true;
         if(self.backend_page)|page|page.deinit();
-        if (self.workspace_manager) |manager| manager.deinit();
         clearResourceFile(self);
         self.resource_file_presentation.deinit();
         for (self.controllers.items) |controller| controller.deinit();
@@ -272,12 +308,13 @@ const State = struct {
         self.resource_file_flow.deinit();
         self.resources_model.deinit();
         self.resources_panel.deinit();
+        self.file_browsers.deinit(self.allocator);
         self.theme.deinit();
         self.settings_model.deinit();
         self.settings_panel.deinit();
+        if (self.columbus_prompt_request) |id| self.allocator.free(id);
         if (self.prompt_editor) |editor| editor.destroy();
         self.inbox_model.deinit();
-        if (self.inbox_refresh_request_id) |id| self.allocator.free(id);
         self.codex_window.deinit();
         self.connector_window.deinit();
         if (self.resources_refresh_request_id) |value| {
@@ -304,19 +341,45 @@ const State = struct {
         }
     }
 
+    fn publishTabLayout(self: *State) void {
+        if (!self.workspace_tabs_enabled or self.backend_state != .ready) return;
+        const catalog = self.activeExecutor().nativeWorkspaceCatalog() orelse return;
+        const workspace = catalog.selected() orelse return;
+        const id = std.hash.Wyhash.hash(0, workspace.workspace_id);
+        if (self.workspace_tabs_sent) |last| {
+            if (last.id == id and last.revision == catalog.catalog_revision) return;
+        }
+        self.workspace_tabs_sequence +%= 1;
+        var buf: [48]u8 = undefined;
+        const request_id = std.fmt.bufPrint(&buf, "tabs-{d}", .{self.workspace_tabs_sequence}) catch return;
+        const bytes = std.json.Stringify.valueAlloc(self.allocator, .{
+            .type = "extension_request",
+            .request = .{
+                .extension = "polar.station.workspace-tabs",
+                .version = 1,
+                .request_id = request_id,
+                .timeout_ms = 2000,
+                .payload = .{ .workspace_id = workspace.workspace_id, .revision = catalog.catalog_revision },
+            },
+        }, .{}) catch return;
+        defer self.allocator.free(bytes);
+        self.client.sendJson(bytes) catch return;
+        self.workspace_tabs_sent = .{ .id = id, .revision = catalog.catalog_revision };
+    }
+
     fn renderControllers(self: *State) void {
+        self.publishTabLayout();
         self.presentMigratedSettings();
         renderDiagnostics(self);
         self.rememberOpenWindows();
-        if (self.workspace_manager) |manager| if (self.executor.workspace.catalog) |catalog| {
-            manager.updateConnections(if(self.controller_model.projection()) |projection| &projection.connections else null);
-            manager.refresh(catalog.value, self.executor.workspace.committing);
-        };
-        self.executor.syncTabFocusIndicators();
-        for (self.window_executors.items) |executor| executor.syncTabFocusIndicators();
-        if (self.number_badges_visible) {
-            if (activeGhosttyWindow(self.app)) |window|
-                self.activeExecutor().setNumberBadgesVisible(window, true);
+        for (self.controllers.items) |controller| {
+            if (controller.workspace_manager) |manager| refreshWorkspaceManager(self, controller, manager);
+        }
+        if (activeGhosttyWindow(self.app)) |window| {
+            if (self.executorForWindow(window)) |executor| {
+                if (executor.pane_badge_mode != .hidden)
+                    executor.setPaneBadgeMode(window, executor.pane_badge_mode, self.client.workspace_source);
+            }
         }
         for (self.controllers.items) |controller| {
             if (!controller.isOrphaned()) {
@@ -328,6 +391,9 @@ const State = struct {
                 controller.render();
             }
         }
+        refreshFoldedButton(&self.executor);
+        for (self.window_executors.items) |executor| refreshFoldedButton(executor);
+        refreshTmuxStatusPreview(self);
     }
 
     fn pruneOrphanedControllers(self: *State) void {
@@ -360,9 +426,39 @@ pub fn dictateShortcut(pressed: bool) void {
 pub fn dictateShortcutEdge(pressed: bool) void {
     if (state) |*current| if (current.lgp) |lgp| lgp.dictateShortcut(pressed, false);
 }
+pub fn voiceShortcutBinding() []const u8 {
+    if (state) |*current| if (current.lgp) |lgp| return @import("dictate.zig").string(lgp.dictate.presentation(),"shortcut_binding");
+    return "";
+}
+pub fn voiceHostStatus() []const u8 {
+    if (state) |*current| return switch (current.backend_state) { .ready => "connected", .unavailable => "offline", else => "unknown" };
+    return "unknown";
+}
+pub fn voiceExternalAccess() []const u8 {
+    if (state) |*current| if (current.lgp) |lgp| return if (lgp.dictate.external_editors != null) "not_required" else "unknown";
+    return "unknown";
+}
+pub fn showVoiceHistory(widget: *gtk.Widget) bool {
+    const window = widget.getRoot() orelse return false;
+    if (state) |*current| if (current.lgp) |lgp| {
+        var bars = lgp.composers.valueIterator();
+        while (bars.next()) |bar| {
+            if (bar.*.host.as(gtk.Widget).getRoot() != window) continue;
+            bar.*.dictate_menu.popup();
+            return true;
+        }
+    };
+    return false;
+}
+pub fn bindVoiceMenuSummary(key: []const u8, target: *gtk.Label) void {
+    if (state) |*current| if (current.settings_panel.voicePanel()) |voice| voice.bindSummary(key,target);
+}
 pub fn dictateVoiceSettingError(message:[]const u8)void{if(state)|*current|current.settings_panel.showError(message);}
 pub fn dictateShortcutBinding(trigger: []const u8) void {
-    if (state) |*current| if (current.lgp) |lgp| lgp.dictate.shortcutBinding(trigger);
+    if (state) |*current| if (current.lgp) |lgp| {
+        lgp.dictate.shortcutBinding(trigger);
+        if (current.settings_panel.voice) |voice| voice.refreshSummaries();
+    };
 }
 pub fn dictateShortcutStatus(status_: []const u8) void {
     if (state) |*current| if (current.lgp) |lgp| lgp.dictate.shortcutStatus(status_);
@@ -377,10 +473,14 @@ pub fn init(app: *Application) !void {
     const allocator = std.heap.c_allocator;
     const socket_path = try ipc_client.resolveSocketPath(allocator);
     defer allocator.free(socket_path);
+    const override = std.c.getenv("POLAR_TMUX_IPC_SOCKET");
+    if (override == null or std.c.getenv("POLAR_STATION_PRIVATE_CLIENT") != null) {
+        if (!desktop_ffi.polar_station_desktop_lease()) return error.DesktopLeaseUnavailable;
+    }
     const frontend_instance_id = try std.fmt.allocPrint(
         allocator,
         "linux-ghostty-{d}-{d}",
-        .{ std.os.linux.getpid(), std.time.nanoTimestamp() },
+        .{ std.os.linux.getpid(), @as(i64, @intCast(std.Io.Timestamp.now(global.io(), .real).toNanoseconds())) },
     );
     errdefer allocator.free(frontend_instance_id);
     const frontend_generation: u64 = 1;
@@ -431,7 +531,6 @@ pub fn init(app: *Application) !void {
     };
     state.?.resources_panel.action_context = &state.?;
     state.?.resources_panel.projection_fn = resourceEditorProjection;
-    state.?.codex_window.server_started=codexServerStarted;
     state.?.settings_panel.action_context = &state.?;
     state.?.codex_window.context = &state.?;
     state.?.connector_window.context = &state.?;
@@ -454,6 +553,7 @@ pub fn init(app: *Application) !void {
     _ = gio.SimpleAction.signals.activate.connect(notice_action, *Application, notificationActivated, app, .{});
     app.as(gio.ActionMap).addAction(notice_action.as(gio.Action));
     try state.?.client.start();
+    state.?.controller_model.workspace_source = state.?.client.workspace_source;
     state.?.lgp = try lgp_workspace.Workspace.create(allocator, app, sendLgpFrame, openLgpContent, &state.?);
     state.?.lgp.?.dictate.settings_context = &state.?;
     state.?.lgp.?.dictate.show_settings = showVoiceSettings;
@@ -469,7 +569,9 @@ pub fn init(app: *Application) !void {
     state.?.executor.content_lifecycle.submit_context = &state.?.client;
     state.?.executor.content_lifecycle.submit_content = submitPaneContent;
     state.?.executor.content_lifecycle.submit_native_state = submitNativeState;
-    state.?.executor.enqueueInitialStateRead() catch {};
+    state.?.executor.enqueueInitialStateRead() catch |err| {
+        state.?.controller_model.setLocalError(@errorName(err));
+    };
     _ = gtk.Application.signals.window_removed.connect(app.as(gtk.Application), ?*anyopaque, nativeWindowRemoved, null, .{});
     _ = gtk.Application.signals.window_added.connect(app.as(gtk.Application), ?*anyopaque, nativeWindowAdded, null, .{});
     _ = gobject.Object.signals.notify.connect(app.as(gobject.Object), ?*anyopaque, nativePropertyChanged, null, .{ .detail = "active-window" });
@@ -497,26 +599,35 @@ pub fn tick(app: *Application) void {
             defer event.deinit(current.allocator);
             switch (event) {
                 .request_failed => |value| {
+                    if (std.mem.startsWith(u8, value.request_id, settings.tmux_preview_prefix)) {
+                        current.settings_panel.finishTmuxPreview(value.request_id, null);
+                        continue;
+                    }
                     var handled = current.codex_window.requestFailed(value.request_id, value.message);
                     if(current.backend_page)|page|handled=page.requestFailed(value.request_id,value.message) or handled;
-                    if(current.workspace_manager)|manager|handled=manager.transfer.requestFailed(value.request_id,value.message) or handled;
+                    for (current.controllers.items) |controller| if (controller.workspace_manager) |manager| { handled = manager.transfer.requestFailed(value.request_id,value.message) or handled; };
                     handled = current.connector_window.requestFailed(value.request_id, value.message) or handled;
                     for (current.controllers.items) |controller| {
+                        controller.columbusFailed(value.request_id);
                         if (controller.connections) |connections| handled = connections.requestFailed(value.request_id, value.message) or handled;
                     }
                     if (current.pending_control_effects.fetchRemove(value.request_id)) |pending| {
                         handled = true;
                         releaseCreationReservation(current, pending.value);
-                        presentRejectedControlEffect(current, pending.value, value.message);
+                        presentRejectedControlEffect(current, pending.value, value.message, null);
                         current.allocator.free(pending.key);
                         if (pending.value.selection_json) |json| current.allocator.free(json);
                     }
-                    inline for (.{ .{ "control_refresh_request_id", "control_refresh" }, .{ "resources_refresh_request_id", "resources_refresh" }, .{ "inbox_refresh_request_id", "inbox_refresh" } }) |pair| {
+                    inline for (.{ .{ "control_refresh_request_id", "control_refresh" }, .{ "resources_refresh_request_id", "resources_refresh" } }) |pair| {
                         if (@field(current, pair[0])) |id| if (std.mem.eql(u8, id, value.request_id)) {
                             handled = true;
                             current.allocator.free(id); @field(current, pair[0]) = null; @field(current, pair[1]).failed();
                         };
                     }
+                    if (current.columbus_prompt_request) |id| if (std.mem.eql(u8,id,value.request_id)) {
+                        failColumbusPrompt(current,value.message);
+                        continue;
+                    };
                     if (std.mem.eql(u8,value.api,"settings_v1")) current.settings_panel.edit_lease.failed(value.request_id);
                     if (!value.cancelled) {
                         if (std.mem.eql(u8, value.api, "settings_v1")) {
@@ -565,26 +676,17 @@ pub fn tick(app: *Application) void {
                 },
                 .native_state_completed => |response| {
                     current.client.syncBackendSocket() catch {};
-                    if (current.quitting) {
-                        const receipt = std.json.parseFromSlice(struct { revision: u64, @"error": ?[]const u8 = null }, current.allocator, response, .{ .ignore_unknown_fields = true }) catch continue;
-                        defer receipt.deinit();
-                        if (current.quit_revision == receipt.value.revision) {
-                            if (receipt.value.@"error") |message| {
-                                current.quitting = false; current.quit_revision = null;
-                                current.controller_model.setLocalError(message);
-                                if (activeGhosttyWindow(current.app)) |window| showNativeError(current, window, "Could not save before Quit", message);
-                            } else { current.quit_ready = true; current.app.quitNow(); return; }
-                        }
-                    }
-
                     const owner = if (current.executor.pending_lifecycle) |pending| pending.owner else current.activeExecutor();
-                    const failed_window = if (owner) |executor| executor.managed_window else null;
+                    const failed_window = if (current.workspace_font_save != null)
+                        null
+                    else if (owner) |executor| executor.managed_window else null;
+                    var edit_failed = false;
                     const changed = current.executor.applyNativeStateResponse(response) catch |err| failed: {
+                        edit_failed = true;
                         std.log.warn("Polar Station native persistence completion failed: {s}", .{@errorName(err)});
                         // A failed admitted save cancels Quit as well as the
                         // mutation. Do not hide it behind a later successful flush.
                         current.quitting = false;
-                        current.quit_revision = null;
                         current.controller_model.setLocalError(@errorName(err));
                         if (failed_window) |window| {
                             const parsed = std.json.parseFromSlice(struct { @"error": ?[]const u8 = null }, current.allocator, response, .{ .ignore_unknown_fields = true }) catch break :failed true;
@@ -593,15 +695,33 @@ pub fn tick(app: *Application) void {
                         }
                         break :failed true;
                     };
+                    completePendingRelay(current, edit_failed);
+                    if (current.pending_resume) |pending| {
+                        if (pending.revision == current.executor.acknowledged_revision) {
+                            current.pending_resume = null;
+                            if (controllerById(current, pending.controller)) |controller| {
+                                if (controller.editor_submission == pending.token and controller.session_create_window != null) {
+                                    if (edit_failed) controller.sessionCreateRejected("The original Tab could not be saved.")
+                                    else controller.sessionCreateAccepted();
+                                }
+                            }
+                        }
+                    }
                     if(current.backend_page)|page|{
                         const saved=std.json.parseFromSlice(struct{revision:u64,@"error":?[]const u8=null},current.allocator,response,.{.ignore_unknown_fields=true}) catch null;
                         if(saved)|v|{defer v.deinit();page.saved(v.value.revision,v.value.@"error"!=null);}
                     }
+                    for (current.controllers.items) |controller| if (controller.workspace_manager) |manager| {
+                        manager.importReceipt(response);
+                    };
+                    completeWorkspaceFontSave(current, response);
+                    current.publishTabLayout();
+                    for (current.controllers.items) |controller| refreshWorkspaceFont(controller);
                     current.initializeWindowRestoration();
                     // Window callbacks during a lifecycle save cannot write a
                     // competing snapshot. Recompute from live windows once the
                     // transaction finishes instead of dropping that update.
-                    current.rememberOpenWindows();
+                    if (!edit_failed) current.rememberOpenWindows();
                     finishQuitIfDrained(current);
                     if (changed) batch.requestRender();
                 },
@@ -622,6 +742,8 @@ pub fn tick(app: *Application) void {
             }
         }
         if (batch.takeSessionProjection()) {
+            closeCompletedCodexPanes(current, &current.executor);
+            for (current.window_executors.items) |executor| closeCompletedCodexPanes(current, executor);
             current.controller_model.applySessionRuntime(
                 &current.session_cache,
             );
@@ -638,6 +760,30 @@ pub fn tick(app: *Application) void {
     }
 }
 
+fn closeCompletedCodexPanes(current: *State, executor: *presentation_executor.Executor) void {
+    // remove_pane replaces the workspace snapshot. Never retain borrowed
+    // identifiers across the commit or remove a rebound or foreign terminal.
+    while (executor.nativeWorkspaceSnapshot()) |snapshot| {
+        const id = find: {
+            for (snapshot.tabs) |tab| {
+                for (tab.panes) |pane| {
+                    if (pane.isTerminal() and pane.source == null and
+                        current.session_cache.shouldCloseCodexPane(pane.execution_target_id, pane.tmux_session_id))
+                        break :find current.allocator.dupe(u8, pane.id) catch return;
+                }
+            }
+            return;
+        };
+        defer current.allocator.free(id);
+        _ = executor.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = id } }) catch |err| {
+            std.log.warn("Could not close completed Codex view: {s}", .{@errorName(err)});
+            return;
+        };
+        const updated = executor.nativeWorkspaceSnapshot() orelse return;
+        if (updated.pane(id) != null) return;
+    }
+}
+
 fn submitNativeState(context: ?*anyopaque, request: []const u8) !void {
     const client: *ipc_client.Client = @ptrCast(@alignCast(context orelse return error.NotStarted));
     try client.nativeStateJson(request);
@@ -651,11 +797,34 @@ fn submitPaneContent(context: ?*anyopaque, socket_path: []const u8, request: []c
 fn diagnosticsHooks(current: *State) native_hooks.Hooks {
     return .{ .context = current, .host_socket = selectedBackendSocket, .on_created = diagnosticsCreated, .on_retired = diagnosticsRetired,
         .on_selected = diagnosticsSelected, .on_activated = diagnosticsActivated,
-        .on_deselected = diagnosticsDeselected, .on_non_input = diagnosticsNonInput };
+        .on_deselected = diagnosticsDeselected, .on_seed_file = diagnosticsSeedFile, .on_non_input = diagnosticsNonInput };
 }
 
 fn diagnosticsCreated(context: ?*anyopaque, pane: []const u8, window: []const u8, host: *Window, content: StationContent, display: *DisplaySurface) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
+    if (content.kind == .file_browser) {
+        const browser = file_browser.Pane.create(current.allocator, host.as(gtk.Window), sendFileBrowser, current, content.location) catch return;
+        const id = current.allocator.dupe(u8, pane) catch { browser.destroy(); return; };
+        current.file_browsers.put(current.allocator, id, .{ .pane = browser, .display = display }) catch {
+            current.allocator.free(id);
+            browser.destroy();
+            return;
+        };
+        const click = gtk.GestureClick.new();
+        click.as(gtk.GestureSingle).setButton(1);
+        click.as(gtk.EventController).setPropagationPhase(.capture);
+        _ = gtk.GestureClick.signals.pressed.connect(click, *file_browser.Pane, fileBrowserPressed, browser, .{});
+        browser.root.as(gtk.Widget).addController(click.as(gtk.EventController));
+        display.surface.stationSetExternalWidget(browser.root.as(gtk.Widget));
+        browser.start();
+        return;
+    }
+    if (content.kind == .settings_pane) {
+        const open = gtk.Button.newWithLabel("Open Layout");
+        _ = gtk.Button.signals.clicked.connect(open, *Window, openLegacyLayout, host, .{});
+        display.surface.stationSetExternalWidget(open.as(gtk.Widget));
+        return;
+    }
     if(content.kind == .unavailable) {
         const transfer=@import("workspace_transfer_window.zig");
         const view=transfer.local(current.allocator,.{.action="reference_view",.reference=content.reference}) catch return;defer view.deinit();
@@ -676,7 +845,7 @@ fn diagnosticsCreated(context: ?*anyopaque, pane: []const u8, window: []const u8
     if (current.lgp) |lgp| lgp.hooks().created(pane, window, host, content, display);
     if (content.kind == .settings_text) {
         const editor = current.prompt_editor orelse return;
-        _ = current.settings_panel.setupWidget();
+        if (!std.mem.eql(u8, content.field, "columbus_review")) _ = current.settings_panel.voicePanel();
         if (current.prompt_pane) |old| {
             if(old.display != display) old.display.surface.stationRetireExternalWidget();
             current.allocator.free(old.id);current.allocator.free(old.field);
@@ -699,17 +868,25 @@ fn diagnosticsCreated(context: ?*anyopaque, pane: []const u8, window: []const u8
     };
     entry.page = page;
     page.on_editor_close = diagnosticsCloseEditor;
+    page.on_unmap = diagnosticsUnmapped;
     current.diagnostics.put(current.allocator, owned_pane, entry) catch {
         page.deinit(); current.allocator.free(owned_pane); current.allocator.destroy(entry); return;
     };
     display.surface.stationSetExternalWidget(page.widget());
-    _ = current.settings_panel.setupWidget();
+    _ = current.settings_panel.voicePanel();
     renderDiagnostics(current);
     refreshDiagnostics(current);
 }
 
 fn diagnosticsRetired(context: ?*anyopaque, pane: []const u8, display: *DisplaySurface) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
+    if (current.file_browsers.get(pane)) |entry| if (entry.display == display) {
+        if (current.lgp) |lgp| lgp.input(.{ .type = "close", .pane_id = pane });
+        if (current.file_browsers.fetchRemove(pane)) |removed| current.allocator.free(removed.key);
+        display.surface.stationRetireExternalWidget();
+        entry.pane.destroy();
+        return;
+    };
     if (current.prompt_pane) |entry| if (entry.display == display) {
         current.prompt_pane=null;
         display.surface.stationRetireExternalWidget();
@@ -717,9 +894,17 @@ fn diagnosticsRetired(context: ?*anyopaque, pane: []const u8, display: *DisplayS
         if (current.prompt_editor) |editor| editor.returned();
     };
     if (current.diagnostics.get(pane)) |entry| if (entry.display == display) {
-        if (current.diagnostic_selection) |selection| if (selection.entry == entry) {
-            clearDiagnosticAttachment(current); clearDiagnosticSelection(current);
-        };
+        if (current.pending_diagnostic_editor) |pending| {
+            if (pending.selection.entry == entry) clearPendingDiagnosticEditor(current);
+        }
+        for (std.enums.values(DiagnosticEditorKind)) |kind| {
+            if (current.diagnostic_editors.get(kind)) |attachment| {
+                if (attachment.page == entry.page) detachDiagnosticEditor(current, kind, false);
+            }
+        }
+        if (current.diagnostic_trial) |trial| {
+            if (trial.page == entry.page) clearDiagnosticTrial(current);
+        }
         _ = current.diagnostics.remove(pane);
         display.surface.stationRetireExternalWidget();
         if (entry.page) |page| page.deinit();
@@ -744,6 +929,24 @@ fn diagnosticsActivated(context: ?*anyopaque, pane: []const u8) void {
 fn diagnosticsDeselected(context: ?*anyopaque, host: *Window, pane: []const u8, target: []const u8, session: []const u8) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
     if (current.lgp) |lgp| lgp.hooks().deselected(host, pane, target, session);
+}
+// A legacy layout may request input before the restored terminal is observable.
+// Retry only the still selected, unresolved terminal on its ready edge.
+pub fn refreshRestoredInput(window: *Window, pane: []const u8) void {
+    const current = if (state) |*value| value else return;
+    const lgp = current.lgp orelse return;
+    const bar = lgp.ensureWindow(window) catch return;
+    if (!std.mem.eql(u8, bar.pane_id orelse return, pane)) return;
+    const meta = (bar.metadata orelse return).value;
+    if (!lgp_workspace.boolean(meta, "can_refresh")) return;
+    const policy = lgp_workspace.field(meta, "bar") orelse return;
+    if (!std.mem.eql(u8, lgp_workspace.string(policy, "mode") orelse return, "terminal")) return;
+    lgp.input(.{ .type = "refresh_input", .lease = lgp_workspace.field(meta, "generic_lease") orelse return });
+}
+
+fn diagnosticsSeedFile(context: ?*anyopaque, host: *Window, pane: []const u8) void {
+    const current: *State = @ptrCast(@alignCast(context orelse return));
+    if (current.lgp) |lgp| lgp.hooks().seedFile(host, pane);
 }
 fn diagnosticsNonInput(context: ?*anyopaque, host: *Window, pane: []const u8) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
@@ -813,7 +1016,7 @@ fn expandSettingsPrompt(context: ?*anyopaque, field_name: []const u8) void {
 }
 fn returnSettingsPrompt(context: ?*anyopaque) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
-    openSettingsRoute(current,.{.page="voice"});
+    openSettingsRoute(current,.{.page="voice", .section="instructions"});
     closeSettingsPrompt(context);
 }
 fn closeSettingsPrompt(context: ?*anyopaque) void {
@@ -830,15 +1033,32 @@ fn closeSettingsPrompt(context: ?*anyopaque) void {
 
 fn renderDiagnostics(current: *State) void {
     if (current.diagnostics.count() == 0) return;
+    var targets: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer targets.deinit(current.allocator);
+    var local = false;
+    var pages = current.diagnostics.valueIterator();
+    while (pages.next()) |entry| {
+        const page = entry.*.page orelse continue;
+        if (page.widget().getParent() == null) continue;
+        if (page.kind == .local) local = true;
+        targets.append(current.allocator, page.inspectionTarget() orelse continue) catch return;
+    }
     const projection = current.controller_model.projection();
     dispatchDiagnostics(current, .{ .type = "facts", .generation = current.client.currentGeneration(), .facts = .{
         .host = switch (current.backend_state) { .ready => "connected", .unavailable => "offline", else => "unknown" },
         .connections = if (projection) |p| @as(?controller_model.Connections, p.connections) else null,
-        .resources = current.resources_model.projection(),
+        .inspection_targets = targets.items,
         .inspection_supported = if (projection) |p| @as(?bool, p.target_tools_inspection) else null,
-        .voice = if (current.settings_panel.voice) |voice| .{
+        .voice = if (if (local) current.settings_panel.voice else null) |voice| .{
             .microphone = "not_required",
+            .external_input_requested = true,
+            .external_input_permission = voiceExternalAccess(),
+            .setup_trial_verified = voice.setup_trial_verified,
+            .direct_asr = voice.direct_asr,
             .account_signed_in = voice.account_connected,
+            .input_name = if (voice.device_names.getString(voice.devices.getSelected())) |name| @as(?[]const u8, std.mem.span(name)) else null,
+            .account_checking = voice.checking_account,
+            .account_error = voice.account_error,
             .service_available = voice.service_available,
             .input_device = if (voice.input_available) |available| @as(?[]const u8, if (available) "available" else "missing") else null,
         } else null,
@@ -846,24 +1066,51 @@ fn renderDiagnostics(current: *State) void {
 
 }
 
+fn refreshHostClicked(_: *gtk.Button, entry: *DiagnosticsEntry) callconv(.c) void {
+    diagnosticsRefresh(entry);
+}
 fn diagnosticsRefresh(context: ?*anyopaque) void {
     const entry: *DiagnosticsEntry = @ptrCast(@alignCast(context orelse return));
-    refreshDiagnostics(entry.owner);
+    const page = entry.page orelse return;
+    const target = page.inspectionTarget() orelse return;
+    dispatchDiagnostics(entry.owner, .{ .type = "refresh_target", .target = target });
+}
+fn diagnosticsReturnToEditor(context: ?*anyopaque) void {
+    const entry: *DiagnosticsEntry = @ptrCast(@alignCast(context orelse return));
+    const controller = ensureWindowController(entry.owner, entry.host) orelse return;
+    if (!controller.editor_behind_diagnostics or !controller.editor_open) return;
+    controller.editor_behind_diagnostics = false;
+    controller.editorInput(.{ .type = "returned_from_diagnostics" });
+    controller.presentEditorAfterSetup();
 }
 fn refreshDiagnostics(current: *State) void { dispatchDiagnostics(current, .{ .type = "refresh" }); }
+pub fn dictatePlaybackControls() ?*gtk.MediaControls {
+    const current = if (state) |*value| value else return null;
+    const voice = current.settings_panel.voicePanel() orelse return null;
+    return voice.playback_controls;
+}
+pub fn listenToDictate(id: []const u8) void {
+    const current = if (state) |*value| value else return;
+    if (current.settings_panel.voicePanel()) |voice| voice.listenToRecording(id);
+}
 fn diagnosticsAction(context: ?*anyopaque, group: []const u8, row: []const u8, bytes: []const u8) void {
     const entry: *DiagnosticsEntry = @ptrCast(@alignCast(context orelse return));
-    clearDiagnosticAttachment(entry.owner); clearDiagnosticSelection(entry.owner);
-    const owned_group = entry.owner.allocator.dupe(u8, group) catch return;
-    const owned_row = entry.owner.allocator.dupe(u8, row) catch { entry.owner.allocator.free(owned_group); return; };
-    entry.owner.diagnostic_selection = .{ .entry = entry, .group = owned_group, .row = owned_row };
+    if (std.mem.startsWith(u8,bytes,"listen:")) { listenToDictate(bytes["listen:".len..]); return; }
+    if (std.mem.eql(u8, bytes, "recheck_voice_account")) {
+        if (entry.owner.settings_panel.voicePanel()) |voice| voice.recheckAccount();
+        return;
+    }
     const action = std.json.parseFromSlice(std.json.Value, entry.owner.allocator, bytes, .{}) catch return;
     defer action.deinit();
-    const controller=ensureWindowController(entry.owner,entry.host) orelse return;
-    dispatchDiagnosticsFrom(entry.owner, .{ .type = "action", .action = action.value },controller.controller_id);
+    const controller = ensureWindowController(entry.owner, entry.host) orelse return;
+    dispatchDiagnosticsFromSelection(entry.owner, .{ .type = "action", .action = action.value },
+        controller.controller_id, .{ .entry = entry, .group = group, .row = row });
 }
-fn dispatchDiagnostics(current: *State, input: anytype) void {dispatchDiagnosticsFrom(current,input,0);}
-fn dispatchDiagnosticsFrom(current: *State, input: anytype, controller_id:u64) void {
+fn dispatchDiagnostics(current: *State, input: anytype) void { dispatchDiagnosticsFrom(current, input, 0); }
+fn dispatchDiagnosticsFrom(current: *State, input: anytype, controller_id: u64) void {
+    dispatchDiagnosticsFromSelection(current, input, controller_id, null);
+}
+fn dispatchDiagnosticsFromSelection(current: *State, input: anytype, controller_id: u64, selection: ?DiagnosticSelection) void {
     var output = current.diagnostics_engine.dispatch(current.allocator, input) catch return;
     defer output.deinit();
     const bytes = std.json.Stringify.valueAlloc(current.allocator, output.value.projection, .{}) catch return;
@@ -876,12 +1123,14 @@ fn dispatchDiagnosticsFrom(current: *State, input: anytype, controller_id:u64) v
     for (output.value.effects) |effect| {
         if (std.mem.eql(u8, effect.type, "read")) {
             sendDiagnosticsRead(current, controller_id, effect.token, effect.request orelse continue);
-        } else if(std.mem.eql(u8,effect.type,"launch_setup")) {
-            launchToolSetup(.{.controller_id=controller_id,.token=effect.token,.kind=.diagnostics},effect.setup orelse continue);
+        } else if (std.mem.eql(u8,effect.type,"setup_result")) {
+                toolSetupResult(controller_id,effect.status orelse continue);
+            } else if(std.mem.eql(u8,effect.type,"launch_setup")) {
+            launchToolSetup(.{.controller_id=controller_id,.token=effect.token,.kind=.diagnostics},effect.setup orelse continue,effect.replace_setup_id);
         } else if(std.mem.eql(u8,effect.type,"focus_setup")) {
             focusToolSetup(controller_id,effect.setup_id orelse continue);
         } else if (effect.action) |action| {
-            diagnosticsPresent(current, action);
+            if (selection) |origin| diagnosticsPresent(current, origin, action);
         }
     }
 }
@@ -903,7 +1152,7 @@ fn sendDiagnosticsRead(current: *State, controller_id:u64, token: u64, request: 
         diagnosticsComplete(current, controller_id, token, null, "Station Host did not accept the setup request.");
     };
 }
-pub fn launchToolSetup(source:@import("tool_setup_surface.zig").Source,setup:@import("tool_setup_surface.zig").Launch) void {
+pub fn launchToolSetup(source:@import("tool_setup_surface.zig").Source,setup:@import("tool_setup_surface.zig").Launch,replace_setup_id:?[]const u8) void {
     const current=if(state) |*value| value else return;
     if(source.controller_id == 0 or controllerById(current,source.controller_id) == null) {
         toolSetupStarted(source,"The originating workspace is unavailable.");return;
@@ -911,7 +1160,7 @@ pub fn launchToolSetup(source:@import("tool_setup_surface.zig").Source,setup:@im
     const executor=current.controllerExecutor(source.controller_id) orelse {
         toolSetupStarted(source,"The originating workspace is unavailable.");return;
     };
-    executor.launchSetup(.{.setup=setup,.source=source}) catch |err| {
+    executor.launchSetup(.{.setup=setup,.source=source,.replace_setup_id=replace_setup_id}) catch |err| {
         toolSetupStarted(source,@errorName(err));return;
     };
     if(executor.managed_window) |window| window.as(gtk.Window).present();
@@ -923,9 +1172,28 @@ pub fn focusToolSetup(controller_id:u64,id:[]const u8) void {
     executor.focusSetup(id) catch {};
     if(executor.managed_window) |window| window.as(gtk.Window).present();
 }
+pub fn toolSetupResult(controller_id:u64,status:@import("tool_setup_surface.zig").Status) void {
+    const current=if(state) |*value| value else return;
+    const executor=current.controllerExecutor(controller_id) orelse return;
+    executor.setupResult(status) catch |err| {
+        current.controller_model.setLocalError(@errorName(err));return;
+    };
+    if(status.close) current.renderControllers();
+}
+pub fn retryToolSetup(source:@import("tool_setup_surface.zig").Source) void {
+    const current=if(state) |*value| value else return;
+    const controller=controllerById(current,source.controller_id) orelse return;
+    const input=.{.type="retry_setup",.token=source.token};
+    switch(source.kind) {
+        .connections=>if(controller.connections) |panel| panel.retrySetup(source.token),
+        .diagnostics=>dispatchDiagnosticsFrom(current,input,source.controller_id),
+        .editor=>controller.editorInput(input),
+    }
+}
 pub fn toolSetupStarted(source:@import("tool_setup_surface.zig").Source,failure:?[]const u8) void {
     const current=if(state) |*value| value else return;
     switch(source.kind) {
+        .connections=>if(controllerById(current,source.controller_id)) |controller| { if(controller.connections) |panel| panel.setupStarted(source.token,failure); },
         .diagnostics=>dispatchDiagnosticsFrom(current,.{.type="setup_started",.token=source.token,.@"error"=failure},source.controller_id),
         .editor=>if(controllerById(current,source.controller_id)) |controller| {
             controller.editorInput(.{.type="setup_started",.token=source.token,.@"error"=failure});
@@ -936,6 +1204,7 @@ pub fn toolSetupStarted(source:@import("tool_setup_surface.zig").Source,failure:
 pub fn toolSetupExited(source:@import("tool_setup_surface.zig").Source,code:?u32) void {
     const current=if(state) |*value| value else return;
     switch(source.kind) {
+        .connections=>if(controllerById(current,source.controller_id)) |controller| { if(controller.connections) |panel| panel.setupExited(source.token,code); },
         .diagnostics=>dispatchDiagnosticsFrom(current,.{.type="setup_exited",.token=source.token,.exit_code=code},source.controller_id),
         .editor=>if(controllerById(current,source.controller_id)) |controller| {
             controller.editorInput(.{.type="setup_exited",.token=source.token,.exit_code=code});
@@ -943,52 +1212,213 @@ pub fn toolSetupExited(source:@import("tool_setup_surface.zig").Source,code:?u32
         },
     }
 }
-fn diagnosticsCloseEditor(context: ?*anyopaque) void {
+fn diagnosticsCloseEditor(context: ?*anyopaque, group: []const u8, row: []const u8) void {
     const entry: *DiagnosticsEntry = @ptrCast(@alignCast(context orelse return));
-    if(entry.owner.diagnostic_attachment) |attachment| if(attachment.lease) |lease| if(lease.close_policy) |policy| {policy.close(policy.context);return;};
-    clearDiagnosticAttachment(entry.owner);
-}
-fn diagnosticEditorClosed(context: ?*anyopaque) void {
-    const current: *State = @ptrCast(@alignCast(context orelse return));
-    clearDiagnosticAttachment(current);
-}
-fn clearDiagnosticSelection(current: *State) void {
-    if (current.diagnostic_selection) |selection| { current.allocator.free(selection.group); current.allocator.free(selection.row); }
-    current.diagnostic_selection = null;
-}
-fn clearDiagnosticAttachment(current: *State) void {
-    if (current.diagnostic_attachment) |attachment| {
-        attachment.page.detachEditor(attachment.widget);
-        if (attachment.lease) |lease| lease.restore();
+    for (std.enums.values(DiagnosticEditorKind)) |kind| {
+        const attachment = entry.owner.diagnostic_editors.get(kind) orelse continue;
+        if (attachment.page != entry.page or !std.mem.eql(u8, attachment.group, group) or !std.mem.eql(u8, attachment.row, row)) continue;
+        if (kind == .connection) clearPendingDiagnosticEditor(entry.owner);
+        if (attachment.lease) |lease| {
+            if (lease.close_policy) |policy| {
+                policy.close(policy.context);
+                return;
+            }
+        }
+        detachDiagnosticEditor(entry.owner, kind, true);
+        return;
     }
-    current.diagnostic_attachment = null;
 }
-fn diagnosticsPresent(current: *State, action: std.json.Value) void {
+fn diagnosticsUnmapped(context: ?*anyopaque) void {
+    const entry: *DiagnosticsEntry = @ptrCast(@alignCast(context orelse return));
+    const attachment = entry.owner.diagnostic_editors.get(.voice) orelse return;
+    if (attachment.page != entry.page) return;
+    const voice = entry.owner.settings_panel.voice orelse return;
+    if (attachment.widget == voice.microphone_setup.as(gtk.Widget)) detachDiagnosticEditor(entry.owner, .voice, false);
+}
+fn diagnosticConnectionClosed(context: ?*anyopaque) void {
+    const current: *State = @ptrCast(@alignCast(context orelse return));
+    detachDiagnosticEditor(current, .connection, false);
+    // Finish the old form's Save/Discard callback before rebinding its widgets.
+    if (current.pending_diagnostic_editor != null and current.diagnostic_editor_idle == 0) {
+        current.diagnostic_editor_idle = glib.idleAdd(openPendingDiagnosticEditor, current);
+    }
+}
+fn openPendingDiagnosticEditor(raw: ?*anyopaque) callconv(.c) c_int {
+    const current: *State = @ptrCast(@alignCast(raw orelse return 0));
+    current.diagnostic_editor_idle = 0;
+    const pending = current.pending_diagnostic_editor orelse return 0;
+    current.pending_diagnostic_editor = null;
+    defer pending.deinit(current.allocator);
+    const selection = pending.selection;
+    const page = selection.entry.page orelse return 0;
+    if (page.widget().getMapped() != 0) {
+        diagnosticsAction(selection.entry, selection.group, selection.row, pending.action);
+    }
+    return 0;
+}
+fn diagnosticEditorKept(context: ?*anyopaque) void {
+    const current: *State = @ptrCast(@alignCast(context orelse return));
+    clearPendingDiagnosticEditor(current);
+}
+fn clearPendingDiagnosticEditor(current: *State) void {
+    if (current.diagnostic_editor_idle != 0) {
+        _ = glib.Source.remove(current.diagnostic_editor_idle);
+        current.diagnostic_editor_idle = 0;
+    }
+    if (current.pending_diagnostic_editor) |pending| pending.deinit(current.allocator);
+    current.pending_diagnostic_editor = null;
+}
+fn deferDiagnosticEditor(current: *State, selection: DiagnosticSelection, action: std.json.Value) !void {
+    const allocator = current.allocator;
+    const group = try allocator.dupe(u8, selection.group);
+    errdefer allocator.free(group);
+    const row = try allocator.dupe(u8, selection.row);
+    errdefer allocator.free(row);
+    const bytes = try std.json.Stringify.valueAlloc(allocator, action, .{});
+    clearPendingDiagnosticEditor(current);
+    current.pending_diagnostic_editor = .{
+        .selection = .{ .entry = selection.entry, .group = group, .row = row },
+        .action = bytes,
+    };
+}
+fn detachDiagnosticEditor(current: *State, kind: DiagnosticEditorKind, discard_microphone: bool) void {
+    const slot = current.diagnostic_editors.getPtr(kind);
+    const attachment = slot.* orelse return;
+    slot.* = null;
+    attachment.page.detachEditor(attachment.widget);
+    if (attachment.lease) |lease| lease.restore();
+    current.allocator.free(attachment.group);
+    current.allocator.free(attachment.row);
+    if (current.settings_panel.voice) |voice| {
+        if (attachment.widget == voice.microphone_setup.as(gtk.Widget)) {
+            voice.cancelTests();
+            if (discard_microphone) voice.discardMicrophone();
+        }
+    }
+}
+fn clearDiagnosticTrial(current: *State) void {
+    const trial = current.diagnostic_trial orelse return;
+    current.diagnostic_trial = null;
+    if (current.lgp) |lgp| {
+        if (lgp.dictate.editor == trial.result) lgp.dictate.cancel();
+    }
+    trial.page.detachEditor(trial.result.as(gtk.Widget));
+}
+pub fn diagnosticsDictateSucceeded(editor: *gtk.TextView) void {
+    const current = if (state) |*value| value else return;
+    const trial = current.diagnostic_trial orelse return;
+    if (trial.result != editor) return;
+    trial.result.getBuffer().setText("", 0);
+    dispatchDiagnostics(current, .{ .type = "dictate_trial_succeeded" });
+}
+
+pub fn diagnosticsDictateProgress(editor: *gtk.TextView, phase: []const u8, failure: []const u8, retry_id: ?[]const u8) void {
+    const current = if (state) |*value| value else return;
+    const trial = if (current.diagnostic_trial) |*value| value else return;
+    if (trial.result != editor) return;
+    const next = std.meta.stringToEnum(@TypeOf(trial.phase), phase) orelse return;
+    if (next == trial.phase and trial.has_saved_audio == (retry_id != null)) return;
+    trial.has_saved_audio = retry_id != null;
+    trial.phase = next;
+    dispatchDiagnostics(current, .{ .type = "dictate_trial_progress", .phase = phase, .retry_id = retry_id, .@"error" = if (failure.len > 0) @as(?[]const u8, failure) else null });
+}
+
+fn diagnosticsPresent(current: *State, selection: DiagnosticSelection, action: std.json.Value) void {
     const field = @import("dictate.zig").string;
     const kind = field(action, "type");
-    if (std.mem.eql(u8, kind, "reconnect_host")) { current.client.retryNow() catch {}; return; }
-    const selection = current.diagnostic_selection orelse return;
+    if (std.mem.eql(u8, kind, "manage_services")) {
+        const controller = ensureWindowController(current, selection.entry.host) orelse return;
+        if (!std.mem.eql(u8, field(action,"target_id"), "local")) {
+            if (controller.connections) |panel| if (!@import("connections_window.zig").Panel.prepareHostNavigation(panel)) return;
+        }
+        controller.openSettings(.{ .page = "host_services", .target = field(action,"target_id"), .section = field(action,"section") });
+        return;
+    }
+    if (std.mem.eql(u8, kind, "reconnect_host")) {
+        current.client.retryNow() catch {};
+        return;
+    }
+    if (std.mem.eql(u8, kind, "retry_dictate_trial")) {
+        const id = field(action, "operation_id");
+        if (current.diagnostic_trial) |trial| if (current.lgp) |lgp| {
+            if (lgp.dictate.editor == trial.result and std.mem.eql(u8, field(lgp.dictate.panelValue(), "operation_id"), id)) {
+                lgp.dictate.panelAction("retry_saved");
+                return;
+            }
+        };
+        dispatchDiagnostics(current, .{ .type = "dictate_trial_progress", .phase = "failed", .@"error" = "Start a new test to record again." });
+        return;
+    }
     const page = selection.entry.page orelse return;
+    if (std.mem.eql(u8, kind, "try_dictate")) {
+        clearDiagnosticTrial(current);
+        const result = gtk.TextView.new();
+        _ = result.as(gobject.Object).refSink();
+        defer result.as(gobject.Object).unref();
+        result.as(gtk.Widget).setSizeRequest(-1, 54);
+        result.as(gtk.Widget).setVisible(0);
+        result.setWrapMode(.word_char);
+        page.setEditor(selection.group, selection.row, result.as(gtk.Widget), null) catch {
+            dispatchDiagnostics(current, .{ .type = "dictate_trial_progress", .phase = "failed", .@"error" = "The test field is unavailable." });
+            return;
+        };
+        current.diagnostic_trial = .{ .page = page, .result = result };
+        const started = if (current.lgp) |lgp| lgp.dictate.startSetupTrial(result) else false;
+        if (!started) diagnosticsDictateProgress(result, "failed", "Dictate is unavailable. Check audio input or finish the current recording.", null);
+        return;
+    }
+    const editor_kind: DiagnosticEditorKind = if (std.mem.eql(u8, kind, "edit_voice_setup")) .voice
+        else .connection;
+    if (current.diagnostic_editors.get(editor_kind)) |attachment| {
+        if (attachment.page == page and std.mem.eql(u8, attachment.group, selection.group) and std.mem.eql(u8, attachment.row, selection.row)) return;
+        if (attachment.lease) |lease| if (lease.close_policy) |policy| {
+            deferDiagnosticEditor(current, selection, action) catch return;
+            policy.close(policy.context);
+            return;
+        };
+        detachDiagnosticEditor(current, editor_kind, false);
+    }
+    if (editor_kind == .connection) clearPendingDiagnosticEditor(current);
+    attachDiagnosticEditor(current, page, selection, editor_kind, action) catch |err| page.setMessage(@errorName(err));
+}
+
+fn attachDiagnosticEditor(current: *State, page: *diagnostics_page.Page, selection: DiagnosticSelection, editor_kind: DiagnosticEditorKind, action: std.json.Value) !void {
+    const field = @import("dictate.zig").string;
+    const kind = field(action, "type");
+    const group = try current.allocator.dupe(u8, selection.group);
+    errdefer current.allocator.free(group);
+    const row = try current.allocator.dupe(u8, selection.row);
+    errdefer current.allocator.free(row);
     var lease: ?@import("auxiliary_window.zig").ContentLease = null;
-    const widget: ?*gtk.Widget = if (std.mem.eql(u8, kind, "edit_voice_setup") or
-        std.mem.eql(u8, kind, "open_microphone_settings") or std.mem.eql(u8, kind, "request_microphone_access") or
-        std.mem.eql(u8, kind, "open_external_input_settings") or std.mem.eql(u8, kind, "request_external_input_access"))
-        current.settings_panel.setupWidget()
-    else if (std.mem.eql(u8, kind, "edit_resource")) blk: {
-        lease = current.resources_panel.embed(current.resources_model.projection(), field(action, "resource_id"));
-        break :blk if (lease) |value| value.widget else null;
-    } else blk: {
-        const controller = ensureWindowController(current, selection.entry.host) orelse break :blk null;
-        lease = controller.embedConnections(field(action, "target_id"),
-            if (std.mem.eql(u8, kind, "edit_codex_endpoint")) "codex" else if (std.mem.eql(u8, kind, "edit_polar_connection")) "polar" else if (std.mem.eql(u8, kind, "add_machine_connection")) "add_machine" else "connection",
-            if (std.mem.eql(u8, kind, "edit_codex_endpoint")) field(action, "endpoint_id") else field(action, "connection_id"));
-        break :blk if (lease) |value| value.widget else null;
+    errdefer if (lease) |value| value.restore();
+    const microphone = std.mem.eql(u8, kind, "edit_voice_setup") and std.mem.eql(u8, field(action, "section"), "microphone");
+    const widget = switch (editor_kind) {
+        .voice => blk: {
+            const voice = current.settings_panel.voicePanel() orelse return error.VoiceSettingsUnavailable;
+            const section = field(action, "section");
+            const box = if (std.mem.eql(u8, section, "account")) voice.account_setup
+                else if (microphone) voice.microphone_setup
+                else if (std.mem.eql(u8, section, "service")) voice.service_setup
+                else return error.UnknownVoiceSetupSection;
+            break :blk box.as(gtk.Widget);
+        },
+        .connection => blk: {
+            const controller = ensureWindowController(current, selection.entry.host) orelse return error.WorkspaceUnavailable;
+            const destination = if (std.mem.eql(u8, kind, "edit_codex_endpoint")) "codex"
+                else if (std.mem.eql(u8, kind, "edit_polar_connection")) "polar"
+                else if (std.mem.eql(u8, kind, "add_machine_connection")) "add_machine"
+                else "connection";
+            const object_id = field(action, if (std.mem.eql(u8, destination, "codex")) "endpoint_id" else "connection_id");
+            lease = controller.embedConnections(field(action, "target_id"), destination, object_id);
+            break :blk (lease orelse return error.ConnectionEditorUnavailable).widget;
+        },
     };
-    if (widget) |child| {
-        page.setEditor(selection.group, selection.row, child) catch { if (lease) |value| value.restore(); return; };
-        current.diagnostic_attachment = .{ .page = page, .widget = child, .lease = lease };
-        current.diagnostic_host.context = current;
-        if (lease) |value| value.bind(&current.diagnostic_host);
+    try page.setEditor(group, row, widget, if (microphone) "Cancel" else "Close details");
+    current.diagnostic_editors.getPtr(editor_kind).* = .{ .page = page, .widget = widget, .lease = lease, .group = group, .row = row };
+    if (lease) |value| {
+        const host = &current.diagnostic_host;
+        host.context = current;
+        value.bind(host);
     }
 }
 
@@ -1018,24 +1448,47 @@ pub fn toggleControlCenter(app: *Application) void {
     }
 }
 
-fn ensureWindowController(current: *State, host_window: *Window) ?*controller_pane.Controller {
-    current.pruneOrphanedControllers();
+fn windowController(current: *State, host_window: *Window) ?*controller_pane.Controller {
     for (current.controllers.items) |controller| {
         if (controller.isHostedBy(host_window)) return controller;
     }
+    return null;
+}
+
+fn ensureWindowController(current: *State, host_window: *Window) ?*controller_pane.Controller {
+    current.pruneOrphanedControllers();
+    if (windowController(current, host_window)) |controller| return controller;
     const executor = current.ensureWindowExecutor(host_window) catch return null;
     const controller = controller_pane.Controller.create(
         current.allocator, current.app, host_window, &current.controller_model,
         &current.inbox_model, executor, controllerAction, controllerPaneDrop,
         current, nextControllerId(current),
     ) catch return null;
+    if (current.controller_model.projection()) |projection| controller.settings_page.observeAgents(projection);
     controller.settings_open = settingsPageOpened;
+    controller.workspace_layout_changed = workspaceLayoutChanged;
     controller.codex_send = sendCodexPayload; controller.codex_context = current;
     current.controllers.append(current.allocator, controller) catch {
         controller.deinit();
         return null;
     };
+    notifySshStartup(current);
     return controller;
+}
+
+// All workspace windows share one backend registration. The Host decides
+// if any keys need user interaction, including after a Host restart.
+fn notifySshStartup(current: *State) void {
+    if (current.ssh_startup_notified or current.backend_state != .ready or
+        current.controller_model.projection() == null) return;
+    const window = activeGhosttyWindow(current.app) orelse return;
+    if (window.as(gtk.Window).isActive() == 0) return;
+    const controller = windowController(current, window) orelse return;
+    current.ssh_startup_notified = true;
+    sendControllerRequest(current, controller.controller_id, .{ .session_editor = .{
+        .request = .{ .type = "begin_ssh_startup" },
+        .generation = 0,
+    } });
 }
 
 fn resourceEditorProjection(context:?*anyopaque) ?*const resources.Projection {
@@ -1043,59 +1496,115 @@ fn resourceEditorProjection(context:?*anyopaque) ?*const resources.Projection {
     return current.resources_model.projection();
 }
 
-fn settingsPageOpened(context:?*anyopaque,controller:*controller_pane.Controller,page:*@import("settings_navigation.zig").Page,route:std.json.Value) void {
-    const current:*State=@ptrCast(@alignCast(context orelse return));
-    const field=@import("dictate.zig").string;
-    const kind=field(route,"page");
-    if(std.mem.eql(u8,kind,"station_backend")) {
-        if(current.backend_page==null)current.backend_page=@import("backend_window.zig").Page.create(current.allocator,current,backendAction) catch return;
-        current.backend_page.?.present(controller.host_window.as(gtk.Window),current.client.socket_path);
-        page.send(.{.type="back"});
-    } else if(std.mem.eql(u8,kind,"workspaces")) {
-        if (current.workspace_manager == null) current.workspace_manager = @import("workspace_manager_window.zig").Manager.create(current.allocator,current,workspaceManagerAction) catch return;
-        current.workspace_manager.?.get_projection = workspaceManagerProjection;
-        current.workspace_manager.?.transfer.send=sendLgpFrame;current.workspace_manager.?.transfer.send_context=current;
-        const executor = current.controllerExecutor(controller.controller_id) orelse return;
-        const bound = if (executor.nativeWorkspaceSnapshot()) |snapshot| snapshot.workspace_id else null;
-        current.workspace_manager.?.present(controller.host_window.as(gtk.Window),controller.controller_id,bound);
-        current.workspace_manager.?.updateConnections(if(current.controller_model.projection()) |projection| &projection.connections else null);
-        if (current.executor.workspace.catalog) |catalog| current.workspace_manager.?.refresh(catalog.value,current.executor.workspace.committing);
-        page.send(.{ .type = "back" });
-    } else if(std.mem.eql(u8,kind,"setup")) {
-        const remote=if(route==.object) if(route.object.get("remote")) |value| value==.bool and value.bool else false else false;
-        const key=std.fmt.allocPrint(current.allocator,"settings:{d}:{s}",.{controller.controller_id,if(remote) "remote" else "local"}) catch return;
-        defer current.allocator.free(key);
-        var entry=current.diagnostics.get(key);
-        if(entry==null) {
-            const value=current.allocator.create(DiagnosticsEntry) catch return;
-            const owned=current.allocator.dupe(u8,key) catch {current.allocator.destroy(value);return;};
-            value.*=.{.owner=current,.pane=owned,.display=null,.host=controller.host_window};
-            value.page=diagnostics_page.Page.create(current.allocator,if(remote) .remote else .local,value,diagnosticsAction,diagnosticsRefresh) catch {current.allocator.free(owned);current.allocator.destroy(value);return;};
-            value.page.?.on_editor_close=diagnosticsCloseEditor;
-            current.diagnostics.put(current.allocator,owned,value) catch {value.page.?.deinit();current.allocator.free(owned);current.allocator.destroy(value);return;};
-            entry=value;
-        }
-        page.mount(entry.?.page.?.widget());
-        _ = current.settings_panel.setupWidget(); renderDiagnostics(current);refreshDiagnostics(current);
-    } else if(std.mem.eql(u8,kind,"resources")) {
-        requestResourcesProjection(current);
-        if(current.resources_panel.embed(current.resources_model.projection(),field(route,"resource"))) |lease| page.attach(lease);
-    } else if(std.mem.eql(u8,kind,"connectors")) {
-        page.attach(current.connector_window.embed());
-    } else if(std.mem.eql(u8,kind,"connections")) {
-        if(current.controller_model.projection()) |projection| {
-            if(controller.embedConnections(field(route,"target"),field(route,"section"),field(route,"object"))) |lease| page.attach(lease);
-            _ = projection;
-        }
-    } else {
-        const name:[:0]const u8=if(std.mem.eql(u8,kind,"voice")) "voice" else if(std.mem.eql(u8,kind,"notifications")) "notifications" else if(std.mem.eql(u8,kind,"workspace")) "workspace" else if(std.mem.eql(u8,kind,"intelligence")) "intelligence" else "appearance";
-        if(current.settings_panel.embed(current.settings_model.projection(),name)) |lease| {
-            if(std.mem.eql(u8,kind,"workspace")) current.settings_panel.setWorkspaceFontContent(controller.workspaceFontWidget());
-            page.attach(lease);
-        }
-    }
+fn settingsPageOpened(context: ?*anyopaque, controller: *controller_pane.Controller, page: *@import("settings_navigation.zig").Page, route: std.json.Value) void {
+    const current: *State = @ptrCast(@alignCast(context orelse return));
+    @import("settings_navigation.zig").mountDestination(page, route, current, controller, .{
+        .backend = mountSettingsBackend,
+        .diagnostics = mountSettingsDiagnostics,
+        .requestResources = requestResourcesProjection,
+        .refreshFont = refreshWorkspaceFont,
+        .saveFont = saveWorkspaceFont,
+    });
 }
 
+fn mountSettingsBackend(current: *State, controller: *controller_pane.Controller, page: *@import("settings_navigation.zig").Page) void {
+    const path = ipc_client.resolveSocketPath(current.allocator) catch return;
+    defer current.allocator.free(path);
+    @import("host_lifetime.zig").mount(page, std.mem.eql(u8,path,current.client.socket_path), controller, advancedBackend);
+}
+fn advancedBackend(_: *gtk.Button, controller:*controller_pane.Controller) callconv(.c) void {
+    const current = if (state) |*s| s else return;
+    if(current.backend_page==null)current.backend_page=@import("backend_window.zig").Page.create(current.allocator,current,backendAction) catch return;
+    current.backend_page.?.present(controller.host_window.as(gtk.Window),current.client.socket_path);
+}
+
+fn mountSettingsDiagnostics(current: *State, controller: *controller_pane.Controller, page: *@import("settings_navigation.zig").Page, route: std.json.Value) void {
+    const field = @import("dictate.zig").string;
+    const has_host_header = std.mem.eql(u8, field(route, "page"), "remote_host");
+    const remote = has_host_header or (if (route == .object) if (route.object.get("remote")) |value| value == .bool and value.bool else false else false);
+    const key=std.fmt.allocPrint(current.allocator,"settings:{d}:{s}",.{controller.controller_id,if(remote) "remote" else "local"}) catch return;
+    defer current.allocator.free(key);
+    var entry=current.diagnostics.get(key);
+    if(entry==null) {
+        const value=current.allocator.create(DiagnosticsEntry) catch return;
+        const owned=current.allocator.dupe(u8,key) catch {current.allocator.destroy(value);return;};
+        value.*=.{.owner=current,.pane=owned,.display=null,.host=controller.host_window};
+        value.page=diagnostics_page.Page.create(current.allocator,if(remote) .remote else .local,value,diagnosticsAction,diagnosticsRefresh) catch {current.allocator.free(owned);current.allocator.destroy(value);return;};
+        value.page.?.on_editor_close=diagnosticsCloseEditor;
+        value.page.?.on_unmap=diagnosticsUnmapped;
+        value.page.?.on_return_to_editor=diagnosticsReturnToEditor;
+        current.diagnostics.put(current.allocator,owned,value) catch {value.page.?.deinit();current.allocator.free(owned);current.allocator.destroy(value);return;};
+        entry=value;
+    }
+    entry.?.page.?.setHostHeader(has_host_header);
+    entry.?.page.?.pinHost(if (remote) field(route, "target") else "");
+    page.mount(entry.?.page.?.widget());
+    entry.?.page.?.return_to_editor.as(gtk.Widget).setVisible(@intFromBool(controller.editor_behind_diagnostics and controller.editor_open));
+    if (!remote) _ = current.settings_panel.voicePanel();
+    if (page.host_actions) |actions| {
+        const refresh = gtk.Button.newFromIconName("view-refresh-symbolic");
+        @import("form_controls.zig").describeIconButton(refresh.as(gtk.Widget), "Refresh");
+        refresh.as(gtk.Widget).setHalign(.end);
+        _ = gtk.Button.signals.clicked.connect(refresh, *DiagnosticsEntry, refreshHostClicked, entry.?, .{});
+        actions.append(refresh.as(gtk.Widget));
+    }
+    renderDiagnostics(current);
+    entry.?.page.?.reveal(if (remote) field(route, "target") else "", field(route, "section"));
+    diagnosticsRefresh(entry.?);
+}
+
+const workspace_local = @import("workspace_transfer_window.zig");
+
+fn refreshWorkspaceFont(controller: *controller_pane.Controller) void {
+    const page = controller.settings_page;
+    if (!page.font_visible) return;
+    const executor = controller.native_executor orelse return page.refreshFont(null);
+    const workspace = executor.nativeWorkspaceSnapshot() orelse return page.refreshFont(null);
+    const result = workspace_local.local(controller.allocator, .{
+        .action = "workspace_font", .workspace_id = workspace.workspace_id, .points = workspace.font_size_points,
+    }) catch return page.refreshFont(null);
+    defer result.deinit();
+    const preference = std.json.parseFromValue(@import("settings_navigation.zig").Page.FontPreference, controller.allocator, result.value, .{}) catch return page.refreshFont(null);
+    defer preference.deinit();
+    page.refreshFont(preference.value);
+}
+
+fn saveWorkspaceFont(raw: ?*anyopaque, id: []const u8, points: i64) !bool {
+    const controller: *controller_pane.Controller = @ptrCast(@alignCast(raw orelse return error.NativeWorkspaceUnavailable));
+    const current: *State = @ptrCast(@alignCast(controller.action_context orelse return error.NativeWorkspaceUnavailable));
+    const executor = controller.native_executor orelse return error.NativeWorkspaceUnavailable;
+    const workspace = executor.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+    if (!std.mem.eql(u8, id, workspace.workspace_id)) return error.WorkspaceChanged;
+    if (workspace.font_size_points == points) {
+        try executor.applySavedWorkspaceFont();
+        return false;
+    }
+    const revision = try executor.setWorkspaceFont(points);
+    current.workspace_font_save = .{ .revision = revision, .controller_id = controller.controller_id };
+    return true;
+}
+
+fn completeWorkspaceFontSave(current: *State, bytes: []const u8) void {
+    const pending = current.workspace_font_save orelse return;
+    const receipt = std.json.parseFromSlice(struct { revision: u64, @"error": ?[]const u8 = null }, current.allocator, bytes, .{ .ignore_unknown_fields = true }) catch return;
+    defer receipt.deinit();
+    if (receipt.value.revision != pending.revision) return;
+    current.workspace_font_save = null;
+    for (current.controllers.items) |controller| {
+        if (controller.controller_id != pending.controller_id) continue;
+        if (receipt.value.@"error") |message| {
+            controller.settings_page.finishFont(message);
+            return;
+        }
+        refreshWorkspaceFont(controller);
+        if (controller.native_executor) |executor| executor.applySavedWorkspaceFont() catch {
+            controller.settings_page.finishFont("Workspace font saved. Some terminals could not apply it.");
+            return;
+        };
+        controller.settings_page.finishFont("Workspace font saved");
+        return;
+    }
+}
 
 fn selectedBackendSocket(context:?*anyopaque) []const u8 {
     const current:*State=@ptrCast(@alignCast(context orelse return ""));return current.client.socket_path;
@@ -1121,12 +1630,13 @@ fn backendAction(context:?*anyopaque,action:[]const u8,bytes:[]const u8) void {
             if(!lgp.flushDrafts()){page.problem("Cannot save drafts. Keep this backend open.");return;}
         }
         backendWindowsSensitive(current,false);
-        page.save_revision=current.executor.manageBackendCatalog(bytes) catch |err|{page.problem(@errorName(err));backendWindowsSensitive(current,true);return;};
+        page.save_revision=current.executor.commitBackendReferences(bytes) catch |err|{page.problem(@errorName(err));backendWindowsSensitive(current,true);return;};
     }else if(std.mem.eql(u8,action,"suspend")){
         current.executor.suspendBackend();for(current.window_executors.items)|executor|executor.suspendBackend();
     }else if(std.mem.eql(u8,action,"switched")){
         current.client.syncBackendSocket() catch {};
         current.controller_model.deinit();current.controller_model=controller_model.Model.init(current.allocator);
+        current.controller_model.workspace_source = current.client.workspace_source;
         current.session_cache.deinit();current.session_cache=session_runtime.Cache.init(current.allocator);
         current.resources_model.deinit();current.resources_model=resources.Model.init(current.allocator);
     }else if(std.mem.eql(u8,action,"restore") or std.mem.eql(u8,action,"recover")){
@@ -1136,17 +1646,76 @@ fn backendAction(context:?*anyopaque,action:[]const u8,bytes:[]const u8) void {
     }
     current.renderControllers();
 }
-fn workspaceManagerProjection(context: ?*anyopaque) ?*const controller_model.Projection {
-    const current: *State = @ptrCast(@alignCast(context orelse return null));
+const WorkspaceManager = @import("workspace_manager_window.zig").Manager;
+
+fn openLegacyLayout(_: *gtk.Button, window: *Window) callconv(.c) void {
+    const current = if (state) |*value| value else return;
+    for (current.controllers.items) |controller| {
+        if (!controller.isHostedBy(window)) continue;
+        controller.show();
+        controller.openExpandedLayout(null);
+        return;
+    }
+}
+
+fn refreshWorkspaceManager(current: *State, controller: *controller_pane.Controller, manager: *WorkspaceManager) void {
+    if (controller.isOrphaned()) return;
+    if (current.controllerExecutor(controller.controller_id)) |executor| {
+        const snapshot = executor.nativeWorkspaceSnapshot();
+        manager.setCurrent(if (snapshot) |value| value.workspace_id else null) catch return;
+    }
+    if (current.executor.workspace.catalog) |catalog| {
+        manager.updateConnections(if (current.controller_model.projection()) |projection| &projection.connections else null);
+        manager.refresh(catalog.value, current.executor.workspace.committing);
+    }
+}
+
+fn workspaceLayoutChanged(controller: *controller_pane.Controller, preview: ?[]const u8) void {
+    const current = if (state) |*value| value else return;
+    if (!controller.sessions_visible) {
+        controller.host_window.setExpandedWorkspaceLayout(null);
+        if (controller.workspace_manager) |manager| manager.select(manager.current) catch {};
+        return;
+    }
+    const executor = current.controllerExecutor(controller.controller_id) orelse return;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
+    const manager = controller.workspace_manager orelse blk: {
+        const manager = WorkspaceManager.create(current.allocator, null, workspaceManagerAction) catch return;
+        manager.context = manager;
+        manager.transfer.context = manager;
+        manager.get_projection = workspaceManagerProjection;
+        manager.workspace_source = current.client.workspace_source;
+        manager.runtime = &current.session_cache;
+        manager.get_catalog = workspaceManagerCatalog;
+        manager.transfer.send = sendLgpFrame;
+        manager.transfer.send_context = current;
+        controller.workspace_manager = manager;
+        break :blk manager;
+    };
+    const widget = manager.mount(controller.host_window.as(gtk.Window), controller.controller_id, controller.expanded_cards, controller.expanded_folded_header, controller.expanded_folded_cards, snapshot.workspace_id) catch return;
+    refreshWorkspaceManager(current, controller, manager);
+    if (preview) |id| manager.select(id) catch return;
+    controller.host_window.setExpandedWorkspaceLayout(widget);
+}
+
+fn workspaceManagerCatalog() ?@import("native_workspace_store.zig").Catalog {
+    const current = if (state) |*value| value else return null;
+    return (current.executor.workspace.catalog orelse return null).value;
+}
+
+fn workspaceManagerProjection(_: ?*anyopaque) ?*const controller_model.Projection {
+    const current = if (state) |*value| value else return null;
     return current.controller_model.projection();
 }
 
 fn workspaceManagerAction(context: ?*anyopaque, action: []const u8, target: []const u8, name: []const u8) void {
-    const current: *State = @ptrCast(@alignCast(context orelse return));
-    const manager = current.workspace_manager orelse return;
+    const current = if (state) |*value| value else return;
+    const manager: *WorkspaceManager = @ptrCast(@alignCast(context orelse return));
     if (current.quitting) return;
-    if(std.mem.eql(u8,action,"export") or std.mem.eql(u8,action,"open")) {
-        if(manager.catalog)|catalog|for(catalog.value.workspaces)|w|if(std.mem.eql(u8,w.workspace_id,target)){
+    const opening = std.mem.eql(u8, action, "open") or std.mem.eql(u8, action, "open_new");
+    if (opening and (manager.transfer.pending_id != null or manager.transfer.dialog != null or manager.open_after_save != null)) return;
+    if (std.mem.eql(u8, action, "export") or opening) {
+        if(workspaceManagerCatalog())|catalog|for(catalog.workspaces)|w|if(std.mem.eql(u8,w.workspace_id,target)){
             const bytes=@import("native_workspace_store.zig").encodeWorkspace(current.allocator,w) catch return;defer current.allocator.free(bytes);
             if(std.mem.eql(u8,action,"export")) {
                 if(current.lgp)|lgp| {
@@ -1157,23 +1726,35 @@ fn workspaceManagerAction(context: ?*anyopaque, action: []const u8, target: []co
                     if(manager.transfer.idea_sources)|v|v.deinit();manager.transfer.idea_sources=copied;
                 }
                 manager.transfer.exportWorkspace(bytes);
-            } else manager.transfer.openWorkspace(bytes);return;
+            } else {
+                manager.open_in_new_window = std.mem.eql(u8, action, "open_new");
+                manager.transfer.openWorkspace(bytes);
+            }
+            return;
         };
         return;
     }
     if(std.mem.eql(u8,action,"import")){manager.transfer.openImport();return;}
     if(std.mem.eql(u8,action,"import_hosts")) {
-        for(current.controllers.items)|controller|if(controller.controller_id==manager.controller_id){controller.importWorkspaceHosts(name,manager.window,@import("workspace_transfer_window.zig").Transfer.hostsReviewed,&manager.transfer);return;};
+        for(current.controllers.items)|controller|if(controller.controller_id==manager.controller_id){controller.importWorkspaceHosts(name,manager.window,manager.review_box,@import("workspace_transfer_window.zig").Transfer.hostsReviewed,&manager.transfer);return;};
         manager.problem("Open Connections to review the included Hosts.");return;
     }
     if(std.mem.eql(u8,action,"resolve_commit")) {
-        const revision=current.executor.manageReplace(name) catch |err|{manager.problem(@errorName(err));return;};
+        const revision=current.executor.manageResolution(target,name) catch |err|{manager.problem(@errorName(err));return;};
         if(manager.open_after_save)|id|current.allocator.free(id);manager.open_after_save=current.allocator.dupe(u8,target) catch return;manager.open_after_revision=revision;
         current.renderControllers();return;
     }
     if(std.mem.eql(u8,action,"import_commit")) {
-        current.executor.manageImport(name) catch |err|{manager.problem(@errorName(err));return;};
-        if(manager.selected)|v|current.allocator.free(v);manager.selected=current.allocator.dupe(u8,target) catch null;
+        const id = current.allocator.dupe(u8, target) catch return;
+        current.executor.manageImport(name) catch |err| {
+            current.allocator.free(id);
+            manager.problem(@errorName(err));
+            return;
+        };
+        if (manager.pending_import) |old| current.allocator.free(old);
+        manager.pending_import = id;
+        manager.import_revision = current.executor.persistence_revision;
+        manager.problem("Saving Workspace…");
         current.renderControllers();return;
     }
     const owner = current.executorForWorkspace(target) orelse &current.executor;
@@ -1182,12 +1763,31 @@ fn workspaceManagerAction(context: ?*anyopaque, action: []const u8, target: []co
     } else if (std.mem.eql(u8,action,"rename")) {
         owner.manageRename(target,name) catch |err| {manager.problem(@errorName(err));return;};
     } else if (std.mem.eql(u8,action,"open_resolved")) {
+        const open_in_new_window = manager.open_in_new_window;
+        manager.open_in_new_window = false;
         if (current.executorForWorkspace(target)) |existing| {
             existing.refreshTransferredWorkspace() catch |err| {manager.problem(@errorName(err));return;};
             if (existing.managed_window) |window| window.as(gtk.Window).present();
         } else {
-            sendControllerRequest(current,manager.controller_id,.{.select_workspace=.{.workspace_id=target}});
-            if(current.executorForWorkspace(target)) |opened| if(opened.managed_window) |window| window.as(gtk.Window).present();
+            if (open_in_new_window) {
+                const origin = current.controllerExecutor(manager.controller_id) orelse return;
+                var decision = origin.lifecycleDecision("open_new", target) catch return;
+                defer decision.deinit();
+                if (decision.value.@"error") |message| { manager.problem(message); return; }
+                current.pending_unbound_windows += 1;
+                _ = current.app.performAction(.app, .new_window, {}) catch {
+                    current.pending_unbound_windows -|= 1;
+                    manager.problem("Could not open a Workspace window.");
+                    return;
+                };
+                const window = activeGhosttyWindow(current.app) orelse return;
+                if (origin.managed_window == window) { manager.problem("The new Workspace window did not open."); return; }
+                const destination = current.ensureWindowExecutor(window) catch return;
+                _ = destination.applyNativeWorkspaceAction(.{ .select_workspace = .{ .workspace_id = target } }) catch |err| {
+                    manager.problem(@errorName(err));
+                    return;
+                };
+            } else sendControllerRequest(current,manager.controller_id,.{.select_workspace=.{.workspace_id=target}});
         }
     } else if (std.mem.eql(u8,action,"new")) {
         sendControllerRequest(current,manager.controller_id,.{.create_workspace=.{.name=name}});
@@ -1217,11 +1817,7 @@ fn sendLgpFrame(context: ?*anyopaque, bytes: []const u8) !void {
 }
 
 fn saveChatMode(context: ?*anyopaque, modified: bool) void {
-    const current: *State = @ptrCast(@alignCast(context orelse return));
-    const projection = current.settings_model.projection() orelse return;
-    var appearance = projection.appearance;
-    appearance.chat_send_mode = if (modified) "modified_enter" else "enter";
-    settingsAction(context, .{ .appearance = appearance });
+    settingsAction(context, .{ .chat_send_mode = if (modified) "modified_enter" else "enter" });
 }
 
 fn ensureLgpTerminal(context:?*anyopaque, window:*Window, source:[]const u8, execution:[]const u8, session:[]const u8) ![]const u8 {
@@ -1258,6 +1854,36 @@ pub fn showLgp(app: *Application) void {
 }
 
 /// Open the process-wide Idea Tree view in the existing native catalog.
+fn sendColumbus(current:*State, controller_id:u64,command:anytype) void {
+    writeColumbus(current, controller_id, .query, command);
+}
+
+pub fn columbusEndpointMatches(endpoint: []const u8) bool {
+    const current = if (state) |*value| value else return false;
+    return std.mem.eql(u8, current.client.socket_path, endpoint);
+}
+
+pub fn requestSavedResult(controller: *controller_pane.Controller, id: []const u8) void {
+    const current = if (state) |*value| value else return;
+    controller.columbus_page_generation = controller.columbus_generation;
+    if (controller.columbus_result_socket) |old| controller.allocator.free(old);
+    controller.columbus_result_socket = controller.allocator.dupe(u8, current.client.socket_path) catch null;
+    writeColumbus(current, controller.controller_id, .query, .{ .kind = "open_saved_result", .id = id, .result_page = controller.columbus_result_socket != null });
+}
+
+pub fn requestColumbusResult(controller_id: u64, lane: controller_pane.Controller.ColumbusLane, command: anytype) void {
+    if (state) |*current| writeColumbus(current, controller_id, lane, command);
+}
+
+fn writeColumbus(current: *State, controller_id: u64, lane: controller_pane.Controller.ColumbusLane, command: anytype) void {
+    const controller=controllerById(current,controller_id) orelse return;
+    const id=nextRequestId(current) orelse return;
+    defer current.allocator.free(id);
+    const frame=std.json.Stringify.valueAlloc(current.allocator,.{.type="application_request",.request=.{.api="columbus_v1",.protocol_version=1,.request_id=id,.command=command}},.{}) catch return;
+    defer current.allocator.free(frame);
+    controller.beginColumbusRequest(lane, id) catch return;
+    current.client.sendJson(frame) catch controller.columbusFailed(id);
+}
 pub fn showIdeaTree(app: *Application) void {
     if (state) |*current| {
         if (current.app != app) return;
@@ -1300,6 +1926,19 @@ fn openSettingsRoute(current:*State,route:anytype) void {
     controller.openSettings(route);
 }
 
+pub fn openAiServices() void {
+    if (state) |*current| openSettingsRoute(current, .{ .page = "ai_services" });
+}
+pub fn aiProfileSaved(editor: *gtk.Widget, adapter: []const u8) void {
+    if (state) |*current| {
+        for (current.controllers.items) |controller| {
+            const page = controller.settings_page;
+            if (editor.isAncestor(page.root.as(gtk.Widget)) == 0) continue;
+            page.send(.{ .type = "profile_saved", .adapter = adapter });
+            return;
+        }
+    }
+}
 fn showVoiceSettings(context: ?*anyopaque) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
     openSettingsRoute(current,.{.page="voice"});
@@ -1396,12 +2035,14 @@ fn presentNativeTabDestination(executor: *presentation_executor.Executor, tab_id
     for (catalog.workspaces) |workspace| {
         if (catalog.isArchived(workspace.workspace_id) or std.mem.eql(u8, workspace.workspace_id, snapshot.workspace_id)) continue;
         ids[count] = allocator.dupe(u8, workspace.workspace_id) catch return;
-        names.append(allocator.dupeZ(u8, workspace.workspace_name) catch return);
+        names.append(allocator.dupeSentinel(u8, workspace.workspace_name, 0) catch return);
         count += 1;
     }
     data.ids = ids[0..count];
     names.append("Create Workspace…");
-    data.picker = gtk.DropDown.new(names.as(gio.ListModel), null);
+    // setModel retains the model; the constructor would consume our reference.
+    data.picker = gtk.DropDown.new(null, null);
+    data.picker.setModel(names.as(gio.ListModel));
     data.name = gtk.Entry.new();
     data.name.as(gtk.Editable).setText("Workspace");
     data.name.setPlaceholderText("Name for a new Workspace");
@@ -1446,9 +2087,17 @@ pub fn interceptNativeTabTransfer(target: *Window, page: *adw.TabPage) bool {
     const id = current.allocator.dupe(u8, owner.nativeTabIdForPage(page).?) catch return true;
     defer current.allocator.free(id);
     var position: c_int = 0;
-    if (owner.nativeWorkspaceSnapshot()) |snapshot| for (snapshot.tabs, 0..) |tab, i| {
-        if (std.mem.eql(u8, tab.id, id)) { position = @intCast(i); break; }
-    };
+    if (owner.nativeWorkspaceSnapshot()) |snapshot| {
+        const tab = snapshot.tab(id) orelse return false;
+        for (snapshot.tabs) |entry| {
+            if (tab.folded and !entry.folded) position += 1;
+        }
+        for (snapshot.tabs) |entry| {
+            if (std.mem.eql(u8, entry.id, id)) break;
+            if (entry.folded == tab.folded) position += 1;
+        }
+    }
+    position = @min(position, window.getTabView().getNPages());
     current.repairing_native_transfer = true;
     target.getTabView().transferPage(page, window.getTabView(), position);
     current.repairing_native_transfer = false;
@@ -1542,13 +2191,190 @@ fn nativeTabReordered(view: *adw.TabView, page: *adw.TabPage, position: c_int, _
     }
 }
 
+pub fn cycleFoldedWorkspaceTab(window: *Window, previous: bool) bool {
+    const current = if (state) |*value| value else return false;
+    const executor = current.executorForWindow(window) orelse return false;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return false;
+    for (snapshot.tabs) |tab| {
+        if (!tab.folded) continue;
+        dispatchFoldedTabAction(window, .{ .tab_group = .{ .operation = if (previous) .previous else .next } });
+        return true;
+    }
+    return false;
+}
+
+fn foldedTabKey(_: *gtk.EventControllerKey, key: c_uint, _: c_uint, mods: gdk.ModifierType, window: *Window) callconv(.c) c_int {
+    if (key == gdk.KEY_Return or key == gdk.KEY_KP_Enter or key == gdk.KEY_Escape) {
+        if (window.as(gobject.Object).getData("station-recovery-key") != null) return 1;
+        if (mods.control_mask or mods.alt_mask or mods.super_mask or mods.shift_mask) return 0;
+        const current = if (state) |*value| value else return 0;
+        const executor = current.executorForWindow(window) orelse return 0;
+        const focus = window.as(gtk.Window).getFocus() orelse return 0;
+        if (!executor.recoveryKey(focus, key == gdk.KEY_Escape)) return 0;
+        window.as(gobject.Object).setData("station-recovery-key", window);
+        return 1;
+    }
+    if (key != gdk.KEY_Tab and key != gdk.KEY_ISO_Left_Tab) return 0;
+    if (!mods.control_mask or mods.alt_mask or mods.super_mask) return 0;
+    return @intFromBool(cycleFoldedWorkspaceTab(window, mods.shift_mask));
+}
+
+fn releaseRecoveryKey(_: *gtk.EventControllerKey, key: c_uint, _: c_uint, _: gdk.ModifierType, window: *Window) callconv(.c) void {
+    if (key == gdk.KEY_Return or key == gdk.KEY_KP_Enter or key == gdk.KEY_Escape)
+        window.as(gobject.Object).setData("station-recovery-key", null);
+}
+
+pub fn tabListSnapshot(window: *Window) ?@import("workspace_rendering.zig").Snapshot {
+    const current = if (state) |*value| value else return null;
+    return (current.executorForWindow(window) orelse return null).nativeWorkspaceSnapshot();
+}
+
+pub fn dispatchFoldedTabAction(window: *Window, action: controller_pane.Action) void {
+    const current = if (state) |*value| value else return;
+    const executor = current.executorForWindow(window) orelse return;
+    _ = executor.applyNativeWorkspaceAction(action) catch |err| {
+        current.controller_model.setLocalError(@errorName(err));
+    };
+    current.renderControllers();
+}
+
+fn refreshFoldedButton(executor: *presentation_executor.Executor) void {
+    const window = executor.managed_window orelse return;
+    const object = window.as(gobject.Object);
+    const snapshot = executor.nativeWorkspaceSnapshot();
+    const visible = if (snapshot) |workspace| workspace.tabs.len > 1 else false;
+    if (!visible and object.getData("polar-station-folded-button") == null) return;
+    const button = window.stationFoldedTabButton();
+    @import("tab_list.zig").sync(window, visible);
+    const widget = button.as(gtk.Widget);
+    if (object.getData("polar-station-folded-connected") == null) {
+        object.setData("polar-station-folded-connected", button);
+        widget.setSizeRequest(114, -1);
+        widget.setFocusOnClick(0);
+        widget.addCssClass("flat");
+        _ = gtk.Button.signals.clicked.connect(button, *Window, foldedButtonClicked, window, .{});
+        const drop = gtk.DropTarget.new(adw.TabPage.getGObjectType(), gdk.DragAction.flags_move);
+        _ = gtk.DropTarget.signals.drop.connect(drop, *Window, foldDropReceived, window, .{});
+        widget.addController(drop.as(gtk.EventController));
+    }
+    widget.setVisible(@intFromBool(visible));
+    window.stationKeepTabBar(visible);
+    if (!visible) {
+        @import("folded_tab_strip.zig").update(window, button, false, 0);
+        return;
+    }
+    const workspace = snapshot.?;
+    var folded: usize = 0;
+    for (workspace.tabs) |tab| {
+        if (tab.folded) folded += 1;
+    }
+    const expanded = workspace.showsFoldedTabs();
+    const caption = if (folded == 0) "›  Folded" else
+        std.fmt.allocPrintSentinel(executor.allocator, "{s}  Folded  {d}", .{ if (expanded) "⌄" else "›", folded }, 0) catch return;
+    defer if (folded != 0) executor.allocator.free(caption);
+    if (!std.mem.eql(u8, std.mem.span(button.getLabel() orelse ""), caption)) button.setLabel(caption);
+    widget.setTooltipText(if (folded == 0) "Drag a Tab here"
+        else if (expanded) "Collapse folded Tabs" else "Expand folded Tabs");
+    const revealed = if (expanded) folded else @as(usize, @intFromBool(
+        if (workspace.tab(workspace.selected_tab_id)) |active| active.folded else false,
+    ));
+    @import("folded_tab_strip.zig").update(window, button, revealed != 0, revealed);
+}
+
+fn foldedButtonClicked(_: *gtk.Button, window: *Window) callconv(.c) void {
+    dispatchFoldedTabAction(window, .{ .tab_group = .{ .operation = .toggle } });
+}
+
+const FoldDrop = struct {
+    window: *Window,
+    page: *adw.TabPage,
+    workspace_id: []u8,
+    tab_id: []u8,
+
+    fn create(window: *Window, page: *adw.TabPage, workspace_id: []const u8, tab_id: []const u8) !*FoldDrop {
+        const allocator = std.heap.page_allocator;
+        const ctx = try allocator.create(FoldDrop);
+        errdefer allocator.destroy(ctx);
+        const workspace = try allocator.dupe(u8, workspace_id);
+        errdefer allocator.free(workspace);
+        const tab = try allocator.dupe(u8, tab_id);
+        _ = window.as(gobject.Object).ref();
+        _ = page.as(gobject.Object).ref();
+        ctx.* = .{ .window = window, .page = page, .workspace_id = workspace, .tab_id = tab };
+        return ctx;
+    }
+
+    fn destroy(self: *FoldDrop) void {
+        const allocator = std.heap.page_allocator;
+        self.page.as(gobject.Object).unref();
+        self.window.as(gobject.Object).unref();
+        allocator.free(self.workspace_id);
+        allocator.free(self.tab_id);
+        allocator.destroy(self);
+    }
+};
+
+fn foldDropReceived(target: *gtk.DropTarget, value: *gobject.Value, _: f64, _: f64, window: *Window) callconv(.c) c_int {
+    const current = if (state) |*entry| entry else return 0;
+    const executor = current.executorForWindow(window) orelse return 0;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return 0;
+    const object = value.getObject() orelse return 0;
+    const page = gobject.ext.cast(adw.TabPage, object) orelse return 0;
+    const id = executor.nativeTabIdForPage(page) orelse return 0;
+    if (snapshot.tab(id) == null or isFoldDrop(window)) return 0;
+    const drop = target.getCurrentDrop() orelse return 0;
+    const drag = drop.getDrag() orelse return 0;
+    const ctx = FoldDrop.create(window, page, snapshot.workspace_id, id) catch return 0;
+    window.as(gobject.Object).setData("polar-station-fold-drop", ctx);
+    // libadwaita puts the original page back when create-window returns null.
+    // Finish after its own drag callback, once the page again belongs to its view.
+    _ = gdk.Drag.signals.dnd_finished.connect(drag, *FoldDrop, foldDropFinished, ctx, .{ .after = true });
+    _ = gdk.Drag.signals.cancel.connect(drag, *FoldDrop, foldDropCancelled, ctx, .{ .after = true });
+    return 1;
+}
+
+pub fn isFoldDrop(window: *Window) bool {
+    return window.as(gobject.Object).getData("polar-station-fold-drop") != null;
+}
+
+fn foldDropFinished(drag: *gdk.Drag, ctx: *FoldDrop) callconv(.c) void {
+    _ = gobject.signalHandlersDisconnectMatched(drag.as(gobject.Object), .{ .data = true }, 0, 0, null, null, ctx);
+    ctx.window.as(gobject.Object).setData("polar-station-fold-drop", null);
+    _ = glib.idleAdd(commitFoldDrop, ctx);
+}
+
+fn foldDropCancelled(drag: *gdk.Drag, _: gdk.DragCancelReason, ctx: *FoldDrop) callconv(.c) void {
+    _ = gobject.signalHandlersDisconnectMatched(drag.as(gobject.Object), .{ .data = true }, 0, 0, null, null, ctx);
+    ctx.window.as(gobject.Object).setData("polar-station-fold-drop", null);
+    ctx.destroy();
+}
+
+fn commitFoldDrop(pointer: ?*anyopaque) callconv(.c) c_int {
+    const ctx: *FoldDrop = @ptrCast(@alignCast(pointer orelse return 0));
+    defer ctx.destroy();
+    const current = if (state) |*entry| entry else return 0;
+    const executor = current.executorForWindow(ctx.window) orelse return 0;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return 0;
+    const id = executor.nativeTabIdForPage(ctx.page) orelse return 0;
+    if (!std.mem.eql(u8, ctx.workspace_id, snapshot.workspace_id) or !std.mem.eql(u8, ctx.tab_id, id)) return 0;
+    dispatchFoldedTabAction(ctx.window, .{ .tab_group = .{ .operation = .fold, .tab_id = id } });
+    return 0;
+}
+
 fn nativeWindowMapped(_: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
     nativeStateChanged();
 }
 
 fn nativeFocusChanged(object: *gobject.Object, _: *gobject.ParamSpec, _: ?*anyopaque) callconv(.c) void {
     if (state) |*current| {
-        if (gobject.ext.cast(Window, object)) |window| if (window.as(gtk.Window).isActive() != 0) dispatchDiagnostics(current, .{ .type = "returned" });
+        if (gobject.ext.cast(Window, object)) |window| {
+            if (window.as(gtk.Window).isActive() != 0) {
+                current.publishTabLayout();
+                dispatchDiagnostics(current, .{ .type = "returned" });
+                notifySshStartup(current);
+                if (windowController(current, window)) |controller| controller.sessionsVisible();
+            }
+        }
         current.executor.syncTerminalFocus();
         for (current.window_executors.items) |executor| executor.syncTerminalFocus();
         if (current.syncWindowSelections()) nativeStateChanged();
@@ -1583,14 +2409,17 @@ fn setupQuitCompleted(_: ?*anyopaque,accepted:bool) void {
     const current=if(state) |*value| value else return;
     current.quitting=true;finishQuitIfDrained(current);
 }
+pub fn committedEditWindow(id: []const u8, generation: u64) ?*presentation_executor.Executor {
+    const current = if (state) |*v| v else return null;
+    const executor = current.executorForWorkspace(id) orelse return null;
+    return if (executor.workspace.mutation_revision == generation) executor else null;
+}
+
 fn finishQuitIfDrained(current: *State) void {
-    if (!current.quitting or current.quit_revision != null or current.executor.pending_lifecycle != null) return;
-    current.quit_revision = current.executor.flushNativeState() catch |err| {
-        current.quitting = false;
-        current.controller_model.setLocalError(@errorName(err));
-        if (activeGhosttyWindow(current.app)) |window| showNativeError(current, window, "Could not save before Quit", @errorName(err));
-        return;
-    };
+    if (!current.quitting or current.executor.pending_lifecycle != null or current.executor.pending_edit != null) return;
+    if (current.executor.acknowledged_revision != current.executor.persistence_revision) return;
+    current.quit_ready = true;
+    current.app.quitNow();
 }
 
 /// Native titlebar and menu close share view-only teardown for managed windows.
@@ -1642,6 +2471,11 @@ fn observeNativeWindow(gtk_window: *gtk.Window) void {
     const object = window.as(gobject.Object);
     if (object.getData("polar-station-state-connected") != null) return;
     object.setData("polar-station-state-connected", window);
+    const keys = gtk.EventControllerKey.new();
+    keys.as(gtk.EventController).setPropagationPhase(.capture);
+    _ = gtk.EventControllerKey.signals.key_pressed.connect(keys, *Window, foldedTabKey, window, .{});
+    _ = gtk.EventControllerKey.signals.key_released.connect(keys, *Window, releaseRecoveryKey, window, .{});
+    window.as(gtk.Widget).addController(keys.as(gtk.EventController));
     _ = gobject.Object.signals.notify.connect(object, ?*anyopaque, nativeFocusChanged, null, .{ .detail = "is-active" });
     _ = gtk.Widget.signals.map.connect(window.as(gtk.Widget), ?*anyopaque, nativeWindowMapped, null, .{});
     _ = gobject.Object.signals.notify.connect(object, ?*anyopaque, nativePropertyChanged, null, .{ .detail = "active-surface" });
@@ -1650,6 +2484,8 @@ fn observeNativeWindow(gtk_window: *gtk.Window) void {
     _ = adw.TabView.signals.page_reordered.connect(tabs, ?*anyopaque, nativeTabReordered, null, .{});
     _ = gobject.Object.signals.notify.connect(tabs.as(gobject.Object), ?*anyopaque, nativePropertyChanged, null, .{ .detail = "selected-page" });
     _ = gobject.Object.signals.notify.connect(tabs.as(gobject.Object), ?*anyopaque, nativePropertyChanged, null, .{ .detail = "n-pages" });
+    // Reconcile on the next application wake, after Adw reattaches the page.
+    _ = gobject.Object.signals.notify.connect(tabs.as(gobject.Object), ?*anyopaque, nativeFocusWidgetChanged, null, .{ .detail = "is-transferring-page" });
 }
 
 fn bindActiveManagedWindow(current: *State, app: *Application) void {
@@ -1675,7 +2511,6 @@ fn bindActiveManagedWindow(current: *State, app: *Application) void {
             .{@errorName(apply_error)},
         );
     };
-    current.activeExecutor().syncTabFocusIndicators();
 }
 
 fn tabFocusActivated(_: *adw.TabView, page: *adw.TabPage, _: ?*anyopaque) callconv(.c) void {
@@ -1771,32 +2606,39 @@ pub fn focusPaneNumber(app: *Application, number: u8) void {
     _ = dispatchWindowShortcut(window, .{ .focus_pane_number = number });
 }
 
-pub fn setNumberBadgesVisible(window: *Window, visible: bool) void {
+pub fn setPaneBadgeMode(window: *Window, mode: shortcuts.PaneBadgeMode) void {
     const current = if (state) |*value| value else return;
-    if (visible and activeGhosttyWindow(current.app) != window) return;
-    current.number_badges_visible = visible;
-    current.activeExecutor().setNumberBadgesVisible(window, visible);
+    if (mode != .hidden and activeGhosttyWindow(current.app) != window) return;
+    const executor = current.executorForWindow(window) orelse return;
+    if (executor.pane_badge_mode == mode) return;
+    executor.setPaneBadgeMode(window, mode, current.client.workspace_source);
 }
 
 pub fn shortcutHintContext(window:*Window) shortcuts.HintContext {
-    const current=if(state)|*value|value else return .{.panes=0,.tabs=0,.idea=false};
-    const executor=current.executorForWindow(window) orelse return .{.panes=0,.tabs=0,.idea=false};
-    const snapshot=executor.nativeWorkspaceSnapshot() orelse return .{.panes=0,.tabs=0,.idea=false};
-    const tab=snapshot.tab(executor.nativeSelectedTabId() orelse snapshot.selected_tab_id) orelse return .{.panes=0,.tabs=0,.idea=false};
-    var idea=false;
+    var context: shortcuts.HintContext = .{ .panes = 0, .tabs = 0, .idea = false, .panel_visible = false, .compact_layout = false };
+    const current = if (state) |*value| value else return context;
+    if (windowController(current, window)) |controller| {
+        context.panel_visible = controller.isVisible();
+        context.compact_layout = controller.isCompactLayout();
+    }
+    const executor = current.executorForWindow(window) orelse return context;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return context;
+    const tab = snapshot.tab(executor.nativeSelectedTabId() orelse snapshot.selected_tab_id) orelse return context;
     for(tab.panes)|pane| if(std.mem.eql(u8,pane.id,executor.nativeSelectedPaneId(tab.id) orelse "")) {
-        if(pane.content)|content|idea=content.kind==.idea_tree;
+        if(pane.content)|content|context.idea=content.kind==.idea_tree;
     };
-    return .{.panes=@intCast(tab.panes.len),.tabs=@intCast(snapshot.tabs.len),.idea=idea};
+    context.panes = @intCast(tab.panes.len);
+    context.tabs = @intCast(snapshot.tabs.len);
+    return context;
 }
 
 /// Native menu copy and suffix come from the shared action catalog.
 pub fn shortcutMenuLabel(action: u32, buffer: []u8) [:0]const u8 {
     for (0..shortcuts.catalogCount()) |index| {
         const entry = shortcuts.catalogEntry(index);
-        if (entry.action == action) return std.fmt.bufPrintZ(buffer, "{s}…  Ctrl+Shift+{s}", .{
+        if (entry.action == action) return std.mem.printSentinel(buffer, "{s}…  Ctrl+Shift+{s}", .{
             std.mem.span(entry.label), std.mem.span(entry.key),
-        }) catch "Station action";
+        }, 0) catch "Station action";
     }
     return "Station action";
 }
@@ -1831,6 +2673,16 @@ pub fn dispatchWindowShortcut(window: *Window, action: shortcuts.Action) bool {
     if (active != window) return false;
 
     switch (action) {
+        .new_chat => { showLgp(current.app); return true; },
+        .open_file_browser => {
+            toggleFileBrowser(current, window) catch |err| current.resources_panel.showError(@errorName(err));
+            return true;
+        },
+        .open_local_diagnostics => {
+            const controller = ensureWindowController(current, window) orelse return false;
+            controller.toggleLocalDiagnostics();
+            return true;
+        },
         .insert_idea_node, .edit_idea_instruction => {return if(current.lgp) |lgp| lgp.ideaInstruction(window,action==.edit_idea_instruction) else false;},
         .open_file_reference => {openSelectedFileInWindow(window);return true;},
         .quote_selection => { return if(current.lgp) |lgp| lgp.quoteSelection(window) else false; },
@@ -1850,22 +2702,30 @@ pub fn dispatchWindowShortcut(window: *Window, action: shortcuts.Action) bool {
             }
             return true;
         },
+        .open_columbus => {
+            const controller = ensureWindowController(current, window) orelse return false;
+            if (!controller.isVisible()) applyControllerSettings(current, controller);
+            controller.toggleColumbusSearch();
+            return true;
+        },
         .control_center_toggle => {
-            toggleControlCenter(current.app);
+            const controller = ensureWindowController(current, window) orelse return false;
+            switch (shortcuts.controlCenterCommand(controller.isVisible(), controller.isCompactLayout())) {
+                .open_layout => {
+                    applyControllerSettings(current, controller);
+                    controller.openCompactLayout();
+                },
+                .show_sessions => controller.showSessionsFromShortcut(),
+                .close => controller.hide(),
+            }
             return true;
         },
         .previous_tab, .next_tab => {
-            const executor = current.activeExecutor();
-            const snapshot = executor.nativeWorkspaceSnapshot() orelse return false;
-            if (snapshot.tabs.len <= 1) return true;
-            for (snapshot.tabs, 0..) |tab, index| {
-                if (!std.mem.eql(u8, tab.id, snapshot.selected_tab_id)) continue;
-                const offset: usize = if (action == .previous_tab) snapshot.tabs.len - 1 else 1;
-                const target = snapshot.tabs[(index + offset) % snapshot.tabs.len].id;
-                sendControllerRequest(current, 0, .{ .select_tab = .{ .tab_id = target } });
-                return true;
-            }
-            return false;
+            if (current.activeExecutor().nativeWorkspaceSnapshot() == null) return false;
+            sendControllerRequest(current, 0, .{ .tab_group = .{
+                .operation = if (action == .previous_tab) .previous else .next,
+            } });
+            return true;
         },
         .focus_previous, .focus_next => {
             if (!current.activeExecutor().canCycleNativeFocus()) return false;
@@ -1896,11 +2756,10 @@ pub fn dispatchWindowShortcut(window: *Window, action: shortcuts.Action) bool {
 
 pub fn dispatchShortcut(app: *Application, action: shortcuts.Action) void {
     switch (action) {
-        .previous_tab, .next_tab, .new_shell, .new_codex, .resume_codex, .open_idea_tree, .open_inquiry, .insert_idea_node, .edit_idea_instruction, .quote_selection, .open_file_reference, .close_focused_pane => {
+        .open_local_diagnostics, .open_columbus, .control_center_toggle, .previous_tab, .next_tab, .new_shell, .new_codex, .resume_codex, .open_idea_tree, .open_inquiry, .insert_idea_node, .edit_idea_instruction, .quote_selection, .open_file_reference, .open_file_browser, .new_chat, .close_focused_pane => {
             const window = activeGhosttyWindow(app) orelse return;
             _ = dispatchWindowShortcut(window, action);
         },
-        .control_center_toggle => toggleControlCenter(app),
         .focus_previous => focusPrevious(app),
         .focus_next => focusNext(app),
         .focus_pane_number => |number| focusPaneNumber(app, number),
@@ -1939,11 +2798,10 @@ fn syncFocusCycleActions(current: *State) void {
     }
     for (1..9) |slot| {
         var name_buffer: [32]u8 = undefined;
-        const name = std.fmt.bufPrintZ(
+        const name = std.mem.printSentinel(
             &name_buffer,
             "polar-focus-slot-{d}",
-            .{slot},
-        ) catch continue;
+            .{slot}, 0) catch continue;
         const available = current.activeExecutor().nativeNumberedPaneTarget(@intCast(slot));
         setShortcutActionEnabled(action_map, name, available != null);
     }
@@ -2019,9 +2877,12 @@ fn handleHostFrame(
             var registration = protocol.decodeRegisteredFrame(current.allocator, payload) catch return;
             defer registration.deinit();
             const host_id = registration.value.host_id;
+            current.workspace_tabs_enabled = registration.value.supportsWorkspaceTabs();
+            current.workspace_tabs_sent = null;
             const versions: protocol.HostControlVersions = registration.value.host_control_versions orelse .{};
             current.controller_model.setConnected(host_id) catch return;
             current.backend_state = .ready;
+            current.ssh_startup_notified = false;
             current.resources_panel.setBackendAvailable(true);
             current.settings_panel.setBackendAvailable(true);
             current.codex_window.connected(host_id, versions.codex == 2);
@@ -2033,7 +2894,6 @@ fn handleHostFrame(
             requestControlProjection(current);
             requestResourcesProjection(current);
             requestSettingsProjection(current);
-            requestInbox(current);
             sendSessionSubscription(current);
         },
         .application_response => {
@@ -2059,12 +2919,16 @@ fn handleHostFrame(
                 current.connector_window.receive(payload);
                 return;
             }
+            if (response_api == .columbus_v1) {
+                for (current.controllers.items) |controller| if (controller.receiveColumbus(payload)) return;
+                return;
+            }
             if (response_api == .inbox_v1) {
                 handleInboxResponse(current, payload);
                 return;
             }
             if(current.backend_page)|page|if(page.receiveHost(payload))return;
-            if(current.workspace_manager)|manager|if(manager.transfer.receive(payload))return;
+            for (current.controllers.items) |controller| if (controller.workspace_manager) |manager| if (manager.transfer.receive(payload)) return;
             for(current.controllers.items)|controller| {
                 if(controller.connections)|connections|if(connections.receiveHostTransfer(payload))return;
             }
@@ -2095,14 +2959,17 @@ fn handleHostFrame(
                 true
             else if (current.controller_model.applyApplicationResponse(payload)) applied: {
                 if (current.controller_model.projection()) |projection| {
+                    notifySshStartup(current);
                     if(current.backend_page)|page|if(page.waiting_registration){
                         if(current.executor.workspace.catalog)|catalog|{
                             const bytes=@import("native_workspace_store.zig").encodeCatalog(current.allocator,catalog.value) catch null;
                             if(bytes)|value|{defer current.allocator.free(value);page.registered(value,projection.connections.polar_instances);}
                         }
                     };
+                    for (current.controllers.items) |controller| controller.settings_page.observeAgents(projection);
                     current.executor.applyControlProjection(projection) catch {};
                     for (current.window_executors.items) |executor| executor.applyControlProjection(projection) catch {};
+                    if (current.lgp) |lgp| lgp.refreshPaneLabels();
                 }
                 break :applied true;
             } else |decode_error| failed: {
@@ -2122,7 +2989,21 @@ fn handleHostFrame(
                 releaseCreationReservation(current, pending.value);
                 defer current.allocator.free(pending.key);
                 defer if (pending.value.selection_json) |json| current.allocator.free(json);
-                if (pending.value.kind == .quick_create) {
+                if (pending.value.kind == .session_registration) {
+                    completeRegistration(current, pending.value, outcome) catch |err|
+                        placementFailure(current, pending.value.controller_id, pending.value.end_token, outcome.error_message orelse @errorName(err));
+                } else if (pending.value.kind == .resume_lookup) {
+                    if (controllerById(current, pending.value.controller_id)) |controller| {
+                        if (controller.editor_submission == pending.value.end_token and controller.session_create_window != null) {
+                            if (outcome.kind == .projection and response_applied) {
+                                if (std.json.parseFromSlice(controller_pane.Action, current.allocator, pending.value.selection_json.?, .{})) |parsed_resume| {
+                                    defer parsed_resume.deinit();
+                                    sendControllerRequestChecked(current, pending.value.controller_id, parsed_resume.value, true);
+                                } else |_| controller.sessionCreateRejected("The requested Resume could not be read.");
+                            } else controller.sessionCreateRejected(outcome.error_message orelse "The Host could not check the existing Session.");
+                        }
+                    }
+                } else if (pending.value.kind == .quick_create) {
                     _ = completeQuickCreate(current, pending.value, outcome);
                 } else if (outcome.kind.accepted() and pending.value.kind == .session_create) {
                     if (completeQuickCreate(current, pending.value, outcome)) {
@@ -2136,12 +3017,14 @@ fn handleHostFrame(
                         current,
                         pending.value,
                         payload,
+                        outcome.session,
                     );
                 } else {
                     presentRejectedControlEffect(
                         current,
                         pending.value,
                         outcome.error_message,
+                        outcome.error_code,
                     );
                     if (pending.value.kind == .session_create) if (controllerById(current, pending.value.controller_id)) |controller| controller.sessionCreationRecovery(payload);
                 }
@@ -2182,18 +3065,16 @@ fn handleHostFrame(
                 ) == .request_projection) {
                     emitControlProjectionRequest(current);
                 }
-            } else if (change.api == .resources_v1 and
-                current.resources_refresh.observe(
-                    change.state_revision,
-                ) == .request_projection)
-            {
-                emitResourcesProjectionRequest(current);
-            } else if (change.api == .inbox_v1) {
-                requestInbox(current);
+            } else if (change.api == .resources_v1) {
+                var browsers=current.file_browsers.valueIterator();
+                while(browsers.next())|entry|entry.pane.transfersChanged();
+                if(current.resources_refresh.observe(change.state_revision)==.request_projection)emitResourcesProjectionRequest(current);
+            } else if (change.api == .columbus_v1) {
+                for(current.controllers.items)|controller| controller.columbusChanged();
             } else if (change.api == .codex_v1) {
                 current.codex_window.changed();
+                for (current.controllers.items) |controller| controller.codexRestartStatusChanged();
                 if (current.control_refresh.request() == .request_projection) emitControlProjectionRequest(current);
-                requestInbox(current);
             } else if (change.api == .notification_v1) {
                 current.connector_window.changed();
             } else if (change.api == .settings_v1) {
@@ -2205,17 +3086,15 @@ fn handleHostFrame(
                 sendSessionSubscription(current);
                 return;
             };
-            retireEndedSessionPanes(current);
             observeNativeInboxAttention(current);
             batch.requestSessionProjection();
         },
         .session_feed_event => {
-            current.session_cache.applyEvent(payload) catch {
+            const observe = current.session_cache.applyFeedChange(payload) catch {
                 sendSessionSubscription(current);
                 return;
             };
-            retireEndedSessionPanes(current);
-            observeNativeInboxAttention(current);
+            if (observe) observeNativeInboxAttention(current);
             batch.requestSessionProjection();
         },
         .workspace_relay => handleWorkspaceRelay(current, payload),
@@ -2230,34 +3109,51 @@ fn handleHostFrame(
     }
 }
 
-fn retireEndedSessionPanes(current: *State) void {
-    retireEndedExecutorPanes(current, &current.executor);
-    for (current.window_executors.items) |executor| retireEndedExecutorPanes(current, executor);
-}
-
-fn retireEndedExecutorPanes(current: *State, executor: *presentation_executor.Executor) void {
-    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
-    var arena = std.heap.ArenaAllocator.init(current.allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
-    var panes: std.ArrayList([]const u8) = .empty;
-    for (snapshot.tabs) |tab| for (tab.panes) |pane| {
-        if (current.session_cache.lifecycle(pane.execution_target_id, pane.tmux_session_id) == .ended) {
-            panes.append(alloc, alloc.dupe(u8, pane.id) catch return) catch return;
-        }
-    };
-    for (panes.items) |id| {
-        _ = executor.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = id } }) catch |err| {
-            std.log.warn("Ended Session Pane removal failed: {}", .{err});
-            continue;
-        };
-    }
-}
-
 fn sessionShowError(current:*State, dispatch:[]const u8, message:[]const u8) void {
     const payload=std.json.Stringify.valueAlloc(current.allocator,.{.type="frontend_ack",.dispatch_id=dispatch,.result=.{.type="error",.@"error"=.{.code="session_view_failed",.message=message,.retryable=false}}},.{}) catch return;
     defer current.allocator.free(payload);current.client.sendJson(payload) catch {};
 }
+
+pub fn activateSessionLocation(workspace_id: []const u8, pane_id: []const u8, catalog_source: ?*controller_pane.Controller) !void {
+    const current = if (state) |*running| running else return error.PaneUnavailable;
+    const executor = if (executorShowsWorkspace(&current.executor, workspace_id)) &current.executor else blk: {
+        for (current.window_executors.items) |candidate| {
+            if (executorShowsWorkspace(candidate, workspace_id)) break :blk candidate;
+        }
+        return error.PaneUnavailable;
+    };
+    const workspace = executor.nativeWorkspaceSnapshot() orelse return error.PaneUnavailable;
+    if (workspace.pane(pane_id) == null) return error.PaneUnavailable;
+    const target = try current.allocator.dupe(u8, pane_id);
+    defer current.allocator.free(target);
+    _ = try executor.applyNativeWorkspaceAction(.{ .activate_pane = .{ .pane_id = target } });
+    if (catalog_source) |source| source.collapseSessionLayout();
+    if (executor.managed_window) |window| {
+        if (catalog_source) |source| {
+            if (windowController(current, window)) |destination| {
+                if (destination != source) destination.collapseSessionLayout();
+            }
+        }
+        window.as(gtk.Window).present();
+    }
+    current.renderControllers();
+    if (catalog_source != null) executor.refocusSessionPane(target);
+}
+
+fn executorShowsWorkspace(executor: *presentation_executor.Executor, workspace_id: []const u8) bool {
+    const workspace = executor.nativeWorkspaceSnapshot() orelse return false;
+    return std.mem.eql(u8, workspace.workspace_id, workspace_id);
+}
+
+fn sessionViewExecutor(current: *State, preferred: *presentation_executor.Executor, target: []const u8, session: []const u8) ?*presentation_executor.Executor {
+    if (preferred.hasSessionView(target, session)) return preferred;
+    if (current.executor.hasSessionView(target, session)) return &current.executor;
+    for (current.window_executors.items) |candidate| {
+        if (candidate.hasSessionView(target, session)) return candidate;
+    }
+    return null;
+}
+
 fn beginSessionShow(current:*State,generation:u64,payload:[]const u8) void {
     const Frame=struct{dispatch_id:[]const u8,execution_target:[]const u8,action:struct{type:[]const u8,session:?[]const u8=null}};
     const parsed=std.json.parseFromSlice(Frame,current.allocator,payload,.{.ignore_unknown_fields=true}) catch return;
@@ -2265,19 +3161,11 @@ fn beginSessionShow(current:*State,generation:u64,payload:[]const u8) void {
     if(!std.mem.eql(u8,frame.action.type,"show_session")) {sessionShowError(current,frame.dispatch_id,"Unsupported client action");return;}
     const session=frame.action.session orelse {sessionShowError(current,frame.dispatch_id,"Missing Session");return;};
     if(current.pending_session_show) |pending| {
-        if(pending.deadline>std.time.milliTimestamp()) {sessionShowError(current,frame.dispatch_id,"Another Session view is opening");return;}
+        if(pending.deadline>@as(i64, @intCast(std.Io.Timestamp.now(global.io(), .real).toMilliseconds()))) {sessionShowError(current,frame.dispatch_id,"Another Session view is opening");return;}
         pending.deinit(current.allocator);current.pending_session_show=null;
     }
-    var executor=current.activeExecutor();
-    if(!executor.hasSessionView(frame.execution_target,session)) {
-        if(current.executor.hasSessionView(frame.execution_target,session)) {
-            executor=&current.executor;
-        } else {
-            for(current.window_executors.items) |candidate| {
-                if(candidate.hasSessionView(frame.execution_target,session)) {executor=candidate;break;}
-            }
-        }
-    }
+    const active = current.activeExecutor();
+    const executor = sessionViewExecutor(current, active, frame.execution_target, session) orelse active;
     const view=executor.showSession(frame.execution_target,session) catch |err| {sessionShowError(current,frame.dispatch_id,@errorName(err));return;};
     const a=current.allocator;
     // The bounded native transaction lives until an existing content-completion event.
@@ -2287,12 +3175,12 @@ fn beginSessionShow(current:*State,generation:u64,payload:[]const u8) void {
         owned.append(a,copy) catch {a.free(copy);for(owned.items)|item|a.free(item);return;};
     }
     const window=std.fmt.allocPrint(a,"gtk-{d}",.{executor.managed_window.?.as(gtk.ApplicationWindow).getId()}) catch {for(owned.items)|item|a.free(item);return;};
-    current.pending_session_show=.{.dispatch=owned.items[0],.workspace=owned.items[1],.tab=owned.items[2],.pane=owned.items[3],.execution=owned.items[4],.session=owned.items[5],.window=window,.generation=generation,.deadline=std.time.milliTimestamp()+7000,.reused=view.reused};
+    current.pending_session_show=.{.dispatch=owned.items[0],.workspace=owned.items[1],.tab=owned.items[2],.pane=owned.items[3],.execution=owned.items[4],.session=owned.items[5],.window=window,.generation=generation,.deadline=@as(i64, @intCast(std.Io.Timestamp.now(global.io(), .real).toMilliseconds()))+7000,.reused=view.reused};
     current.native_dirty=true;current.app.wakeup();completeSessionShow(current);
 }
 fn completeSessionShow(current:*State) void {
     const pending=current.pending_session_show orelse return;
-    if(pending.generation!=current.client.currentGeneration() or pending.deadline<std.time.milliTimestamp()) {
+    if(pending.generation!=current.client.currentGeneration() or pending.deadline<@as(i64, @intCast(std.Io.Timestamp.now(global.io(), .real).toMilliseconds()))) {
         pending.deinit(current.allocator);current.pending_session_show=null;return;
     }
     const executor=current.executorForWorkspace(pending.workspace) orelse {sessionShowError(current,pending.dispatch,"Window closed");pending.deinit(current.allocator);current.pending_session_show=null;return;};
@@ -2311,11 +3199,14 @@ fn notificationActivated(_: *gio.SimpleAction, parameter: ?*glib.Variant, app: *
     const current = if (state) |*value| value else return;
     if (current.app != app) return;
     const target = std.mem.span((parameter orelse return).getString(null));
-    const executor = current.executorForWorkspace(target) orelse return;
+    const parsed = std.json.parseFromSlice(attention_interaction.Notice, current.allocator, target, .{ .allocate = .alloc_always }) catch return;
+    var retained = false;
+    defer if (!retained) parsed.deinit();
+    const notice = parsed.value;
+    const executor = current.executorForWorkspace(notice.workspace_id) orelse return;
     const window = executor.managed_window orelse return;
     const controller = ensureWindowController(current, window) orelse return;
-    controller.presentInboxSummary();
-    requestInbox(current);
+    retained = controller.presentAttention(parsed);
 }
 
 fn notifyInboxAttention(current: *State) void {
@@ -2323,7 +3214,7 @@ fn notifyInboxAttention(current: *State) void {
     var visible: std.ArrayList([]const u8) = .empty;
     defer visible.deinit(current.allocator);
     for (current.controllers.items) |controller| {
-        if (controller.isVisible() and controller.active_tab == .layout and controller.host_window.as(gtk.Widget).getVisible() != 0) {
+        if (controller.isVisible() and controller.active_tab == .layout and !controller.sessions_visible and controller.host_window.as(gtk.Widget).getVisible() != 0) {
             if (current.controllerExecutor(controller.controller_id)) |executor| {
                 if (executor.nativeWorkspaceSnapshot()) |workspace| visible.append(current.allocator, workspace.workspace_id) catch return;
             }
@@ -2340,9 +3231,11 @@ fn notifyInboxAttention(current: *State) void {
         const icon = gio.ThemedIcon.new("com.polarealm.PolarStation");
         defer icon.unref();
         notification.setIcon(icon.as(gio.Icon));
-        const workspace = current.allocator.dupeZ(u8, notice.workspace_id) catch continue;
-        defer current.allocator.free(workspace);
-        notification.setDefaultActionAndTargetValue("app.polar-station-inbox", glib.Variant.newString(workspace));
+        const target = std.json.Stringify.valueAlloc(current.allocator, notice, .{}) catch continue;
+        defer current.allocator.free(target);
+        const action = current.allocator.dupeSentinel(u8, target, 0) catch continue;
+        defer current.allocator.free(action);
+        notification.setDefaultActionAndTargetValue("app.polar-station-inbox", glib.Variant.newString(action));
         const id = std.fmt.allocPrintSentinel(current.allocator, "polar-station-attention-{s}", .{notice.workspace_id}, 0) catch continue;
         defer current.allocator.free(id);
         current.app.as(gio.Application).sendNotification(id, notification);
@@ -2358,6 +3251,7 @@ fn observeNativeInboxAttention(current: *State) void {
     for (catalog.workspaces) |workspace| {
         for (workspace.tabs) |tab| for (tab.panes) |pane| {
             const attention = current.session_cache.attention(pane.execution_target_id, pane.tmux_session_id) orelse continue;
+            if (attention.primary_source == .program_status) continue;
             const token = std.fmt.allocPrint(alloc, "{s}:{d}", .{ workspace.workspace_id, workspace.workspace_revision }) catch return;
             observations.append(alloc, .{ .origin = .{
                 .workspace_id = workspace.workspace_id, .tab_id = tab.id, .pane_id = pane.id,
@@ -2387,7 +3281,8 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
         );
         return;
     };
-    defer request.deinit();
+    var queued = false;
+    defer if (!queued) request.deinit();
 
     const requested_workspace = workspace_relay.scopeWorkspaceId(&request) catch null;
     const executor = if (requested_workspace) |id| current.executorForWorkspace(id) orelse current.activeExecutor() else current.activeExecutor();
@@ -2476,6 +3371,11 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
         return;
     }
 
+    if (!request.command.isRead() and current.pending_relay != null) {
+        sendWorkspaceRelayError(current, &request, initial_revision, "workspace_busy", "An earlier Workspace edit is pending", true);
+        return;
+    }
+    const admitted = current.executor.persistence_revision;
     applyWorkspaceRelayCommand(current, executor, &request, initial) catch |apply_error| {
         const revision = if (executor.nativeWorkspaceSnapshot()) |snapshot|
             snapshot.workspace_revision
@@ -2493,10 +3393,36 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
         return;
     };
 
-    const accepted_catalog = executor.nativeWorkspaceCatalog() orelse {
+    if (current.executor.persistence_revision != admitted) {
+        current.pending_relay = .{ .request = request, .revision = current.executor.persistence_revision, .initial = initial_revision };
+        queued = true;
+        return;
+    }
+    sendCommittedRelay(current, &request, initial_revision, executor.nativeWorkspaceCatalog());
+}
+
+fn completePendingRelay(current: *State, failed: bool) void {
+    var pending = current.pending_relay orelse return;
+    if (current.executor.acknowledged_revision != pending.revision) return;
+    current.pending_relay = null;
+    defer pending.request.deinit();
+    if (failed) {
+        sendWorkspaceRelayError(current, &pending.request, pending.initial, "workspace_update_failed", "Workspace update failed. Refresh before retrying.", true);
+        return;
+    }
+    var result = current.executor.nativeWorkspaceCatalog();
+    if (workspace_relay.scopeWorkspaceId(&pending.request) catch null) |id| {
+        if (result) |*catalog| catalog.selected_workspace_id = id;
+    }
+    sendCommittedRelay(current, &pending.request, pending.initial, result);
+}
+
+fn sendCommittedRelay(current: *State, request: *const workspace_relay.Request, initial_revision: u64,
+    catalog: ?@import("native_workspace_store.zig").Catalog) void {
+    const accepted_catalog = catalog orelse {
         sendWorkspaceRelayError(
             current,
-            &request,
+            request,
             initial_revision,
             "desktop_workspace_unavailable",
             "Polar Station lost its native Workspace",
@@ -2506,13 +3432,13 @@ fn handleWorkspaceRelay(current: *State, payload: []const u8) void {
     };
     const response = workspace_relay.encodeSuccess(
         current.allocator,
-        &request,
+        request,
         accepted_catalog,
         &current.session_cache,
     ) catch return;
     defer current.allocator.free(response);
     current.client.sendJson(response) catch {};
-    current.renderControllers();
+    if (request.command != .get_session_tabs) current.renderControllers();
 }
 
 fn applyWorkspaceRelayCommand(
@@ -2522,11 +3448,11 @@ fn applyWorkspaceRelayCommand(
     snapshot: @import("workspace_rendering.zig").Snapshot,
 ) !void {
     switch (request.command) {
-        .get_catalog, .get_workspace, .open => {},
+        .get_catalog, .get_workspace, .get_session_tabs, .open => {},
         else => for (current.controllers.items) |controller| controller.prepareTerminalFocus(false),
     }
     switch (request.command) {
-        .get_catalog, .get_workspace, .open => {},
+        .get_catalog, .get_workspace, .get_session_tabs, .open => {},
         .repair => try executor.repairNativeWorkspace(),
         .select_workspace => |workspace_id| {
             _ = try executor.applyNativeWorkspaceAction(
@@ -2723,6 +3649,7 @@ fn pendingControlEffect(
         .update_connection, .check_connection => .connection_update,
         .set_workspace_ssh_target => .ssh_target,
         .create_session, .create_codex_session, .create_agent_session => .session_create,
+        .restart_codex => .session_restart,
         .rename_session, .rename_agent_session => .session_rename,
         .kill_session, .end_agent_session => .session_kill,
         .session_editor => .session_editor,
@@ -2754,6 +3681,7 @@ fn presentAcceptedControlEffect(
     current: *State,
     effect: PendingControlEffect,
     payload: []const u8,
+    registered: ?controller_model.SessionIdentity,
 ) void {
     if (effect.kind == .diagnostics) { diagnosticsComplete(current, effect.controller_id, effect.end_token, payload, null); return; }
     const controller = controllerById(
@@ -2764,7 +3692,8 @@ fn presentAcceptedControlEffect(
         .connection_update => controller.connectionResult(null),
         .ssh_target => controller.sshTargetAccepted(),
         .quick_create => {},
-        .session_create => controller.sessionCreateAccepted(),
+        .session_create, .session_restart => controller.sessionCreateAccepted(),
+        .session_registration, .resume_lookup => unreachable,
         .session_rename => controller.renameAccepted(),
         .session_kill => controller.sessionEndResult(effect.end_token, null),
         .diagnostics => unreachable,
@@ -2775,8 +3704,32 @@ fn presentAcceptedControlEffect(
             const parsed = std.json.parseFromSlice(control_center_intent.SessionReplacementSelection, current.allocator, json, .{}) catch return;
             defer parsed.deinit();
             const executor = current.controllerExecutor(effect.controller_id) orelse return;
-            _ = executor.applyNativeWorkspaceAction(.{ .use_existing_session = parsed.value }) catch |err| {
-                current.controller_model.setLocalError(if (err == error.AlreadyAssignedInWorkspace) "Already assigned in this Workspace" else if (err == error.WorkspaceChanged) "The selected Workspace changed. Choose the Session again." else "The Workspace could not be saved; the lost record was kept.");
+            const stable = registered orelse {
+                current.controller_model.setLocalError("The Host did not register the replacement. Refresh Sessions.");
+                return;
+            };
+            if (!std.mem.eql(u8, stable.execution_target_id, parsed.value.execution_target_id) or
+                !std.mem.startsWith(u8, stable.tmux_session_id, "station-session-")) {
+                current.controller_model.setLocalError("Invalid replacement Session.");
+                return;
+            }
+            var selection = parsed.value;
+            selection.replacement.tmux_session_id = stable.tmux_session_id;
+            if (executor.nativeWorkspaceSnapshot()) |workspace| {
+                if (std.mem.eql(u8, workspace.workspace_id, selection.workspace_id) and
+                    workspace.sessionPane(selection.execution_target_id, selection.tmux_session_id) != null)
+                {
+                    if (workspace.preferredSessionPane(selection.replacement.execution_target_id, selection.replacement.tmux_session_id)) |pane| {
+                        activateSessionLocation(selection.workspace_id, pane.id, controller) catch |err| {
+                            current.controller_model.setLocalError(@errorName(err));
+                            current.renderControllers();
+                        };
+                        return;
+                    }
+                }
+            }
+            _ = executor.applyNativeWorkspaceAction(.{ .use_existing_session = selection }) catch |err| {
+                current.controller_model.setLocalError(if (err == error.WorkspaceChanged) "The selected Workspace changed. Choose the Session again." else "The Workspace could not be saved; the lost record was kept.");
                 current.renderControllers();
                 return;
             };
@@ -2789,6 +3742,7 @@ fn presentRejectedControlEffect(
     current: *State,
     effect: PendingControlEffect,
     message: ?[]const u8,
+    code: ?[]const u8,
 ) void {
     if (effect.kind == .quick_create) {
         reportQuickCreateError(current, message orelse "Creation result is unknown. Refresh Sessions before retrying.");
@@ -2801,10 +3755,16 @@ fn presentRejectedControlEffect(
         .connection_update => controller.connectionResult(message orelse "Connection save failed."),
         .ssh_target => controller.sshTargetRejected(),
         .session_create => controller.sessionCreateRejected(message),
+        .session_restart => controller.sessionCreateRejected(message orelse "Restart result is unknown. Refresh before retrying."),
+        .session_registration => placementFailure(current, effect.controller_id, effect.end_token, message orelse "Session registration interrupted. Refresh Sessions."),
+        .resume_lookup => {
+            if (controller.editor_submission == effect.end_token and controller.session_create_window != null)
+                controller.sessionCreateRejected(message orelse "The Host could not check the existing Session.");
+        },
         .session_rename => controller.renameRejected(message),
         .session_kill => controller.sessionEndResult(effect.end_token, message orelse "Session end result is unknown. Refresh before retrying."),
         .diagnostics => unreachable,
-        .session_editor => controller.sessionEditorFailure(effect.selection_json orelse return, message orelse "The Station Host connection was interrupted. Retry the request."),
+        .session_editor => controller.sessionEditorFailure(effect.selection_json orelse return, message orelse "The Station Host connection was interrupted. Retry the request.", code),
         .session_replacement => current.controller_model.setLocalError(message orelse "Session replacement did not complete. Refresh Sessions before retrying."),
         .session_retirement => {
             const text = std.fmt.allocPrint(current.allocator, "Workspace saved; the lost record could not be removed. {s}", .{message orelse "Refresh Sessions before retrying."}) catch return;
@@ -2819,7 +3779,7 @@ fn rejectPendingControlEffect(
     effect: PendingControlEffect,
 ) void {
     releaseCreationReservation(current, effect);
-    presentRejectedControlEffect(current, effect, null);
+    presentRejectedControlEffect(current, effect, null, null);
 }
 
 fn rejectAllPendingControlEffects(current: *State) void {
@@ -2840,17 +3800,16 @@ fn clearPendingControlEffects(current: *State) void {
     current.pending_control_effects.clearRetainingCapacity();
 }
 
-fn codexServerStarted(raw:?*anyopaque,controller_id:u64,token:u64,message:?[]const u8) void {
-    const current:*State=@ptrCast(@alignCast(raw orelse return));
-    if(controllerById(current,controller_id)) |controller| controller.editorInput(.{.type="server_started",.token=token,.@"error"=message});
-}
 fn sendControllerRequest(
     current: *State,
     controller_id: u64,
     action: controller_pane.Action,
 ) void {
+    sendControllerRequestChecked(current, controller_id, action, false);
+}
+
+fn sendControllerRequestChecked(current: *State, controller_id: u64, action: controller_pane.Action, resume_checked: bool) void {
     if (current.quitting) return;
-    if(action==.start_local_codex){const value=action.start_local_codex;current.codex_window.startLocalServer(value.owner_host_id,value.endpoint_id,controller_id,value.token);return;}
     const executor = current.controllerExecutor(controller_id) orelse return;
     if (action == .invoke_action and (std.mem.eql(u8, action.invoke_action.action_id, "workspace.window.new") or std.mem.eql(u8, action.invoke_action.action_id, "native.open_local_terminal"))) {
         var decision = executor.lifecycleDecision("new_window", null) catch return;
@@ -2921,10 +3880,33 @@ fn sendControllerRequest(
             current.codex_window.present(.{ .execution_target = value.execution_target_id, .tmux_session_id = value.tmux_session_id });
             return;
         },
-        .inbox_refresh => {
-            requestInbox(current);
+        .columbus_search => |search| {
+            if(std.mem.eql(u8,search.kind,"search")){
+                sendColumbus(current,controller_id,.{.kind="search",.query=search.query,.offset=search.offset,.limit=30});
+            }else if(std.mem.eql(u8,search.kind,"explorer")){
+                const controller=controllerById(current,controller_id) orelse return;
+                if(controller.columbus_page)|page|if(std.mem.eql(u8,page.value.response.result.kind,"answer")){
+                    if (page.value.response.result.view_id.len > 0) {
+                        controller.columbus_page_generation = controller.columbus_generation;
+                        const supported = if (page.value.response.result.display) |display| display.result_page_version == 1 else false;
+                        if(controller.columbus_result_socket)|old|controller.allocator.free(old);
+                        controller.columbus_result_socket=if(supported) controller.allocator.dupe(u8,current.client.socket_path) catch null else null;
+                        const kind:[]const u8=if(controller.columbus_result_socket!=null) "review_result_page" else "review_explorer";
+                        sendColumbus(current,controller_id,.{.kind=kind,.view_id=page.value.response.result.view_id});return;
+                    }
+                    var sources:std.ArrayList(controller_pane.Controller.ColumbusSource)=.empty;
+                    defer sources.deinit(current.allocator);
+                    for(page.value.response.result.hits)|hit|sources.append(current.allocator,hit.source) catch return;
+                    sendColumbus(current,controller_id,.{.kind="explorer",.query=search.query,.sources=sources.items});return;
+                };
+                sendColumbus(current,controller_id,.{.kind="explorer",.query=search.query,.sources=&.{}});
+            }else if(std.mem.eql(u8,search.kind,"prepare_search")){
+                const controller=controllerById(current,controller_id) orelse return;
+                sendColumbus(current,controller_id,.{.kind=search.kind,.query=search.query,.target=controller.columbus_filing_target});
+            }else sendColumbus(current,controller_id,.{.kind=search.kind,.query=search.query});
             return;
         },
+        .columbus_chunk => |chunk| {sendColumbus(current,controller_id,.{.kind="explorer_chunk",.digest=chunk.digest,.offset=chunk.offset});return;},
         .inbox_reply => |value| {
             const request_id = nextRequestId(current) orelse return;
             defer current.allocator.free(request_id);
@@ -2944,7 +3926,7 @@ fn sendControllerRequest(
         .inbox_approve => |value| {
             const request_id = nextRequestId(current) orelse return;
             defer current.allocator.free(request_id);
-            const nonce = std.fmt.allocPrint(current.allocator, "linux-approval-{d}-{d}", .{ std.os.linux.getpid(), std.time.nanoTimestamp() }) catch return;
+            const nonce = std.fmt.allocPrint(current.allocator, "linux-approval-{d}-{d}", .{ std.os.linux.getpid(), @as(i64, @intCast(std.Io.Timestamp.now(global.io(), .real).toNanoseconds())) }) catch return;
             defer current.allocator.free(nonce);
             const mode = if (current.settings_model.projection()) |projection|
                 projection.appearance.terminal_delivery_mode
@@ -2993,10 +3975,39 @@ fn sendControllerRequest(
             native_id = newNativeWorkspaceId(current.allocator) catch return;
             value.tab_id = native_id.?;
         },
+        .place_sessions => |value| {
+            requestPlacement(current, controller_id, value.workspace_id, value.tab_id, value.sessions, value.editor_token) catch |err|
+                placementFailure(current, controller_id, value.editor_token, @errorName(err));
+            current.renderControllers();
+            return;
+        },
         .toggle_session_assignment => |*value| {
             if (value.tab_id == null) {
                 value.tab_id = executor.nativeSelectedTabId() orelse
                     return;
+            }
+            if (sessionViewExecutor(current, executor, value.execution_target_id, value.tmux_session_id)) |owner| {
+                if (owner != executor) {
+                    const pane = owner.nativePaneIdForSession(value.execution_target_id, value.tmux_session_id) orelse return;
+                    _ = owner.applyNativeWorkspaceAction(.{ .activate_pane = .{ .pane_id = pane } }) catch |err| {
+                        current.controller_model.setLocalError(@errorName(err));
+                        current.renderControllers();
+                        return;
+                    };
+                    if (owner.managed_window) |window| window.as(gtk.Window).present();
+                    current.renderControllers();
+                    return;
+                }
+            }
+            const id: controller_model.SessionIdentity = .{ .execution_target_id = value.execution_target_id, .tmux_session_id = value.tmux_session_id };
+            if (executor.nativePaneIdForSessionInTab(value.tab_id.?, value.execution_target_id, value.tmux_session_id) == null and
+                (registrationFor(current, id) != null or std.mem.startsWith(u8, value.tmux_session_id, "$")))
+            {
+                const workspace = executor.nativeWorkspaceSnapshot() orelse return;
+                requestPlacement(current, controller_id, workspace.workspace_id, value.tab_id.?, &.{id}, 0) catch |err|
+                    current.controller_model.setLocalError(@errorName(err));
+                current.renderControllers();
+                return;
             }
             ipc_client.trace(54, value.tab_id.?, 0);
             if (value.pane_id == null) {
@@ -3034,6 +4045,8 @@ fn sendControllerRequest(
         std.log.warn("Polar Station native action rejected: {s}", .{@errorName(native_error)});
         current.controller_model.setLocalError(if (native_error == error.PhysicalRepairPending)
             "Layout saved; terminal view is waiting for repair"
+        else if (native_error == error.SessionAlreadyOpen)
+            "This Session is already open in this Tab."
         else
             @errorName(native_error));
         current.renderControllers();
@@ -3043,7 +4056,6 @@ fn sendControllerRequest(
         return;
     };
     if (native_applied) {
-        if (effective_action == .select_workspace) retireEndedExecutorPanes(current, executor);
         observeNativeInboxAttention(current);
         current.renderControllers();
         if (effective_action == .rename_tab or effective_action == .rename_workspace) {
@@ -3080,6 +4092,70 @@ fn sendControllerRequest(
         else => {},
     }
     const projection = current.controller_model.projection() orelse return;
+    var resume_remaining: std.ArrayList([]const u8) = .empty;
+    defer resume_remaining.deinit(current.allocator);
+    if (effective_action == .create_agent_session) {
+        const job = &effective_action.create_agent_session;
+        if (std.mem.eql(u8, job.mode, "resume") and !job.open_local_cli and job.codex_options == null) {
+            if (controllerById(current, controller_id)) |controller| {
+                const workspace_id = controller.session_create_workspace_id orelse
+                    return controller.sessionCreateRejected("The Workspace that opened Resume is unavailable.");
+                const tab_id = controller.session_create_tab_id orelse
+                    return controller.sessionCreateRejected("The Tab that opened Resume is unavailable.");
+                const snapshot = executor.nativeWorkspaceSnapshot() orelse
+                    return controller.sessionCreateRejected("The Workspace that opened Resume is unavailable.");
+                if (!std.mem.eql(u8, snapshot.workspace_id, workspace_id)) {
+                    controller.sessionCreateRejected("The Tab that opened Resume is unavailable.");
+                    return;
+                }
+                const destination = snapshot.tab(tab_id) orelse
+                    return controller.sessionCreateRejected("The Tab that opened Resume is unavailable.");
+                const single = [_][]const u8{job.session_id orelse ""};
+                const selected = if (job.session_ids.len != 0) job.session_ids else
+                    if (job.session_id != null) single[0..] else &.{};
+                var existing: std.ArrayList(controller_model.SessionIdentity) = .empty;
+                defer existing.deinit(current.allocator);
+                for (selected) |id| {
+                    if (existingResumeSession(projection, job.execution_target_id, job.provider, job.endpoint_id, id)) |session| {
+                        existing.append(current.allocator, session) catch return;
+                    } else {
+                        for (resume_remaining.items) |pending| {
+                            if (std.mem.eql(u8, pending, id)) break;
+                        } else resume_remaining.append(current.allocator, id) catch return;
+                    }
+                }
+                if (resume_remaining.items.len != 0 and !resume_checked) {
+                    requestResumeProjection(current, controller, effective_action) catch
+                        controller.sessionCreateRejected("The Host could not check the existing Sessions.");
+                    return;
+                }
+                var placement = @import("workspace_lifecycle.zig").planPanePlacement(
+                    current.allocator, destination.*, existing.items,
+                    executor.sessionPaneReservations(tab_id, ""), resume_remaining.items.len,
+                ) catch return;
+                defer placement.deinit();
+                if (placement.value.full) {
+                    controller.sessionCreateRejected("The original Tab has insufficient room for the selected Sessions.");
+                    return;
+                }
+                if (existing.items.len != 0) {
+                    executor.completeResumePlacement(workspace_id, tab_id, existing.items, selected.len == 1) catch |err| {
+                        controller.sessionCreateRejected(resumePlacementMessage(err));
+                        return;
+                    };
+                    if (resume_remaining.items.len == 0) {
+                        current.pending_resume = .{ .controller = controller.controller_id, .token = controller.editor_submission, .revision = current.executor.persistence_revision };
+                        current.renderControllers();
+                        return;
+                    }
+                }
+                if (resume_remaining.items.len != 0) {
+                    job.session_ids = resume_remaining.items;
+                    job.session_id = resume_remaining.items[0];
+                }
+            }
+        }
+    }
     var request_id = nextRequestId(current) orelse return;
     defer current.allocator.free(request_id);
     if (effective_action == .create_session or effective_action == .create_agent_session or effective_action == .create_codex_session) {
@@ -3116,7 +4192,7 @@ fn sendControllerRequest(
         }
         if (effective_action == .session_editor) {
             effect.selection_json = std.json.Stringify.valueAlloc(current.allocator, .{
-                .kind = if (effective_action.session_editor.ending) "shared_end" else if (effective_action.session_editor.shared) "shared_editor" else effective_action.session_editor.request.type,
+                .kind = if (effective_action.session_editor.connections) "connections" else if (effective_action.session_editor.ending) "shared_end" else if (effective_action.session_editor.shared) "shared_editor" else effective_action.session_editor.request.type,
                 .generation = effective_action.session_editor.generation,
             }, .{}) catch return;
         }
@@ -3136,7 +4212,13 @@ fn sendControllerRequest(
                 }
                 const pane_id = newNativeWorkspaceId(current.allocator) catch return;
                 defer current.allocator.free(pane_id);
-                effect.selection_json = std.json.Stringify.valueAlloc(current.allocator, QuickCreateCapture{ .workspace_id = workspace_id, .tab_id = tab_id, .pane_id = pane_id }, .{}) catch return;
+                effect.selection_json = std.json.Stringify.valueAlloc(current.allocator, QuickCreateCapture{
+                    .workspace_id = workspace_id,
+                    .tab_id = tab_id,
+                    .pane_id = pane_id,
+                    .resuming = effective_action == .create_agent_session and
+                        std.mem.eql(u8, effective_action.create_agent_session.mode, "resume"),
+                }, .{}) catch return;
                 executor.reserveSessionPanes(pane_id, tab_id, count) catch {
                     current.allocator.free(effect.selection_json.?);
                     current.controller_model.setLocalError("This Tab has insufficient room for the selected Sessions (maximum nine Panes).");
@@ -3187,7 +4269,7 @@ fn reportQuickCreateError(current: *State, message: []const u8) void {
 }
 
 fn showNativeError(current: *State, window: *Window, title: [:0]const u8, message: []const u8) void {
-    const text = current.allocator.dupeZ(u8, message) catch return;
+    const text = current.allocator.dupeSentinel(u8, message, 0) catch return;
     defer current.allocator.free(text);
     const dialog = adw.MessageDialog.new(window.as(gtk.Window), title, text);
     dialog.addResponse("close", "Close");
@@ -3201,7 +4283,7 @@ fn quickCreateErrorClosed(dialog: *adw.MessageDialog, _: [*:0]const u8, _: ?*any
     dialog.as(gtk.Window).destroy();
 }
 
-const QuickCreateCapture = struct { workspace_id: []const u8, tab_id: []const u8, pane_id: []const u8 };
+const QuickCreateCapture = struct { workspace_id: []const u8, tab_id: []const u8, pane_id: []const u8, resuming: bool = false };
 
 fn releaseCreationReservation(current: *State, effect: PendingControlEffect) void {
     if (effect.kind != .session_create and effect.kind != .quick_create) return;
@@ -3215,8 +4297,8 @@ fn beginQuickCreate(current: *State, window: *Window, codex: bool) bool {
     const projection = current.controller_model.projection() orelse return false;
     const enabled = projection.action(if (codex) "session.quick.create.codex" else "session.quick.create.shell") orelse return false;
     if (!enabled.enabled) return false;
-    const target = executor.quickCreateTarget(window) catch |err| {
-        reportQuickCreateError(current, if (err == error.TabFull) "This Tab already has nine Panes." else "The current managed terminal is unavailable. Select a Pane and try again.");
+    const target = executor.quickCreateTarget(window) catch {
+        reportQuickCreateError(current, "The current managed terminal is unavailable. Select a Pane and try again.");
         current.renderControllers();
         return true;
     };
@@ -3275,21 +4357,179 @@ fn beginQuickCreate(current: *State, window: *Window, codex: bool) bool {
     return true;
 }
 
+const PlacementCapture = struct {
+    workspace_id: []const u8,
+    tab_id: []const u8,
+    sessions: []const controller_model.SessionIdentity,
+    indices: []const usize,
+};
+
+fn registrationFor(current: *State, id: controller_model.SessionIdentity) ?controller_model.SessionReplacement {
+    const projection = current.controller_model.projection() orelse return null;
+    for (projection.sessions.rows) |row| {
+        if (std.mem.eql(u8, row.identity.execution_target_id, id.execution_target_id) and
+            std.mem.eql(u8, row.identity.tmux_session_id, id.tmux_session_id)) return row.registration;
+    }
+    return null;
+}
+
+fn requestPlacement(current: *State, controller_id: u64, workspace: []const u8, tab: []const u8,
+    sessions: []const controller_model.SessionIdentity, editor_token: u64) !void {
+    const executor = current.executorForWorkspace(workspace) orelse return error.WorkspaceChanged;
+    var indices: std.ArrayList(usize) = .empty;
+    defer indices.deinit(current.allocator);
+    var registrations: std.ArrayList(controller_model.SessionReplacement) = .empty;
+    defer registrations.deinit(current.allocator);
+    for (sessions, 0..) |id, i| {
+        if (registrationFor(current, id)) |selection| {
+            try registrations.append(current.allocator, selection);
+            try indices.append(current.allocator, i);
+        } else if (std.mem.startsWith(u8, id.tmux_session_id, "$")) return error.RefreshSessions;
+    }
+    if (indices.items.len == 0) return commitPlacement(current, controller_id, editor_token, executor, workspace, tab, sessions);
+    const request_id = nextRequestId(current) orelse return error.OutOfMemory;
+    errdefer current.allocator.free(request_id);
+    const captured = try std.json.Stringify.valueAlloc(current.allocator, PlacementCapture{
+        .workspace_id = workspace, .tab_id = tab, .sessions = sessions, .indices = indices.items,
+    }, .{});
+    errdefer current.allocator.free(captured);
+    const payload = try control_center_intent.encodeSessionRegistration(current.allocator, request_id, current.frontend_instance_id, registrations.items);
+    defer current.allocator.free(payload);
+    try current.pending_control_effects.put(current.allocator, request_id, .{
+        .kind = .session_registration, .controller_id = controller_id, .selection_json = captured, .end_token = editor_token,
+    });
+    errdefer _ = current.pending_control_effects.remove(request_id);
+    try current.client.sendJson(payload);
+}
+
+fn completeRegistration(current: *State, effect: PendingControlEffect, outcome: protocol.ControlCenterResponseOutcome) !void {
+    const parsed = try std.json.parseFromSlice(PlacementCapture, current.allocator, effect.selection_json.?, .{});
+    defer parsed.deinit();
+    const saved = parsed.value;
+    const batch = outcome.batch orelse return error.SessionRegistrationFailed;
+    if (batch.value.len != saved.indices.len) return error.SessionRegistrationFailed;
+    const sessions = try current.allocator.dupe(controller_model.SessionIdentity, saved.sessions);
+    defer current.allocator.free(sessions);
+    for (batch.value, saved.indices) |item, index| {
+        if (item.@"error") |failure| {
+            placementFailure(current, effect.controller_id, effect.end_token, failure.message);
+            return;
+        }
+        const session = item.session orelse return error.SessionRegistrationFailed;
+        if (!std.mem.eql(u8, sessions[index].execution_target_id, session.execution_target_id) or
+            !std.mem.startsWith(u8, session.tmux_session_id, "station-session-")) return error.SessionRegistrationFailed;
+        sessions[index] = session;
+    }
+    const executor = current.executorForWorkspace(saved.workspace_id) orelse return error.WorkspaceChanged;
+    try commitPlacement(current, effect.controller_id, effect.end_token, executor, saved.workspace_id, saved.tab_id, sessions);
+}
+
+fn placementFailure(current: *State, controller_id: u64, token: u64, message: []const u8) void {
+    if (token != 0) {
+        const controller = controllerById(current, controller_id) orelse return;
+        if (controller.editor_submission == token) controller.sessionCreateRejected(message);
+    } else current.controller_model.setLocalError(message);
+}
+
+fn commitPlacement(current: *State, controller_id: u64, token: u64, executor: *presentation_executor.Executor,
+    workspace: []const u8, tab: []const u8, sessions: []const controller_model.SessionIdentity) !void {
+    if (token == 0) return executor.appendSessions(workspace, tab, sessions);
+    const controller = controllerById(current, controller_id) orelse return;
+    if (controller.editor_submission != token or controller.session_create_window == null) return;
+    try executor.completeResumePlacement(workspace, tab, sessions, true);
+    current.pending_resume = .{ .controller = controller_id, .token = token, .revision = current.executor.persistence_revision };
+}
+
+fn requestResumeProjection(current: *State, controller: *controller_pane.Controller, action: controller_pane.Action) !void {
+    var pending = current.pending_control_effects.valueIterator();
+    while (pending.next()) |entry| {
+        if (entry.kind == .resume_lookup and entry.controller_id == controller.controller_id and entry.end_token == controller.editor_submission)
+            return;
+    }
+    const request_id = nextRequestId(current) orelse return error.OutOfMemory;
+    errdefer current.allocator.free(request_id);
+    const captured = try std.json.Stringify.valueAlloc(current.allocator, action, .{});
+    errdefer current.allocator.free(captured);
+    const payload = try control_center_intent.encodeGetProjection(current.allocator, request_id, current.frontend_instance_id);
+    defer current.allocator.free(payload);
+    try current.pending_control_effects.put(current.allocator, request_id, .{
+        .kind = .resume_lookup,
+        .controller_id = controller.controller_id,
+        .end_token = controller.editor_submission,
+        .selection_json = captured,
+    });
+    errdefer _ = current.pending_control_effects.remove(request_id);
+    try current.client.sendJson(payload);
+}
+
+fn existingResumeSession(
+    projection: *const controller_model.Projection,
+    target: []const u8,
+    provider: []const u8,
+    endpoint: ?[]const u8,
+    id: []const u8,
+) ?controller_model.SessionIdentity {
+    if (std.mem.eql(u8, provider, "codex")) {
+        for (projection.agent_sessions) |agent| {
+            if (std.mem.eql(u8, target, agent.execution_target_id) and
+                std.mem.eql(u8, endpoint orelse "", agent.endpoint_id) and
+                std.mem.eql(u8, id, agent.thread_id) and agent.terminals.len == 1) {
+                const session = agent.terminals[0];
+                for (projection.sessions.rows) |row| {
+                    if (row.transport_status == .online and row.registration == null and
+                        std.mem.startsWith(u8, session.tmux_session_id, "station-session-") and
+                        std.mem.eql(u8, row.original_agent_id orelse "", id) and
+                        std.mem.eql(u8, row.identity.execution_target_id, session.execution_target_id) and
+                        std.mem.eql(u8, row.identity.tmux_session_id, session.tmux_session_id)) return session;
+                }
+            }
+        }
+    } else if (std.mem.eql(u8, provider, "claude")) {
+        for (projection.sessions.rows) |row| {
+            if (std.mem.eql(u8, row.identity.execution_target_id, target) and
+                row.registration == null and std.mem.startsWith(u8, row.identity.tmux_session_id, "station-session-") and
+                std.mem.eql(u8, row.session_kind, "claude_plane") and
+                std.mem.eql(u8, row.original_agent_id orelse "", id) and row.transport_status == .online)
+                return row.identity;
+        }
+    }
+    return null;
+}
+
+fn resumePlacementMessage(err: anyerror) []const u8 {
+    return switch (err) {
+        error.TabFull => "The original Tab has insufficient room for the selected Sessions.",
+        error.UnknownTab, error.WorkspaceChanged, error.NativeWorkspaceUnavailable => "The Tab that opened Resume is unavailable.",
+        error.SessionAlreadyOpen => "This Session is open in another Workspace.",
+        else => "The Session could not be attached to the original Tab.",
+    };
+}
+
 fn completeQuickCreate(current: *State, effect: PendingControlEffect, outcome: protocol.ControlCenterResponseOutcome) bool {
     if (outcome.batch) |batch| {
         const capture = std.json.parseFromSlice(QuickCreateCapture, current.allocator, effect.selection_json orelse return false, .{}) catch return false;
         defer capture.deinit();
         const saved = capture.value;
         const executor = current.executorForWorkspace(saved.workspace_id) orelse return false;
+        const snapshot = executor.nativeWorkspaceSnapshot() orelse return false;
+        _ = snapshot.tab(saved.tab_id) orelse {
+            reportQuickCreateError(current, "The Tab that opened Resume is unavailable.");
+            return false;
+        };
+        var references = std.heap.ArenaAllocator.init(current.allocator);
+        defer references.deinit();
+        const alloc = references.allocator();
         var sessions: std.ArrayListUnmanaged(controller_model.SessionIdentity) = .empty;
-        defer sessions.deinit(current.allocator);
         var failed = false;
         for (batch.value) |item| {
-            if (item.session) |session| sessions.append(current.allocator, session) catch return false;
+            if (item.session) |session| {
+                sessions.append(alloc, session) catch return false;
+            }
             if (item.@"error") |failure| { failed = true; current.controller_model.setLocalError(failure.message); }
         }
-        executor.appendSessions(saved.workspace_id, saved.tab_id, sessions.items) catch {
-            reportQuickCreateError(current, "Sessions are available in the list, but the original Tab is unavailable or full."); return false;
+        executor.completeResumePlacement(saved.workspace_id, saved.tab_id, sessions.items, saved.resuming and batch.value.len == 1) catch |err| {
+            reportQuickCreateError(current, resumePlacementMessage(err));
+            return false;
         };
         if (controllerById(current, effect.controller_id)) |controller| controller.sessionBatchCompleted(batch.value);
         current.renderControllers();
@@ -3305,15 +4545,30 @@ fn completeQuickCreate(current: *State, effect: PendingControlEffect, outcome: p
     const executor = current.executorForWorkspace(saved.workspace_id) orelse return false;
     const snapshot = executor.nativeWorkspaceSnapshot() orelse return false;
     const tab = snapshot.tab(saved.tab_id);
-    if (!std.mem.eql(u8, snapshot.workspace_id, saved.workspace_id) or tab == null or tab.?.panes.len >= 9) {
+    if (!std.mem.eql(u8, snapshot.workspace_id, saved.workspace_id) or tab == null) {
         reportQuickCreateError(current, "Session created, but the original Tab is unavailable or full. Add it from Sessions.");
         return false;
     }
+    if (saved.resuming) {
+        executor.completeResumePlacement(saved.workspace_id, saved.tab_id, &.{session}, true) catch |err| {
+            reportQuickCreateError(current, resumePlacementMessage(err));
+            return false;
+        };
+        current.renderControllers();
+        return true;
+    }
     if (executor.nativePaneIdForSessionInTab(saved.tab_id, session.execution_target_id, session.tmux_session_id)) |existing| {
-        if (std.mem.eql(u8, snapshot.selected_tab_id, saved.tab_id)) {
+        if (std.mem.eql(u8, snapshot.selected_tab_id, saved.tab_id) and
+            !std.mem.eql(u8, executor.nativeSelectedPaneId(saved.tab_id) orelse "", existing)) {
             _ = executor.applyNativeWorkspaceAction(.{ .activate_pane = .{ .pane_id = existing } }) catch return false;
         }
         return true;
+    }
+    var placement = @import("workspace_lifecycle.zig").planPanePlacement(current.allocator, tab.?.*, &.{session}, 0, 0) catch return false;
+    defer placement.deinit();
+    if (placement.value.full) {
+        reportQuickCreateError(current, "Session is available in Sessions, but the original Tab is full.");
+        return false;
     }
     const focus = if (activeGhosttyWindow(current.app)) |window| blk: {
         const selected = executor.quickCreateTarget(window) catch break :blk false;
@@ -3339,7 +4594,7 @@ fn completeQuickCreate(current: *State, effect: PendingControlEffect, outcome: p
 
 fn newNativeWorkspaceId(allocator: std.mem.Allocator) ![]u8 {
     var bytes: [16]u8 = undefined;
-    std.crypto.random.bytes(&bytes);
+    global.io().random(&bytes);
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     return std.fmt.allocPrint(
@@ -3434,6 +4689,13 @@ fn resourceFileInput(current:*State,input:anytype) void {
             const selected=current.resources_panel.prefillFile(dict.string(access,"execution_target_id"),dict.string(access,"remote_directory"),dict.string(access,"source_path"),dict.string(effect,"request_id"));
             defer if(selected) |id| current.allocator.free(id);
             if(ensureWindowController(current,window)) |controller| controller.openSettings(.{.page="resources",.resource=selected});
+        }else if(std.mem.eql(u8,kind,"browse_remote_directory")){
+            const window=current.resource_file_presentation.sourceWindow() orelse continue;
+            const location=dict.field(effect,"location");
+            openLgpContent(current, window, .{
+                .kind = .file_browser,
+                .location = .{ .target_id = dict.string(location,"target_id"), .path = dict.string(location,"path") },
+            }, null) catch |err| current.resources_panel.showError(@errorName(err));
         }else if(std.mem.eql(u8,kind,"open_local_file")){
             const id=dict.string(effect,"request_id");
             const window=current.resource_file_presentation.sourceWindow() orelse {resourceFileInput(current,.{.type="cancel_request",.request_id=id});continue;};
@@ -3454,6 +4716,7 @@ fn filePresentationAction(action:@import("file_open_presentation.zig").Action) v
     switch(action){
         .cancel=>|id|{native_file_launcher.cancel(.terminal);resourceFileInput(current,.{.type="cancel_request",.request_id=id});},
         .retry=>|id|resourceFileInput(current,.{.type="retry",.request_id=id}),
+        .edit=>|value|resourceFileInput(current,.{.type="edit_reference",.request_id=value.id,.text=value.text}),
         .choose=>|choice|resourceFileInput(current,.{.type="choose",.request_id=choice.id,.index=choice.index}),
         .mapping=>|choice|resourceFileInput(current,.{.type="mapping_decision",.request_id=choice.id,.confirmed=choice.confirmed}),
     }
@@ -3476,7 +4739,7 @@ fn openSelectedFileInWindow(window:*Window) void {
 pub fn openResourceFile(value:[]const u8,source:?*@import("../class/surface.zig").Surface) bool {
     resourceFileTrace("native-reference");
     const current=if(state) |*v| v else return false;
-    const c=@cImport({@cInclude("polar_station_desktop_client.h");});
+    const c=@import("polar_station_c");
     if(!c.polar_station_file_input_valid(value.ptr,value.len))return false;
     native_file_launcher.cancel(.terminal);
     resourceFileTrace("reference-parsed");
@@ -3496,7 +4759,7 @@ pub fn openResourceFile(value:[]const u8,source:?*@import("../class/surface.zig"
     requestResourcesProjection(current);return true;
 }
 fn resourceFileTrace(stage: []const u8) void {
-    if (std.posix.getenv("POLAR_STATION_TRACE_DIR") != null)
+    if (global.environ().getPosix("POLAR_STATION_TRACE_DIR") != null)
         std.log.info("Polar Station file open: {s}", .{stage});
 }
 fn requestResourceFile(current:*State) void {
@@ -3504,7 +4767,56 @@ fn requestResourceFile(current:*State) void {
     resourceFileInput(current,.{.type="refresh",.request_id=id});
 }
 
+pub fn sendAttachmentRequest(bytes: []const u8) ?[]u8 {
+    const current = if (state) |*value| value else return null;
+    return sendFileBrowser(current, bytes);
+}
+pub fn hasFileBrowser(window: *Window, id: []const u8) bool {
+    const current = if (state) |*value| value else return false;
+    const entry = current.file_browsers.get(id) orelse return false;
+    return entry.pane.window == window.as(gtk.Window);
+}
+
+fn sendFileBrowser(context: ?*anyopaque, bytes: []const u8) ?[]u8 {
+    const current: *State = @ptrCast(@alignCast(context orelse return null));
+    if (current.closing or current.backend_state != .ready) return null;
+    const request = std.json.parseFromSlice(std.json.Value, current.allocator, bytes, .{}) catch return null;
+    defer request.deinit();
+    const id = nextRequestId(current) orelse return null;
+    const payload = resources.encodeFileBrowser(current.allocator, id, request.value) catch {
+        current.allocator.free(id);
+        return null;
+    };
+    defer current.allocator.free(payload);
+    current.client.sendJson(payload) catch {
+        current.allocator.free(id);
+        return null;
+    };
+    return id;
+}
+
+fn routeFileBrowserResponse(current: *State, payload: []const u8) bool {
+    if (current.file_browsers.count() == 0 and current.lgp == null) return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, current.allocator, payload, .{}) catch return false;
+    defer parsed.deinit();
+    const response = file_browser.field(parsed.value, "response");
+    const id = file_browser.str(response, "request_id");
+    if (current.lgp) |lgp| {
+        var bars = lgp.composers.valueIterator();
+        while (bars.next()) |bar| {
+            var drafts = bar.*.attachmentDrafts.valueIterator();
+            while (drafts.next()) |draft| if (draft.*.accept(id, response)) return true;
+        }
+    }
+    var panes = current.file_browsers.valueIterator();
+    while (panes.next()) |entry| {
+        if (entry.pane.accept(id, response)) return true;
+    }
+    return false;
+}
+
 fn handleResourcesResponse(current: *State, payload: []const u8) void {
+    if (routeFileBrowserResponse(current, payload)) return;
     var outcome = current.resources_model.applyResponse(payload) catch return;
     defer outcome.deinit(current.allocator);
     if(outcome.kind==.file_open){
@@ -3580,7 +4892,57 @@ fn resetResourcesRefresh(current: *State) void {
     }
 }
 
+fn failColumbusPrompt(current: *State, message: []const u8) void {
+    if (current.columbus_prompt_request) |id| current.allocator.free(id);
+    current.columbus_prompt_request = null;
+    if (current.prompt_editor) |editor| editor.input(.{ .type = if (current.columbus_prompt_saving) @as([]const u8,"columbus_complete") else "columbus_load_failed", .@"error" = message });
+}
+
+pub fn sendColumbusPrompt(value: std.json.Value) void {
+    const current = if (state) |*v| v else return;
+    current.columbus_prompt_saving = value != .null;
+    if (current.columbus_prompt_request) |previous| current.allocator.free(previous);
+    current.columbus_prompt_request = nextRequestId(current);
+    const id = current.columbus_prompt_request orelse { failColumbusPrompt(current,"Could not allocate request"); return; };
+    const field = @import("dictate.zig").field;
+    const payload = (if (value == .null)
+        settings.encodeRead(current.allocator,id,.{ .kind="get_columbus_prompt" })
+    else settings.encodeMutation(current.allocator,id,@intCast(field(value,"revision").integer),.{ .kind="update_columbus_prompt", .instruction=field(value,"instruction") })) catch |err| {
+        failColumbusPrompt(current,@errorName(err)); return;
+    };
+    defer current.allocator.free(payload);
+    current.client.sendJson(payload) catch |err| failColumbusPrompt(current,@errorName(err));
+}
+
 fn handleSettingsResponse(current: *State, payload: []const u8) void {
+    if (current.columbus_prompt_request) |expected| {
+        const parsed = std.json.parseFromSlice(std.json.Value, current.allocator, payload, .{}) catch return;
+        defer parsed.deinit();
+        const wire = @import("dictate.zig");
+        const response = wire.field(parsed.value,"response");
+        if (std.mem.eql(u8,expected,wire.string(response,"request_id"))) {
+            const result = wire.field(response,"result");
+            if (!std.mem.eql(u8,wire.string(result,"kind"),"columbus_prompt")) {
+                failColumbusPrompt(current,wire.string(wire.field(result,"error"),"message"));
+                return;
+            }
+            current.allocator.free(expected);
+            current.columbus_prompt_request = null;
+            if (current.prompt_editor) |editor| editor.input(.{
+                .type=if (current.columbus_prompt_saving) @as([]const u8,"columbus_complete") else "columbus_snapshot",
+                .settings=wire.field(result,"settings"), .default_instruction=wire.field(result,"default_instruction"), .output_schema=wire.field(result,"output_schema"),
+            });
+            return;
+        }
+    }
+    if (std.json.parseFromSlice(settings.TmuxPreviewReply, current.allocator, payload, .{ .ignore_unknown_fields = true, .allocate = .alloc_always })) |reply| {
+        const request_id = reply.value.response.request_id;
+        if (std.mem.startsWith(u8, request_id, settings.tmux_preview_prefix)) {
+            current.settings_panel.finishTmuxPreview(request_id, reply);
+            return;
+        }
+        reply.deinit();
+    } else |_| {}
     current.settings_panel.edit_lease.complete(payload);
     current.settings_model.applyResponse(payload) catch return;
     if (current.settings_model.projection()) |projection| {
@@ -3596,7 +4958,9 @@ fn handleSettingsResponse(current: *State, payload: []const u8) void {
             applyControllerSettings(current, controller);
         }
     }
+    if (current.settings_model.provider_result) |summary| current.settings_panel.showProviderResult(summary);
     if (current.settings_model.codexNotifyStatus()) |status| current.settings_panel.renderCodexNotifyStatus(status);
+    refreshTmuxStatusPreview(current);
 }
 
 fn applyControllerSettings(current: *State, controller: *controller_pane.Controller) void {
@@ -3623,42 +4987,12 @@ fn requestSettingsProjection(current: *State) void {
     current.client.sendJson(payload) catch |err| current.settings_panel.showError(@errorName(err));
 }
 
-fn requestInbox(current: *State) void {
-    if (current.backend_state != .ready) return;
-    if (current.inbox_refresh.request() == .request_projection) emitInboxRequest(current);
-}
-
-fn emitInboxRequest(current: *State) void {
-    const request_id = nextRequestId(current) orelse return;
-    defer current.allocator.free(request_id);
-    const payload = inbox.encodeGetPage(current.allocator, request_id) catch { current.inbox_refresh.failed(); return; };
-    defer current.allocator.free(payload);
-    current.inbox_refresh_request_id = current.allocator.dupe(u8, request_id) catch { current.inbox_refresh.failed(); return; };
-    current.client.sendJson(payload) catch {
-        current.allocator.free(current.inbox_refresh_request_id.?); current.inbox_refresh_request_id = null;
-        current.inbox_refresh.failed();
-    };
-}
-
 fn handleInboxResponse(current: *State, payload: []const u8) void {
-    const Header = struct { response: struct { request_id: []const u8 } };
-    const header = std.json.parseFromSlice(Header, current.allocator, payload, .{ .ignore_unknown_fields = true }) catch return;
-    defer header.deinit();
-    const completes_read = if (current.inbox_refresh_request_id) |id| std.mem.eql(u8, id, header.value.response.request_id) else false;
-    if (completes_read) { current.allocator.free(current.inbox_refresh_request_id.?); current.inbox_refresh_request_id = null; }
-    defer if (completes_read and current.inbox_refresh.complete() == .request_projection) { emitInboxRequest(current); };
-    const is_page = std.mem.indexOf(u8, payload, "\"kind\":\"page\"") != null;
-    var prior_revision: ?u64 = null;
-    if (current.inbox_model.page()) |page| {
-        for (page.messages) |message| {
-            if (std.mem.indexOf(u8, payload, message.id) != null) {
-                prior_revision = message.revision;
-                break;
-            }
-        }
-    }
     const delivery = current.inbox_model.applyResponse(payload) catch return;
-    if (is_page) notifyInboxAttention(current);
+    if (current.inbox_model.page() != null) {
+        notifyInboxAttention(current);
+        return;
+    }
     if (delivery) |value| {
         const delivery_state: []const u8 = blk: {
             const executor = current.executorForWorkspace(value.origin.workspace_id) orelse break :blk "failed_before_write";
@@ -3675,7 +5009,7 @@ fn handleInboxResponse(current: *State, payload: []const u8) void {
         };
         const request_id = nextRequestId(current) orelse return;
         defer current.allocator.free(request_id);
-        const revision = (prior_revision orelse 0) + 1;
+        const revision = value.approved_revision;
         const receipt = inbox.encodeReceipt(
             current.allocator,
             request_id,
@@ -3687,7 +5021,6 @@ fn handleInboxResponse(current: *State, payload: []const u8) void {
         current.client.sendJson(receipt) catch {};
     }
     current.renderControllers();
-    if (delivery == null and !is_page) requestInbox(current);
 }
 
 fn settingsAction(context: ?*anyopaque, action: settings_panel.Action) void {
@@ -3712,10 +5045,20 @@ fn settingsAction(context: ?*anyopaque, action: settings_panel.Action) void {
             openSettingsRoute(current,.{.page="connectors"});
             return;
         },
-        .open_diagnostics => { openSettingsRoute(current,.{.page="setup",.remote=false}); return; },
+        .open_voice_input, .open_voice_account, .open_voice_test => {
+            const section: []const u8 = switch (action) {
+                .open_voice_input => "voice_input_device",
+                .open_voice_account => "voice_account",
+                .open_voice_test => "voice_trial",
+                else => unreachable,
+            };
+            openSettingsRoute(current, .{ .page = "setup", .remote = false, .section = section });
+            return;
+        },
         .open_resources => { openSettingsRoute(current,.{.page="resources"});requestResourcesProjection(current);return; },
         .open_connections => { openSettingsRoute(current,.{.page="connections"});return; },
         .open_workspace_font => { openSettingsRoute(current,.{.page="workspace"});return; },
+        .preview_tmux_status_bar => { refreshTmuxStatusPreview(current); return; },
         else => {},
     }
     if (current.backend_state != .ready) {
@@ -3726,24 +5069,250 @@ fn settingsAction(context: ?*anyopaque, action: settings_panel.Action) void {
     defer current.allocator.free(request_id);
     const current_revision = (current.settings_model.projection() orelse return).revision;
     current.settings_panel.edit_lease.observe(current_revision);
-    const section:?@import("settings_edit.zig").Section=switch(action){.appearance=>.appearance,.attention=>.attention,.monitoring=>.monitoring,.session_summary=>.session_summary,else=>null};
+    const section:?@import("settings_edit.zig").Section=switch(action){.appearance, .theme_selection, .chat_send_mode=>.appearance,.tmux_status_bar=>.tmux_status_bar,.attention=>.attention,.monitoring=>.monitoring,.session_summary=>.session_summary,else=>null};
     const revision=if(section)|value| current.settings_panel.edit_lease.begin(value,request_id) orelse return else current_revision;
     const payload = switch (action) {
         .reload => settings.encodeGetProjection(current.allocator, request_id),
-        .appearance => |value| settings.encodeUpdateAppearance(current.allocator, request_id, revision, value),
+        .appearance => |value| settings.encodeAppearancePatch(current.allocator, request_id, revision, "controls", .{
+            .layout_map_width = value.layout_map_width,
+            .layout_map_visible = value.layout_map_visible,
+            .inbox_visible = value.inbox_visible,
+            .interface_text_scale_percent = value.interface_text_scale_percent,
+            .terminal_delivery_mode = value.terminal_delivery_mode,
+            .lgp_cache = value.lgp_cache,
+            .chat_send_mode = value.chat_send_mode,
+        }),
+        .theme_selection => |value| settings.encodeAppearancePatch(current.allocator, request_id, revision, "theme", value),
+        .chat_send_mode => |value| settings.encodeAppearancePatch(current.allocator, request_id, revision, "chat_send_mode", value),
+        .tmux_status_bar => |value| encodeWorkspaceTmuxStatusBar(current, request_id, revision, value),
         .attention => |value| settings.encodeUpdateAttention(current.allocator, request_id, revision, value),
         .monitoring => |value| settings.encodeUpdateMonitoring(current.allocator, request_id, revision, value),
         .session_summary => |value| settings.encodeUpdateSessionSummary(current.allocator, request_id, revision, value),
         .test_summary => |value| settings.encodeTestSessionSummary(current.allocator, request_id, value),
         .inspect_codex_notify => settings.encodeGetCodexNotifyStatus(current.allocator, request_id),
-        .configure_codex_notify => settings.encodeConfigureCodexNotify(current.allocator, request_id),
-        .open_workspace_font, .open_connections, .open_resources, .open_diagnostics, .open_codex, .open_connectors, .voice_changed, .voice_observed, .voice_shortcuts, .dictate_recover, .dictate_deleted => unreachable,
-    } catch return;
+        .open_workspace_font, .open_connections, .open_resources, .open_voice_input, .open_voice_account, .open_voice_test, .open_codex, .open_connectors, .voice_changed, .voice_observed, .voice_shortcuts, .dictate_recover, .dictate_deleted, .preview_tmux_status_bar => unreachable,
+    } catch |err| {
+        if (section != null) current.settings_panel.edit_lease.failed(request_id);
+        current.settings_panel.showError(if (err == error.WorkspaceUnavailable) "The selected workspace or pane changed. Review the preview and save again." else @errorName(err));
+        return;
+    };
     defer current.allocator.free(payload);
     current.client.sendJson(payload) catch |err| {
         current.settings_panel.edit_lease.disconnected();
         current.settings_panel.showError(@errorName(err));
     };
+}
+
+fn selectedTmuxPreviewBinding(current: *State, window: *Window) ?settings.TmuxPreviewTarget {
+    const executor = current.executorForWindow(window) orelse return null;
+    const workspace = executor.nativeWorkspaceSnapshot() orelse return null;
+    const selected = executor.nativeSelectedPaneId(workspace.selected_tab_id) orelse return null;
+    const tab = workspace.tab(workspace.selected_tab_id) orelse return null;
+    const pane = tab.pane(selected) orelse return null;
+    if (!pane.isTerminal() or pane.execution_target_id.len == 0 or pane.tmux_session_id.len == 0) return null;
+    return .{
+        .binding = .{ .execution_target = pane.execution_target_id, .tmux_session_id = pane.tmux_session_id, .source = pane.source },
+        .workspace_name = workspace.workspace_name,
+    };
+}
+
+fn refreshTmuxStatusPreview(current: *State) void {
+    if (current.backend_state != .ready) return;
+    const root = current.settings_panel.tmuxPreviewRoot() orelse return;
+    const window = gobject.ext.cast(Window, root.as(gobject.Object)) orelse return;
+    const binding = selectedTmuxPreviewBinding(current, window) orelse {
+        current.settings_panel.clearTmuxPreview();
+        return;
+    };
+    const key = std.json.Stringify.valueAlloc(current.allocator, binding, .{}) catch return;
+    defer current.allocator.free(key);
+    const revision = if (current.settings_model.projection()) |projection| projection.revision else 0;
+    if (current.settings_panel.tmux_preview_binding) |previous| {
+        if (std.mem.eql(u8, previous, key) and current.settings_panel.tmux_preview_revision == revision) return;
+    }
+    const sequence = nextRequestId(current) orelse return;
+    defer current.allocator.free(sequence);
+    const id = std.fmt.allocPrint(current.allocator, "{s}{s}", .{ settings.tmux_preview_prefix, sequence }) catch return;
+    defer current.allocator.free(id);
+    const payload = settings.encodeTmuxPreview(current.allocator, id, binding) catch return;
+    defer current.allocator.free(payload);
+    current.settings_panel.beginTmuxPreview(key, id, revision) catch return;
+    current.client.sendJson(payload) catch current.settings_panel.finishTmuxPreview(id, null);
+}
+
+fn encodeWorkspaceTmuxStatusBar(current: *State, request_id: []const u8, revision: u64, fields: []const []const u8) ![]u8 {
+    var sessions: std.ArrayList(settings.WorkspaceSessionBinding) = .empty;
+    defer sessions.deinit(current.allocator);
+    const root = current.settings_panel.tmuxPreviewRoot() orelse return error.WorkspaceUnavailable;
+    const window = gobject.ext.cast(Window, root.as(gobject.Object)) orelse return error.WorkspaceUnavailable;
+    const executor = current.executorForWindow(window) orelse return error.WorkspaceUnavailable;
+    const workspace = executor.nativeWorkspaceSnapshot() orelse return error.WorkspaceUnavailable;
+    for (workspace.tabs) |tab| for (tab.panes) |pane| {
+        if (!pane.isTerminal() or pane.execution_target_id.len == 0 or pane.tmux_session_id.len == 0) continue;
+        try sessions.append(current.allocator, .{
+            .execution_target = pane.execution_target_id,
+            .tmux_session_id = pane.tmux_session_id,
+            .source = pane.source,
+        });
+    };
+    var purpose: ?settings.TmuxPurposeEdit = null;
+    if (current.settings_panel.tmuxPurposeDraft()) |text| {
+        const target = selectedTmuxPreviewBinding(current, window) orelse return error.WorkspaceUnavailable;
+        const key = try std.json.Stringify.valueAlloc(current.allocator, target, .{});
+        defer current.allocator.free(key);
+        const current_binding = current.settings_panel.tmux_preview_binding orelse return error.WorkspaceUnavailable;
+        if (!std.mem.eql(u8, key, current_binding)) return error.WorkspaceUnavailable;
+        purpose = .{ .pane = target.binding, .text = text };
+    }
+    return settings.encodeUpdateTmuxStatusBar(current.allocator, request_id, revision, fields, sessions.items, workspace.workspace_name, purpose);
+}
+
+pub const FooterPane = @import("control_center/model.zig").PaneChoice;
+pub const FooterTarget = struct { id: []const u8, label: [:0]const u8 };
+pub const FooterTab = struct { id: []const u8, rows: []const FooterPane, targets: []const FooterTarget };
+
+pub fn footerAction(window: *Window, tab_id: []const u8, pane_id: []const u8, number: usize, action: @import("control_center/intent.zig").Action) !void {
+    const current = if (state) |*value| value else return error.NotStarted;
+    const executor = current.executorForWindow(window) orelse return error.NoWorkspace;
+    if (!std.mem.eql(u8, executor.nativeSelectedTabId() orelse return, tab_id)) return;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
+    const tab = snapshot.tab(tab_id) orelse return;
+    if (number == 0 or number > tab.panes.len or !std.mem.eql(u8, tab.panes[number - 1].id, pane_id)) return;
+    var command = action;
+    if (command == .move_pane) {
+        const destination = snapshot.tab(command.move_pane.to_tab_id) orelse return;
+        command.move_pane.to_index = destination.panes.len;
+    }
+    _ = try executor.applyNativeWorkspaceAction(command);
+}
+
+pub fn footerPanes(window: *Window, arena: std.mem.Allocator) !FooterTab {
+    const current = if (state) |*value| value else return error.NotStarted;
+    const executor = current.executorForWindow(window) orelse return error.NoWorkspace;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return error.NoWorkspace;
+    const tab = snapshot.tab(executor.nativeSelectedTabId() orelse snapshot.selected_tab_id) orelse return error.NoWorkspace;
+    var targets: std.ArrayList(FooterTarget) = .empty;
+    for (snapshot.tabs, 0..) |target, index| {
+        if (std.mem.eql(u8, tab.id, target.id)) continue;
+        try targets.append(arena, .{
+            .id = try arena.dupe(u8, target.id),
+            .label = try std.fmt.allocPrintSentinel(arena, "{d}  {s}", .{ index + 1, target.title }, 0),
+        });
+    }
+    return .{
+        .targets = targets.items,
+        .id = try arena.dupe(u8, tab.id),
+        .rows = try @import("native_workspace_view.zig").paneChoices(arena, tab.*, current.client.workspace_source),
+    };
+}
+
+pub fn filePane(window: *Window, id: []const u8) ?*file_browser.Pane {
+    const current = if (state) |*value| value else return null;
+    const entry = current.file_browsers.get(id) orelse return null;
+    return if (entry.pane.window == window.as(gtk.Window)) entry.pane else null;
+}
+
+pub fn historyBrowser(window:*Window,id:[]const u8) ?*file_browser.Pane {
+    const current=if(state)|*value| value else return null;
+    const entry=current.file_browsers.get(id) orelse return null;
+    if(entry.pane.window!=window.as(gtk.Window) or !entry.pane.historyActive())return null;
+    return entry.pane;
+}
+
+pub fn fileDraft(browser: *file_browser.Pane) ?*@import("agent_attachments.zig").Draft {
+    const current = if (state) |*value| value else return null;
+    const window = gobject.ext.cast(Window,browser.window.as(gobject.Object)) orelse return null;
+    const composer = (current.lgp orelse return null).ensureWindow(window) catch return null;
+    if (filePane(window, composer.pane_id orelse return null) != browser) return null;
+    return composer.attachments;
+}
+
+pub fn historyBarChanged(browser:*file_browser.Pane,clear:?[]const u8) void {
+    const current=if(state)|*value| value else return;
+    const window=gobject.ext.cast(Window,browser.window.as(gobject.Object)) orelse return;
+    const lgp=current.lgp orelse return;
+    const composer=lgp.ensureWindow(window) catch return;
+    const id=composer.pane_id orelse return;
+    const entry=current.file_browsers.get(id) orelse return;
+    if(entry.pane!=browser)return;
+    if(clear) |prompt|{
+        composer.clearHistoryPrompt(prompt);
+    }else lgp.hooks().nonInput(window,id);
+}
+
+fn fileBrowserPressed(_: *gtk.GestureClick, _: c_int, _: f64, _: f64, browser: *file_browser.Pane) callconv(.c) void {
+    const current = if (state) |*value| value else return;
+    const window = gobject.ext.cast(Window, browser.window.as(gobject.Object)) orelse return;
+    const executor = current.executorForWindow(window) orelse return;
+    const tab = executor.nativeSelectedTabId() orelse return;
+    var entries = current.file_browsers.iterator();
+    while (entries.next()) |entry| {
+        if (entry.value_ptr.pane != browser) continue;
+        const id = entry.key_ptr.*;
+        if (!std.mem.eql(u8, executor.nativeSelectedPaneId(tab) orelse "", id)) chooseFooterPane(window, tab, id);
+        return;
+    }
+}
+
+pub fn chooseFooterPane(window: *Window, tab: []const u8, id: []const u8) void {
+    const current = if (state) |*value| value else return;
+    const executor = current.executorForWindow(window) orelse return;
+    if (!std.mem.eql(u8, executor.nativeSelectedTabId() orelse return,tab)) return;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
+    _ = (snapshot.tab(tab) orelse return).pane(id) orelse return;
+    const owned = current.allocator.dupe(u8,id) catch return;
+    defer current.allocator.free(owned);
+    if (current.file_browsers.get(owned)) |file| {
+        if (file.pane.window != window.as(gtk.Window)) return;
+        _ = executor.applyNativeWorkspaceAction(.{.select_pane=.{.pane_id=owned}}) catch return;
+        if (current.lgp) |lgp| lgp.hooks().nonInput(window,owned);
+        if (current.file_browsers.get(owned)) |entry| _ = entry.pane.table.as(gtk.Widget).grabFocus();
+    } else {
+        _ = executor.applyNativeWorkspaceAction(.{.activate_pane=.{.pane_id=owned}}) catch return;
+    }
+}
+
+fn toggleFileBrowser(current: *State, window: *Window) !void {
+    const executor = current.executorForWindow(window) orelse return;
+    const snapshot = executor.nativeWorkspaceSnapshot() orelse return;
+    const origin = executor.quickCreateTarget(window) catch return;
+    if (!std.mem.eql(u8, origin.tab_id, snapshot.selected_tab_id)) return;
+    const tab = snapshot.tab(origin.tab_id) orelse return;
+    const focus = window.as(gtk.Window).getFocus();
+    var first: ?[]const u8 = null;
+    var focused: ?[]const u8 = null;
+    for (tab.visual_pane_ids) |id| {
+        const pane = tab.pane(id) orelse continue;
+        const content = pane.content orelse continue;
+        if (content.kind != .file_browser) continue;
+        if (first == null) first = id;
+        const browser = current.file_browsers.get(id) orelse continue;
+        if (browser.pane.chooser != null or browser.pane.review != null) return;
+        if (focus) |widget| {
+            const surface = browser.display.surface.as(gtk.Widget);
+            if (widget == surface or widget.isAncestor(surface) != 0) focused = id;
+        }
+    }
+    switch (shortcuts.fileBrowserToggle(first != null, focused != null)) {
+        .open => {
+            var content = StationContent{ .kind = .file_browser };
+            if (current.lgp) |lgp| {
+                const composer = try lgp.ensureWindow(window);
+                if (composer.metadata) |m| {
+                    const policy = file_browser.field(m.value, "bar");
+                    const host = file_browser.str(policy, "host");
+                    const path = file_browser.str(policy, "directory");
+                    if (host.len != 0 and path.len != 0)
+                        content.location = .{ .target_id = host, .path = path };
+                }
+            }
+            return openLgpContent(current, window, content, null);
+        },
+        .focus => _ = try executor.applyNativeWorkspaceAction(.{ .activate_pane = .{ .pane_id = first.? } }),
+        .close => _ = try executor.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = focused orelse first.? } }),
+    }
+    current.native_dirty = true;
+    current.app.wakeup();
 }
 
 fn resourceAction(
@@ -3752,6 +5321,11 @@ fn resourceAction(
 ) void {
     const current: *State = @ptrCast(@alignCast(context orelse return));
     if(action==.cancel_file_open){clearResourceFile(current);return;}
+    if (action == .toggle_file_browser) {
+        const window = gobject.ext.cast(Window, action.toggle_file_browser.as(gobject.Object)) orelse return;
+        toggleFileBrowser(current, window) catch |err| current.resources_panel.showError(@errorName(err));
+        return;
+    }
     if (current.backend_state != .ready) {
         current.resources_panel.setBackendAvailable(false);
         return;
@@ -3760,7 +5334,7 @@ fn resourceAction(
     defer current.allocator.free(request_id);
     const projection = current.resources_model.projection();
     const payload = switch (action) {
-        .cancel_file_open => unreachable,
+        .cancel_file_open, .toggle_file_browser => unreachable,
         .reload => resources.encodeGetProjection(
             current.allocator,
             request_id,
@@ -3809,9 +5383,7 @@ fn backendBecameUnavailable(
     current.settings_panel.setBackendAvailable(false);
     for(current.controllers.items)|controller|{if(controller.connections)|connections|connections.codexDisconnected();}
     current.codex_window.disconnected();
-    current.inbox_refresh.disconnected();
-    if (current.inbox_refresh_request_id) |id| current.allocator.free(id);
-    current.inbox_refresh_request_id = null;
+    if (current.columbus_prompt_request != null) failColumbusPrompt(current, "Host disconnected");
     current.connector_window.disconnected();
     current.renderControllers();
     if (was_ready) rejectAllPendingControlEffects(current);

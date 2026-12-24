@@ -33,7 +33,38 @@ impl SessionClient {
         );
         Ok(())
     }
+    pub async fn resolve_terminal_binding(
+        &self,
+        binding: polar_station_protocol::PaneContentBindingV1,
+    ) -> Result<polar_station_protocol::TerminalBindingIdentityV1> {
+        self.target(binding.execution_target.as_str())?;
+        binding.validate()?;
+        let expected_target = binding.execution_target.clone();
+        let identity: polar_station_protocol::TerminalBindingIdentityV1 =
+            self.call(Request::ResolveTerminalBinding { binding }).await?;
+        anyhow::ensure!(
+            identity.execution_target == expected_target && identity.target_revision > 0,
+            "terminal binding resolution returned a different target"
+        );
+        identity.session.validate()?;
+        Ok(identity)
+    }
     async fn call<T: serde::de::DeserializeOwned>(&self, request: Request) -> Result<T> {
+        self.call_extension(EXTENSION, 1, serde_json::to_value(request)?).await
+    }
+
+    pub async fn mobile_owner(
+        &self,
+        request: polar_station_protocol::mobile_wire::MobileOwnerRequestV1,
+    ) -> Result<polar_station_protocol::mobile_wire::MobileOwnerStatusV1> {
+        self.call_extension(
+            polar_station_protocol::mobile_wire::MOBILE_OWNER_EXTENSION,
+            polar_station_protocol::mobile_wire::MOBILE_VERSION,
+            serde_json::to_value(request)?,
+        ).await
+    }
+
+    async fn call_extension<T: serde::de::DeserializeOwned>(&self, extension: &str, version: u16, payload: serde_json::Value) -> Result<T> {
         tokio::time::timeout(Duration::from_secs(30), async {
             let metadata = std::fs::symlink_metadata(&self.path)
                 .context("inspect the configured Station Host socket")?;
@@ -51,11 +82,11 @@ impl SessionClient {
             let request_id = "station-session-control";
             let frame = LocalClientFrame::ExtensionRequest {
                 request: LocalExtensionRequestV1 {
-                    extension: EXTENSION.into(),
-                    version: 1,
+                    extension: extension.into(),
+                    version,
                     request_id: request_id.into(),
                     timeout_ms: 30_000,
-                    payload: serde_json::to_value(request)?,
+                    payload,
                 },
             };
             crate::local_ipc::write_json_frame(&mut stream, &frame).await?;
@@ -67,14 +98,17 @@ impl SessionClient {
             };
             response.validate()?;
             anyhow::ensure!(
-                response.extension == EXTENSION
-                    && response.version == 1
+                response.extension == extension
+                    && response.version == version
                     && response.request_id == request_id,
                 "session response identity mismatch"
             );
             match response.result {
                 LocalExtensionResultV1::Success { payload } => Ok(serde_json::from_value(payload)?),
                 LocalExtensionResultV1::Rejected { error } => {
+                    if extension == polar_station_protocol::mobile_wire::MOBILE_OWNER_EXTENSION {
+                        anyhow::bail!("{}", error.message)
+                    }
                     anyhow::bail!("Station session request unconfirmed: {}", error.code)
                 }
                 _ => anyhow::bail!("Station session control is unavailable"),
@@ -86,6 +120,10 @@ impl SessionClient {
 }
 #[async_trait::async_trait]
 impl SessionBackend for SessionClient {
+    async fn resolve_input(&self, input: ResolveInput) -> Result<InputResolution> {
+        self.target(&input.target_id)?;
+        self.call(Request::ResolveInput { input }).await
+    }
     async fn show(&self, principal: &str, input: polar_station_session::ShowRequest) -> Result<polar_station_session::ShownSession> {
         self.target(&input.reference.target_id)?;
         self.call(Request::Show { principal: principal.into(), input }).await

@@ -35,6 +35,7 @@ struct Pending {
 pub struct PeerClient {
     scope: HostPeerScopeV1,
     host_id: String,
+    thread_changes: tokio::sync::broadcast::Receiver<(String, String)>,
     requests: mpsc::Sender<Pending>,
     connected: Arc<AtomicBool>,
     worker: tokio::task::JoinHandle<()>,
@@ -137,6 +138,7 @@ impl PeerClient {
         let connected = Arc::new(AtomicBool::new(true));
         let live = connected.clone();
         let transport = forward.clone();
+        let (thread_events, thread_changes) = tokio::sync::broadcast::channel(128);
         let worker = tokio::spawn(async move {
             let mut writer = writer;
             let mut reader = reader;
@@ -148,7 +150,7 @@ impl PeerClient {
                     pending = incoming.recv() => {
                         let Some(pending) = pending else { break };
                         if pending.reply.is_closed() { continue; }
-                        let result = tokio::time::timeout(Duration::from_secs(20), exchange(&mut socket, &mut writer, &mut reader, &pending.request, scope, &events, transport.as_deref())).await.unwrap_or(Err("peer_result_unknown"));
+                        let result = tokio::time::timeout(Duration::from_secs(20), exchange(&mut socket, &mut writer, &mut reader, &pending.request, scope, (&events, &thread_events), transport.as_deref())).await.unwrap_or(Err("peer_result_unknown"));
                         let failed = result.is_err();
                         let _ = pending.reply.send(result);
                         if failed { break; }
@@ -158,7 +160,7 @@ impl PeerClient {
                         match message {
                             Some(Ok(Message::Binary(frame))) => {
                                 let Ok(bytes) = reader.open(&frame) else { break };
-                                if !state_event(&bytes, scope, &events) { break; }
+                                if !state_event(&bytes, scope, (&events, &thread_events)) { break; }
                             }
                             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {},
                             _ => break,
@@ -183,11 +185,16 @@ impl PeerClient {
         Ok(Self {
             scope,
             host_id: host.into(),
+            thread_changes,
             requests,
             connected,
             worker,
             forward,
         })
+    }
+
+    pub(super) fn conversation_changes(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+        self.thread_changes.resubscribe()
     }
 
     pub fn connected(&self) -> bool {
@@ -345,7 +352,15 @@ async fn pairing_message<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| "peer_authentication_failed")?;
     Ok(message)
 }
-fn state_event(bytes: &[u8], scope: HostPeerScopeV1, events: &ApplicationStatePublisher) -> bool {
+type PeerEvents<'a> = (&'a ApplicationStatePublisher, &'a tokio::sync::broadcast::Sender<(String, String)>);
+
+fn state_event(bytes: &[u8], scope: HostPeerScopeV1, streams: PeerEvents<'_>) -> bool {
+    let (events, threads) = streams;
+    if let Ok(CodexPeerEvent::ConversationChanged { endpoint_id, thread_id }) = serde_json::from_slice(bytes) {
+        if scope != HostPeerScopeV1::ExecutionController { return false; }
+        let _ = threads.send((endpoint_id, thread_id));
+        return true;
+    }
     let Ok(LocalHostFrame::ApplicationStateChanged { api, .. }) =
         serde_json::from_slice::<LocalHostFrame>(bytes)
     else {
@@ -371,7 +386,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut EncryptedFrameReader,
     request: &ClientApplicationMessage,
     scope: HostPeerScopeV1,
-    events: &ApplicationStatePublisher,
+    events: PeerEvents<'_>,
     forward: Option<&SshSocketForward>,
 ) -> PeerResult<HostApplicationMessage> {
     let payload = serde_json::to_vec(request).map_err(|_| "invalid_peer_request")?;

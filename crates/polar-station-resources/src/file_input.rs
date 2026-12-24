@@ -26,6 +26,23 @@ pub struct DisplayRowBoundary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRecognitionTrace {
+    pub hit: usize,
+    pub rows: Vec<DisplayRowBoundary>,
+    pub logical: Option<FileLogicalText>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLogicalText {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_boundary_after_row: Option<usize>,
+    pub text: String,
+    pub hit: usize,
+    pub first_row: usize,
+    pub last_row: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileReferenceInput {
     /// Shared Rust result; the Host validates it without scanning the screen again.
@@ -34,6 +51,14 @@ pub enum FileReferenceInput {
         hit: usize,
         flavor: PathFlavor,
         recognized: RecognizedFileReference,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alternate: Option<Box<RecognizedFileReference>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correction: Option<Box<ResolvedFile>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        correction_scope_requested: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace: Option<Box<FileRecognitionTrace>>,
     },
     NativeMatch {
         text: String,
@@ -99,6 +124,13 @@ impl FileReferenceInput {
             | Self::Recognized { text, .. } => text,
         }
     }
+    pub fn recognized_references(&self) -> impl Iterator<Item = &FileReference> {
+        let (primary, alternate) = match self {
+            Self::Recognized { recognized, alternate, .. } => (Some(recognized), alternate.as_deref()),
+            _ => (None, None),
+        };
+        primary.into_iter().chain(alternate).map(|candidate| &candidate.reference)
+    }
     pub fn validate(&self) -> Result<(), FileOpenFailure> {
         let text = self.text();
         if text.is_empty()
@@ -118,26 +150,23 @@ impl FileReferenceInput {
                 hit,
                 flavor,
                 recognized,
+                alternate,
                 ..
             } => {
                 Self::validate_hit(text, *hit, &[])?;
-                let ranges = &recognized.ranges;
-                if ranges.is_empty()
-                    || !ranges.iter().any(|r| r.contains(*hit))
-                    || ranges.iter().any(|r| r.slice(text).is_none())
-                    || ranges.windows(2).any(|r| r[0].end > r[1].start)
-                    || crate::SourcePath::new(*flavor, &recognized.reference.path).is_err()
-                    || recognized
-                        .reference
-                        .location
-                        .as_ref()
-                        .is_some_and(|p| p.line == 0 || p.column == Some(0))
-                {
-                    return Err(FileOpenFailure::new(
-                        FileOpenStage::Capture,
-                        "invalid_match",
-                        "The recognized file reference is unavailable.",
-                    ));
+                for candidate in std::iter::once(recognized).chain(alternate.as_deref()) {
+                    let ranges = &candidate.ranges;
+                    if !ranges.iter().any(|r| r.contains(*hit))
+                        || ranges.iter().any(|r| r.slice(text).is_none())
+                        || ranges.windows(2).any(|r| r[0].end > r[1].start)
+                        || crate::SourcePath::new(*flavor, &candidate.reference.path).is_err()
+                        || candidate.reference.anchor.as_ref().is_some_and(|a| !a.valid_for(&candidate.reference.path) || candidate.reference.location.is_some())
+                        || candidate.reference.location.as_ref()
+                            .is_some_and(|p| p.line == 0 || p.column == Some(0))
+                    {
+                        return Err(FileOpenFailure::new(FileOpenStage::Capture, "invalid_match",
+                            "The recognized file reference is unavailable."));
+                    }
                 }
                 Ok(())
             }
@@ -199,6 +228,7 @@ pub struct ResolvedFile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FileAccessPlan {
+    BrowseRemote { location: crate::RemoteFileLocation },
     NativeLocal {
         local_path: String,
     },
@@ -235,12 +265,28 @@ pub struct FileOpenFailure {
     pub context: Option<Box<FileOpenContext>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub captured_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recognition_trace: Option<Box<FileRecognitionTrace>>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileOpenContext {
     pub origin: FileOrigin,
     pub paths: Vec<String>,
     pub local_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_alternate_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_checked_paths: Vec<String>,
+}
+impl FileOpenContext {
+    pub fn record_check(&mut self, path: &str) {
+        if self.checked_path.as_deref() == Some(path) || self.checked_alternate_path.as_deref() == Some(path) { return; }
+        if self.checked_path.is_none() { self.checked_path = Some(path.into()); }
+        else if self.checked_alternate_path.is_none() { self.checked_alternate_path = Some(path.into()); }
+        else if !self.additional_checked_paths.iter().any(|p| p == path) { self.additional_checked_paths.push(path.into()); }
+    }
 }
 impl FileOpenFailure {
     pub fn new(stage: FileOpenStage, code: &str, message: impl Into<String>) -> Self {
@@ -250,6 +296,7 @@ impl FileOpenFailure {
             message: message.into(),
             context: None,
             captured_text: None,
+            recognition_trace: None,
         }
     }
 

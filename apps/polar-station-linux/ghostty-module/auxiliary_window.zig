@@ -88,6 +88,7 @@ const std = @import("std");
 pub const EmbeddedHost = struct {
     context: ?*anyopaque = null,
     close: *const fn (?*anyopaque) void,
+    keep_editing: ?*const fn (?*anyopaque) void = null,
 };
 pub fn editorParent(window: *adw.Window) *gtk.Window {
     if (window.as(gobject.Object).getData("polar-station-editor-widget")) |raw| {
@@ -111,5 +112,12 @@ pub fn contentParent(app:*Application,widget:*gtk.Widget) ?*gtk.Window {
 pub fn closeContent(widget:*gtk.Widget) void {
     if(widget.as(gobject.Object).getData("polar-station-editor-host")) |raw| {
         const host:*EmbeddedHost=@ptrCast(@alignCast(raw));host.close(host.context);
+    }
+}
+
+pub fn keepEditingContent(widget: *gtk.Widget) void {
+    if (widget.as(gobject.Object).getData("polar-station-editor-host")) |raw| {
+        const host: *EmbeddedHost = @ptrCast(@alignCast(raw));
+        if (host.keep_editing) |notify| notify(host.context);
     }
 }

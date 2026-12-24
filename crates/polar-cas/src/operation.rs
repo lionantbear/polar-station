@@ -292,56 +292,6 @@ impl OperationGuard {
 
 #[async_trait]
 pub trait OperationCatalog: Catalog {
-    /// Ingest reuses this operation log and its execution guard. Older Catalog
-    /// adapters may explicitly omit the additive capability.
-    async fn begin_tree_ingest(
-        &self,
-        _request: &crate::ingest::TreeIngestRequest,
-        _storage: crate::ingest::TreeIngestStorage,
-    ) -> Result<crate::ingest::BeginTreeIngest> {
-        Err(Error::UnsupportedCapability)
-    }
-    async fn tree_ingest_operation(
-        &self,
-        _id: &OperationId,
-    ) -> Result<crate::ingest::TreeIngestOperation> {
-        Err(Error::UnsupportedCapability)
-    }
-    async fn prepare_tree_ingest(
-        &self,
-        _id: &OperationId,
-        _frozen: &crate::ingest::TreeIngestFrozen,
-    ) -> Result<()> {
-        Err(Error::UnsupportedCapability)
-    }
-    /// Members, complete input availability and checkpoint become visible in
-    /// one transaction. P itself was admitted by ordinary child Copy operations.
-    async fn commit_tree_ingest_storage(
-        &self,
-        _id: &OperationId,
-        _receipt: &crate::ingest::TreeIngestStorageReceipt,
-        _packed: &[(LocationId, crate::native_fs::VerifiedPackedMembers)],
-    ) -> Result<()> {
-        Err(Error::UnsupportedCapability)
-    }
-    async fn prepare_tree_ingest_meta(
-        &self,
-        _id: &OperationId,
-        _plan: &crate::hybrid_fs::HybridCompilePlan,
-    ) -> Result<()> {
-        Err(Error::UnsupportedCapability)
-    }
-    /// The existing Hybrid compiler has registered the exact variant. Final
-    /// Source->Tin binding and complete receipt commit atomically here.
-    async fn complete_tree_ingest(
-        &self,
-        _id: &OperationId,
-        _projection: &crate::hybrid_fs::HybridProjection,
-        _compilation_key: &str,
-        _meta_copy: &CopyReceipt,
-    ) -> Result<crate::ingest::TreeIngestReceipt> {
-        Err(Error::UnsupportedCapability)
-    }
     async fn begin_oci_projection(
         &self,
         request: &crate::oci::projection::OciProjectionRequest,

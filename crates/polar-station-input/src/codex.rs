@@ -154,7 +154,12 @@ impl InputEngine {
             present(view),
             self.codex_request(
                 owner,
-                CodexCommandV1::GetBindings,
+                CodexCommandV1::GetSessionBindings {
+                    target_id: selection.target.clone(),
+                    session_id: selection.session.clone(),
+                    managed_reference: selection.managed_reference.clone(),
+                    thread_id: selection.original_agent_id.clone(),
+                },
                 Pending::Bindings(selection),
             )?,
         ])
@@ -172,7 +177,7 @@ impl InputEngine {
                 self.codex.revision = 0;
                 // Refresh on the new transport; never replay a submission.
                 let mut effects = self.refresh_codex()?;
-                effects.extend(self.refresh_terminal_catalogs()?);
+                effects.extend(self.refresh_terminal_selections()?);
                 return Ok(effects);
             }
             Input::Disconnected { generation } if *generation == self.codex.generation => {
@@ -317,9 +322,11 @@ impl InputEngine {
                         let mut matching = bindings.into_iter().filter(|s| binding_matches(&selection, s));
                         match (matching.next(), matching.next()) {
                             (Some(state), None) => {
+                                let title = polar_station_session::thread_title(state.thread_name.as_deref(), state.metadata.preview.as_deref());
+                                self.generic.describe_thread(&selection.lease.window, title.as_deref());
                                 conversation_context = if self.reference_collection_enabled { recognition_context(state.metadata.preview.as_deref(), state.final_answer.as_deref()) } else { None };
                                 self.generic.project(&selection.lease.window,state.metadata.cwd.as_ref().map(|cwd|format!("/@host/{}/@target/{}{}",state.binding.owner_host_id,selection.target,cwd)));
-                                Destination::Codex(state.binding)
+                                Destination::from(state.binding)
                             }
                             (None, _) => Destination::Unavailable("Original Codex thread is not bound".into()),
                             (Some(_), Some(_)) => Destination::Unavailable("Multiple original Codex bindings match this pane".into()),
@@ -362,9 +369,9 @@ impl InputEngine {
                     // A rejected receipt query says nothing about an earlier
                     // send. Only a failed save/construction or Host receipt can
                     // release the immutable domain intent.
-                    let mut out=self.content.complete_idea_submission(&intent,result,false)?
+                    let effects=self.content.complete_idea_submission(&intent,result,false)?;
+                    let out=self.content_submission_effects(effects)?
                         .into_iter().map(|e|Effect::Content(Box::new(e))).collect();
-                    self.append_input_snapshot(&mut out);
                     return Ok(out);
                 }
                 if let CodexResultV1::Receipt {
@@ -379,7 +386,7 @@ impl InputEngine {
                             self.generic.resolve(&intent, receipt.clear_input)?
                         }
                         CodexSubmissionStatusV1::Rejected => {
-                            self.generic.reject(&intent,format!("Send failed: {}. Draft retained.",receipt.error_code.as_deref().unwrap_or(&receipt.label)))?
+                            self.generic.reject(&intent,format!("Send failed: {}. Use Send history to recover it.",receipt.error_code.as_deref().unwrap_or(&receipt.label)))?
                         }
                         _ => self.generic.submission_error(&intent,"Host has not confirmed the original send; Retry checks its status before continuing".into()),
                     }
@@ -415,7 +422,7 @@ fn binding_matches(selection: &Selection, state: &CodexStateV1) -> bool {
 
 /// Only already-observed text from the selected original thread; no history IO,
 /// tool output, system prompt or additional conversation store.
-fn recognition_context(preview: Option<&str>, final_answer: Option<&str>) -> Option<String> {
+pub(crate) fn recognition_context(preview: Option<&str>, final_answer: Option<&str>) -> Option<String> {
     let bounded =
         |text: &str, max: usize| text[..text.floor_char_boundary(max.min(text.len()))].to_owned();
     let preview = bounded(preview.unwrap_or_default(), 2048);

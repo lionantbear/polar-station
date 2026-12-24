@@ -1,8 +1,11 @@
 mod pty;
+#[cfg(unix)]
+mod program_status;
+pub(super) mod terminfo;
 mod lifetime;
 pub use lifetime::TerminalLifetimes;
 mod control;
-mod portable;
+use super::terminal_source as portable;
 pub use control::TerminalControl;
 mod registry;
 
@@ -10,7 +13,9 @@ pub use registry::TerminalConsumerRegistry;
 #[cfg(unix)]
 mod bridge;
 #[cfg(unix)]
-pub use bridge::{serve_bridge, TerminalServices};
+mod status;
+#[cfg(unix)]
+pub use bridge::{serve_bridge, serve_mobile_bridge, serve_read_only_bridge, TerminalServices};
 
 // Host-owned terminal Consumer state and backend PTY process.
 
@@ -29,6 +34,8 @@ use polar_station_protocol::{
     TMUX_EXECUTION_PATH,
 };
 use portable_pty::{CommandBuilder, PtySize};
+use polar_ssh::{SshConnectionLease, SshTerminal, SshTerminalSize};
+use crate::ssh_connection_manager::SshConnectionManager;
 use rand_core::RngCore;
 use tokio::sync::{mpsc, watch};
 
@@ -46,10 +53,23 @@ impl std::error::Error for TerminalSessionEnded {}
 #[derive(Default)]
 pub struct TerminalRetry {
     failures: usize,
+    ssh_wait: Option<&'static str>,
     pub deadline: Option<tokio::time::Instant>,
 }
 impl TerminalRetry {
+    pub(super) fn wait_for_ssh(&mut self, reason: Option<polar_ssh::RecoveryWait>) {
+        use polar_ssh::RecoveryWait::*;
+        self.reset();
+        self.ssh_wait = Some(match reason {
+            Some(Access) => "Unlock this Mac to reconnect.",
+            Some(Network) => "Waiting for a network connection…",
+            Some(Suspended) => "Waiting for this computer to wake…",
+            Some(Attention) => "Check SSH access in Remote hosts.",
+            None => "Reconnecting to the remote host…",
+        });
+    }
     pub fn failed(&mut self) {
+        if self.ssh_wait.is_some() { return; }
         self.deadline = [1, 2, 5, 10, 30]
             .get(self.failures)
             .map(|seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(*seconds));
@@ -68,6 +88,47 @@ pub struct TerminalAttachment {
     pub transport_generation: Option<SshTransportGenerationV1>,
 }
 
+/// Resolve a live reference using the same observation and provenance guards
+/// as attach. This acquires no PTY and does not grant authority to attach.
+pub async fn resolve_terminal_binding(
+    targets: &crate::target_registry::TargetRegistry,
+    ssh: &crate::ssh_connection_manager::SshConnectionManager,
+    lifecycle: &super::session_lifecycle::SessionLifecycle,
+    binding: &PaneContentBindingV1,
+) -> Result<polar_station_protocol::TerminalBindingIdentityV1> {
+    binding.validate()?;
+    let target_id = binding.execution_target.as_str();
+    if let Some(source) = &binding.source {
+        portable::check_host(targets, target_id, source)?;
+        anyhow::ensure!(source.session.is_some(), "Original Session identity unavailable");
+    }
+    let target = targets.get(target_id).context("terminal target missing")?;
+    let attach = target.managed_client_for_attach(ssh).await?;
+    lifecycle.wait_for_attachment_observation(target_id, ssh).await;
+    let gate = target.operation_gate();
+    let _operation = gate.read().await;
+    let actual = lifecycle
+        .attachment_binding(target_id, &binding.tmux_session_id, attach.transport_generation.as_ref())
+        .await?
+        .context("The bound tmux Session no longer exists")?;
+    if let Some(source) = &binding.source {
+        portable::check_host(targets, target_id, source)?;
+        portable::check_session(source, &actual)?;
+        portable::check_original_agent(&attach.client, &actual.session_id, source).await?;
+    }
+    let target_revision = target.configuration_revision();
+    anyhow::ensure!(
+        targets.get(target_id).is_some_and(|current| current.configuration_revision() == target_revision)
+            && ssh.transport_generation(target_id).await == attach.transport_generation,
+        "terminal target changed during identity resolution",
+    );
+    Ok(polar_station_protocol::TerminalBindingIdentityV1 {
+        execution_target: binding.execution_target.clone(),
+        target_revision,
+        session: portable::observed_identity(&actual),
+    })
+}
+
 /// Dropping this future cancels preparation; the bridge owns one attempt per
 /// Consumer and drops it on Bind, Detach, retirement or transport replacement.
 #[tracing::instrument(target = "polar_station_operation", name = "pane_backend_prepare", skip_all,
@@ -83,6 +144,11 @@ pub async fn attach_terminal(
     let binding = consumer
         .binding()
         .context("terminal Consumer has no binding")?;
+    let desktop = consumer.recovery_feedback && consumer.read_only_reference.is_none() && binding.source.is_none();
+    if desktop {
+        // Reject obsolete numbers before even preparing a speculative SSH attach.
+        super::session_lifecycle::SessionLifecycle::check_desktop_reference(&binding.tmux_session_id)?;
+    }
     if let Some(source) = &binding.source {
         portable::check_host(&targets, binding.execution_target.as_str(), source)?;
         anyhow::ensure!(source.session.is_some(), "Original Session identity is unavailable; select an existing Session explicitly");
@@ -94,6 +160,8 @@ pub async fn attach_terminal(
     let attach = tracing::Instrument::instrument(target.managed_client_for_attach(&ssh),
         tracing::info_span!(target: "polar_station_operation", "terminal_lease_wait", component="Terminal")).await?;
     ssh.record_consumer_recovery_stage("pane_lease_ready");
+    let transport = attach.ssh_lease.as_ref().map(|lease| (&ssh, lease));
+    let terminal_type = terminfo::negotiate(transport, consumer.terminal_type()).await;
     tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_attach_execute", consumer_id=consumer.status().consumer_id.as_str());
     let current = lifecycle
         .attachment_observation_current(
@@ -101,7 +169,8 @@ pub async fn attach_terminal(
             attach.transport_generation.as_ref(),
         )
         .await;
-    let previous = if binding.source.is_none() && attach.transport_generation.is_some() && !current {
+    let previous = if consumer.read_only_reference.is_none() && binding.source.is_none()
+        && attach.transport_generation.is_some() && !current {
         lifecycle
             .previous_attachment_binding(
                 binding.execution_target.as_str(),
@@ -124,7 +193,7 @@ pub async fn attach_terminal(
             .prepare_terminal_session(&identity.session_id)?;
         tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_speculative_started");
         Some((
-            spawn_backend(&consumer, plan, Some(identity.clone()), false, &lifetimes).await?,
+            spawn_backend(&consumer, terminal_type, plan, Some(identity.clone()), false, &lifetimes, transport).await?,
             identity,
         ))
     } else {
@@ -134,7 +203,7 @@ pub async fn attach_terminal(
     {
         // Prepare transport without inventing a tmux session.
         let plan = attach.client.prepare_terminal_channel()?;
-        Some(spawn_backend(&consumer, plan, None, true, &lifetimes).await?)
+        Some(spawn_backend(&consumer, terminal_type, plan, None, true, &lifetimes, transport).await?)
     } else {
         None
     };
@@ -146,10 +215,15 @@ pub async fn attach_terminal(
     if let Some(backend) = prepared.as_mut() {
         backend.wait_prepared().await?;
     }
+    let rejoin = if desktop && (!remote_confirmed || lifecycle.record_for(binding.execution_target.as_str(),&binding.tmux_session_id).await.is_none()) {
+        lifecycle.inspect_pane(&attach.client,binding.execution_target.as_str(),&binding.tmux_session_id,attach.transport_generation.as_ref()).await?
+    } else { None };
     let gate = target.operation_gate();
     let _operation = tracing::Instrument::instrument(gate.read(),
         tracing::info_span!(target: "polar_station_operation", "terminal_gate_wait", component="Terminal")).await;
-    let identity = if remote_confirmed {
+    let identity = if let Some(proof) = rejoin {
+        proof.finish(&lifecycle, attach.transport_generation.as_ref()).await?
+    } else if remote_confirmed {
         tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_remote_attach_confirmed");
         speculative
             .as_ref()
@@ -181,21 +255,29 @@ pub async fn attach_terminal(
     if let Some(source) = &binding.source {
         portable::check_host(&targets, binding.execution_target.as_str(), source)?;
         portable::check_session(source, &identity)?;
-        if let Some(original) = &source.original_agent_id {
-            let sessions = attach.client.list_sessions().await?;
-            let current = sessions.iter().find(|s| s.id == identity.session_id)
-                .context("The original agent Session is no longer present")?;
-            anyhow::ensure!(polar_station_workspace::SessionKind::from_terminal_name(&current.name)
-                .is_some_and(|(_, id)| id == original), "The original agent Session no longer matches");
-        }
+        portable::check_original_agent(&attach.client, &identity.session_id, source).await?;
         // A connection editor can replace a target while I/O was pending.
         anyhow::ensure!(targets.get(binding.execution_target.as_str())
             .is_some_and(|current| current.configuration_revision() == target.configuration_revision()),
             "Host connection changed during imported Session validation");
     }
+    if let Some(reference) = &consumer.read_only_reference {
+        use sha2::{Digest, Sha256};
+        let observed_generation = format!("{:x}", Sha256::digest(identity.server_generation.as_bytes()));
+        anyhow::ensure!(reference.target_revision == target.configuration_revision()
+            && reference.session_id == identity.session_id
+            && reference.session_created == identity.created_unix_seconds
+            && reference.server_generation == observed_generation,
+            "Original mobile Session changed during attach");
+    }
+    let (reports_program, codex_tui) = lifecycle.terminal_capabilities(
+        binding.execution_target.as_str(), &binding.tmux_session_id, &identity,
+    ).await;
     let plan = attach
         .client
-        .prepare_terminal_session(&identity.session_id)?;
+        .prepare_terminal_session(&identity.session_id)?
+        .read_only(consumer.read_only_reference.is_some())
+        .program_status(reports_program);
     anyhow::ensure!(
         attach.transport_generation
             == ssh
@@ -225,8 +307,10 @@ pub async fn attach_terminal(
         backend.complete_preparation(&plan, &identity).await?;
         backend
     } else {
-        spawn_backend(&consumer, plan, Some(identity), false, &lifetimes).await?
+        spawn_backend(&consumer, terminal_type, plan, Some(identity), false, &lifetimes, transport).await?
     };
+    backend.reports_program = reports_program;
+    backend.codex_tui = codex_tui;
     backend.trace_consumer_id = consumer.status().consumer_id.clone();
     backend.size_client_provider = Some((target, ssh, attach.transport_generation.clone()));
     tracing::info!(target: "polar_station_operation", component="Terminal", event="terminal_backend_released",
@@ -277,19 +361,34 @@ async fn attachment_confirmed_remotely(
 /// only its owned child, including when spawn finishes after cancellation.
 async fn spawn_backend(
     consumer: &TerminalConsumerState,
+    terminal_type: &str,
     plan: TmuxTerminalRequest,
     binding: Option<polar_tmux_core::TmuxSessionBinding>,
     deferred: bool,
     lifetimes: &TerminalLifetimes,
+    transport: Option<(&SshConnectionManager, &SshConnectionLease)>,
 ) -> Result<BackendPty> {
-    let ticket = lifetimes.acquire()?;
+    let ticket = lifetimes.acquire_for(&consumer.status().consumer_id).await?;
+    let (nonce, guarded) = guarded_plan(&plan, binding.as_ref(), deferred)?;
+    let size = consumer.terminal_size();
+    size.validate().context("terminal dimensions are invalid")?;
+    if let Some(command) = guarded.remote_command() {
+        let (ssh, lease) = transport.context("The verified SSH transport is unavailable")?;
+        let terminal = ssh.open_terminal(lease, command, terminal_type, ssh_pty_size(size)).await?;
+        ticket.ensure_current()?;
+        return BackendPty::spawn_io(guarded, nonce, binding.as_ref(), size,
+            consumer.status().consumer_id.as_str(), deferred, ticket, TerminalIo::Remote(terminal));
+    }
     let consumer = consumer.clone();
+    let terminal_type = terminal_type.to_owned();
     let span = tracing::info_span!(target: "polar_station_operation", "terminal_spawn_dispatch", component="PTY");
     tokio::task::spawn_blocking(move || {
         let _entered = span.enter();
+        ticket.ensure_current()?;
         tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_spawn_worker_started");
-        BackendPty::spawn_inner(&plan, binding.as_ref(), consumer.terminal_size(),
-            consumer.terminal_type(), consumer.locale(), consumer.status().consumer_id.as_str(), deferred, ticket)
+        let local = local_pty(&guarded, size, &terminal_type, consumer.locale(), nonce, consumer.status().consumer_id.as_str())?;
+        BackendPty::spawn_io(guarded, nonce, binding.as_ref(), size,
+            consumer.status().consumer_id.as_str(), deferred, ticket, TerminalIo::Local(local))
     }).await.context("terminal spawn worker failed")?
 }
 
@@ -319,9 +418,11 @@ pub enum RecoveryDisposition {
 pub struct TerminalConsumerState {
     status: TerminalConsumerStatusV1,
     recovery_feedback: bool,
+    recovery_prompt: Option<polar_station_protocol::TerminalRecoveryViewV1>,
     terminal_size: TerminalSizeV1,
     terminal_type: String,
     locale: Option<String>,
+    read_only_reference: Option<polar_station_session::SessionReference>,
 }
 
 impl TerminalConsumerState {
@@ -334,7 +435,9 @@ impl TerminalConsumerState {
         };
         let state = Self {
             recovery_feedback: hello.recovery_feedback,
+            recovery_prompt: None,
             status: TerminalConsumerStatusV1 {
+                codex_tui: false,
                 recovery: None,
                 consumer_id: hello.consumer_id,
                 consumer_generation: hello.consumer_generation,
@@ -347,6 +450,7 @@ impl TerminalConsumerState {
             terminal_size: hello.terminal_size,
             terminal_type: hello.terminal_type,
             locale: hello.locale,
+            read_only_reference: None,
         };
         state.status.validate()?;
         Ok(state)
@@ -373,6 +477,7 @@ impl TerminalConsumerState {
             L::Ready if recovered => P::Recovered,
             L::Ready => P::Hidden,
             L::Ended => P::Ended,
+            _ if retry.ssh_wait.is_some() => P::Waiting,
             L::Connecting if busy => P::Probing,
             _ if busy => P::Attaching,
             _ if retry.deadline.is_some() => P::Waiting,
@@ -395,6 +500,17 @@ impl TerminalConsumerState {
             .map(|e| e.message.clone())
             .unwrap_or_default();
         view.last_probe_unix_ms = last_probe_unix_ms;
+        if let (P::Waiting, Some(message)) = (phase, retry.ssh_wait) {
+            view.message = message.to_owned();
+            view.detail.clear();
+        }
+        if phase == P::Paused && self.status.lifecycle == L::Unavailable {
+            if let Some(prompt) = &self.recovery_prompt {
+                view = prompt.clone();
+                view.content_generation = self.status.content_generation;
+                view.last_probe_unix_ms = last_probe_unix_ms;
+            }
+        }
         if self.status.recovery.as_deref() == Some(&view) {
             return false;
         }
@@ -463,6 +579,7 @@ impl TerminalConsumerState {
         if let Some(generation) = &transport_generation {
             generation.validate()?;
         }
+        self.recovery_prompt = None;
         self.status.lifecycle = TerminalConsumerLifecycleV1::Ready;
         self.status.transport_generation = transport_generation;
         self.status.error = None;
@@ -513,12 +630,14 @@ impl TerminalConsumerState {
         error: ProtocolError,
     ) -> Result<(), ProtocolValidationError> {
         error.validate_sanitized()?;
+        self.recovery_prompt = None;
         self.status.lifecycle = TerminalConsumerLifecycleV1::Unavailable;
         self.status.error = Some(error);
         self.status.validate()
     }
 
     pub fn mark_ended(&mut self) -> Result<(), ProtocolValidationError> {
+        self.recovery_prompt = None;
         self.status.lifecycle = TerminalConsumerLifecycleV1::Ended;
         self.status.error = None;
         self.status.validate()
@@ -530,6 +649,7 @@ impl TerminalConsumerState {
     ) -> Result<(), ProtocolValidationError> {
         require_new_generation(content_generation, self.status.content_generation)?;
         self.status.binding = None;
+        self.recovery_prompt = None;
         self.status.lifecycle = TerminalConsumerLifecycleV1::Detached;
         self.status.transport_generation = None;
         self.status.content_generation = content_generation;
@@ -551,24 +671,43 @@ fn require_new_generation(candidate: u64, current: u64) -> Result<(), ProtocolVa
     Ok(())
 }
 
+enum TerminalGeometry {
+    Local(std::sync::Weak<std::sync::Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>>),
+    Remote(watch::Sender<SshTerminalSize>),
+}
+
+enum TerminalIo {
+    Local(pty::SpawnedPty),
+    Remote(SshTerminal),
+}
+
+enum TerminalLifetime {
+    Local(pty::SpawnedPty),
+    Remote(polar_ssh::SshTerminalOwner, watch::Sender<SshTerminalSize>),
+}
+
+type SizeClientProvider = Option<(
+    crate::target_registry::RegisteredTarget,
+    SshConnectionManager,
+    Option<SshTransportGenerationV1>,
+)>;
+
 pub struct BackendPty {
-    master: std::sync::Weak<std::sync::Mutex<Option<Box<dyn portable_pty::MasterPty + Send>>>>,
+    geometry: TerminalGeometry,
     input: Option<mpsc::Sender<TerminalInput>>,
     events: mpsc::Receiver<BackendPtyEvent>,
     stop_request: Option<lifetime::Stop>,
     exited: watch::Receiver<Option<BackendPtyEvent>>,
     completion: Option<tokio::sync::oneshot::Receiver<Result<lifetime::Cleanup>>>,
+    codex_tui: bool,
+    reports_program: bool,
     first_output_pending: bool,
     terminal_size: TerminalSizeV1,
     tmux_client: TmuxClient,
-    size_client_provider: Option<(
-        crate::target_registry::RegisteredTarget,
-        crate::ssh_connection_manager::SshConnectionManager,
-        Option<SshTransportGenerationV1>,
-    )>,
+    size_client_provider: SizeClientProvider,
     tmux_session: String,
     tmux_binding: Option<polar_tmux_core::TmuxSessionBinding>,
-    client_identity: watch::Receiver<Option<TmuxTerminalClient>>,
+    pub(crate) client_identity: watch::Receiver<Option<TmuxTerminalClient>>,
     focused: Arc<AtomicBool>,
     trace_consumer_id: String,
     input_sequence: u64,
@@ -791,60 +930,55 @@ pub enum BackendPtyEvent {
 }
 
 impl BackendPty {
+    fn attached_session(&self) -> Option<polar_station_protocol::TerminalBindingIdentityV1> {
+        let (target, _, _) = self.size_client_provider.as_ref()?;
+        let binding = self.tmux_binding.as_ref()?;
+        Some(polar_station_protocol::TerminalBindingIdentityV1 {
+            execution_target: target.descriptor().id,
+            target_revision: target.configuration_revision(),
+            session: portable::observed_identity(binding),
+        })
+    }
+    
+
     
 
     
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_inner(
-        plan: &TmuxTerminalRequest,
+    fn spawn_io(
+        guarded: TmuxTerminalAttachPlan,
+        nonce: u64,
         binding: Option<&polar_tmux_core::TmuxSessionBinding>,
         size: TerminalSizeV1,
-        terminal_type: &str,
-        locale: Option<&str>,
         trace_consumer_id: &str,
         deferred: bool,
         mut ticket: lifetime::Ticket,
+        terminal: TerminalIo,
     ) -> Result<Self> {
-        let mut nonce = rand_core::OsRng.next_u64();
-        while nonce == 0 {
-            nonce = rand_core::OsRng.next_u64();
-        }
-        let guarded = match binding {
-            Some(binding) => TmuxTerminalAttachPlan::new_bound(plan, nonce, binding),
-            None => TmuxTerminalAttachPlan::new(plan, nonce),
-        }
-        .context("Host produced an invalid attach plan")?;
         let expected_preparation = if deferred {
-            Some(guarded.preparation_receipt().context("expected prepared SSH channel")?)
+            guarded.preparation_receipt()
         } else {
             None
         };
         let (preparation_sender, preparation) = watch::channel(false);
         let preparation = deferred.then_some(preparation);
-        size.validate().context("terminal dimensions are invalid")?;
         let trace_operation_id = format!("terminal-{nonce:016x}");
-        tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_pty_open_begin",
-            consumer_id=trace_consumer_id, operation_id=trace_operation_id.as_str());
-        let mut command = CommandBuilder::new(&guarded.program);
-        command.args(&guarded.args);
-        command.env("TERM", terminal_type);
-        if let Some(locale) = locale {
-            command.env("LANG", locale);
-        }
-        command.env("PATH", TMUX_EXECUTION_PATH);
-        tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_child_spawn_begin",
-            consumer_id=trace_consumer_id, operation_id=trace_operation_id.as_str());
-        let pty::SpawnedPty { master, mut child, io: reader } = pty::spawn(command, pty_size(size))?;
-        tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_pty_open_end",
-            consumer_id=trace_consumer_id, operation_id=trace_operation_id.as_str());
+        let child_pid = match &terminal {
+            TerminalIo::Local(local) => local.child.process_id().unwrap_or(0),
+            TerminalIo::Remote(_) => 0,
+        };
         ticket.child_started();
-        let child_pid = child.process_id().unwrap_or(0);
         tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_child_spawned",
             child_pid, consumer_id=trace_consumer_id, operation_id=trace_operation_id.as_str());
-        let killer = child.clone_killer();
-        let writer = reader.clone();
-        let retirement_reader = reader.clone();
+        let (mut reader, mut writer, owner) = match terminal {
+            TerminalIo::Local(local) => (pty::Reader::Local(local.io.clone()),
+                pty::Writer::Local(local.io.clone()), TerminalLifetime::Local(local)),
+            TerminalIo::Remote(terminal) => {
+                let (reader, writer) = tokio::io::split(terminal.io);
+                (pty::Reader::Remote(reader), pty::Writer::Remote(writer), TerminalLifetime::Remote(terminal.owner, terminal.size))
+            }
+        };
 
         let (input_sender, mut input_receiver) =
             mpsc::channel::<TerminalInput>(TERMINAL_QUEUE_CHUNKS);
@@ -1010,7 +1144,13 @@ impl BackendPty {
                 }
             }
         });
-        let wait_task = tokio::task::spawn_blocking(move || match child.wait() {
+        drop(event_sender);
+        let (geometry, (stop, exited, completion)) = match owner {
+            TerminalLifetime::Remote(owner, size) =>
+                (TerminalGeometry::Remote(size), lifetime::own_ssh_terminal(owner, input_task, reader_task, ticket)),
+            TerminalLifetime::Local(pty::SpawnedPty { master, mut child, io }) => {
+            let killer = child.clone_killer();
+            let wait_task = tokio::task::spawn_blocking(move || match child.wait() {
             Ok(status) => BackendPtyEvent::Exited {
                 code: Some(status.exit_code()),
                 signal: status.signal().map(str::to_owned),
@@ -1021,30 +1161,26 @@ impl BackendPty {
                 signal: None,
                 error: Some(error.to_string()),
             },
-        });
-        drop(event_sender);
-        let master = Arc::new(std::sync::Mutex::new(Some(master)));
-        let master_handle = Arc::downgrade(&master);
-        let (stop, exited, completion) = lifetime::Owner {
-            master,
-            killer,
-            waiter: wait_task,
-            input: input_task,
-            reader: reader_task,
-            drain: Some(retirement_reader),
-            ticket,
-            child_pid,
-            consumer_id: trace_consumer_id.to_owned(),
-            operation_id: trace_operation_id,
-        }
-        .start();
+            });
+            let master = Arc::new(std::sync::Mutex::new(Some(master)));
+            let handle = Arc::downgrade(&master);
+            let lifetime = lifetime::Owner {
+                master, killer, waiter: wait_task, input: input_task, reader: reader_task,
+                drain: Some(io), ticket, child_pid, consumer_id: trace_consumer_id.to_owned(),
+                operation_id: trace_operation_id,
+            }.start();
+                (TerminalGeometry::Local(handle), lifetime)
+            }
+        };
         Ok(Self {
-            master: master_handle,
+            geometry,
             input: Some(input_sender),
             events: event_receiver,
             stop_request: Some(stop),
             exited,
             completion: Some(completion),
+            codex_tui: false,
+            reports_program: false,
             first_output_pending: true,
             terminal_size: size,
             tmux_client: guarded
@@ -1179,7 +1315,8 @@ impl BackendPty {
         if self.terminal_size == size {
             return Ok(());
         }
-        self.master
+        match &self.geometry {
+            TerminalGeometry::Local(master) => master
             .upgrade()
             .context("Host PTY is closed")?
             .lock()
@@ -1187,7 +1324,10 @@ impl BackendPty {
             .as_ref()
             .context("Host PTY is closed")?
             .resize(pty_size(size))
-            .context("failed to resize Host terminal PTY")?;
+            .context("failed to resize Host terminal PTY")?,
+            TerminalGeometry::Remote(sender) => sender.send(ssh_pty_size(size))
+                .context("SSH terminal is closed")?,
+        }
         self.terminal_size = size;
         tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_pty_size_applied", consumer_id=self.trace_consumer_id.as_str(), columns=size.columns, rows=size.rows);
         Ok(())
@@ -1220,6 +1360,49 @@ fn pty_size(size: TerminalSizeV1) -> PtySize {
         pixel_width: size.pixel_width,
         pixel_height: size.pixel_height,
     }
+}
+
+fn ssh_pty_size(size: TerminalSizeV1) -> SshTerminalSize {
+    SshTerminalSize {
+        columns: size.columns.into(),
+        rows: size.rows.into(),
+        width_pixels: size.pixel_width.into(),
+        height_pixels: size.pixel_height.into(),
+    }
+}
+
+fn guarded_plan(
+    request: &TmuxTerminalRequest,
+    binding: Option<&polar_tmux_core::TmuxSessionBinding>,
+    deferred: bool,
+) -> Result<(u64, TmuxTerminalAttachPlan)> {
+    let mut nonce = rand_core::OsRng.next_u64();
+    while nonce == 0 {
+        nonce = rand_core::OsRng.next_u64();
+    }
+    let plan = match binding {
+        Some(binding) => TmuxTerminalAttachPlan::new_bound(request, nonce, binding),
+        None => TmuxTerminalAttachPlan::new(request, nonce),
+    }.context("Host produced an invalid attach plan")?;
+    anyhow::ensure!(!deferred || plan.preparation_receipt().is_some(), "Expected a prepared SSH channel");
+    Ok((nonce, plan))
+}
+
+fn local_pty(plan: &TmuxTerminalAttachPlan, size: TerminalSizeV1, term: &str, locale: Option<&str>,
+    nonce: u64, consumer_id: &str) -> Result<pty::SpawnedPty> {
+    let operation_id = format!("terminal-{nonce:016x}");
+    tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_pty_open_begin", consumer_id, operation_id=operation_id.as_str());
+    let mut command = CommandBuilder::new(&plan.program);
+    command.args(&plan.args);
+    command.env("TERM", term);
+    if let Some(locale) = locale {
+        command.env("LANG", locale);
+    }
+    command.env("PATH", TMUX_EXECUTION_PATH);
+    tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_child_spawn_begin", consumer_id, operation_id=operation_id.as_str());
+    let terminal = pty::spawn(command, pty_size(size))?;
+    tracing::info!(target: "polar_station_operation", component="PTY", event="terminal_pty_open_end", consumer_id, operation_id=operation_id.as_str());
+    Ok(terminal)
 }
 
 

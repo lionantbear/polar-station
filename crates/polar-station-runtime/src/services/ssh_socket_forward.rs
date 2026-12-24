@@ -2,6 +2,7 @@
 
 use crate::ssh_connection_manager::{
     platform_ssh_runtime_root, SshConnectionLease, SshConnectionManager, SshConnectionStatus,
+    SshForwardAddress, SshLocalForward,
 };
 use crate::target_registry::TargetRegistry;
 use std::{
@@ -17,7 +18,7 @@ pub struct CodexNetwork {
 pub struct SshSocketForward {
     manager: SshConnectionManager,
     lease: SshConnectionLease,
-    rule: String,
+    rule: SshLocalForward,
     directory: Option<tempfile::TempDir>,
     socket: PathBuf,
 }
@@ -29,7 +30,7 @@ impl SshSocketForward {
         remote_socket: &str,
     ) -> Result<Self, &'static str> {
         validate_remote_socket(remote_socket)?;
-        Self::connect_destination(network, target_id, remote_socket).await
+        Self::connect_destination(network, target_id, SshForwardAddress::Unix(remote_socket.into())).await
     }
 
     pub async fn connect_host(
@@ -40,13 +41,13 @@ impl SshSocketForward {
         if port == 0 {
             return Err("invalid_forward_port");
         }
-        Self::connect_destination(network, target_id, &format!("127.0.0.1:{port}")).await
+        Self::connect_destination(network, target_id, SshForwardAddress::Tcp { host: "127.0.0.1".into(), port }).await
     }
 
     async fn connect_destination(
         network: &CodexNetwork,
         target_id: &str,
-        destination: &str,
+        destination: SshForwardAddress,
     ) -> Result<Self, &'static str> {
         let target = network
             .targets
@@ -57,6 +58,30 @@ impl SshSocketForward {
             .await
             .map_err(|e| e.code().as_str())?
             .ok_or("ssh_target_unavailable")?;
+        Self::on_lease(&network.ssh, lease, destination).await
+    }
+
+    /// Keep the gateway on the very transport that supplied its address.
+    #[cfg(feature = "codex-control")]
+    pub(super) async fn loopback_on_same_connection(
+        &self,
+        address: std::net::SocketAddr,
+    ) -> Result<Self, &'static str> {
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err("invalid_forward_address");
+        }
+        let target = SshForwardAddress::Tcp {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
+        Self::on_lease(&self.manager, self.lease.clone(), target).await
+    }
+
+    async fn on_lease(
+        manager: &SshConnectionManager,
+        lease: SshConnectionLease,
+        destination: SshForwardAddress,
+    ) -> Result<Self, &'static str> {
         let root = platform_ssh_runtime_root()
             .parent()
             .ok_or("forward_path_unavailable")?
@@ -72,16 +97,15 @@ impl SshSocketForward {
         // loopback port. No arbitrary host/bind/forward syntax is accepted.
         let local = socket.to_str().ok_or("invalid_forward_socket")?;
         validate_local_socket(local)?;
-        let rule = format!("{local}:{destination}");
-        network
-            .ssh
+        let rule = SshLocalForward { bind: SshForwardAddress::Unix(socket.clone()), target: destination };
+        manager
             .validate(&lease)
             .await
             .map_err(|e| e.code().as_str())?;
         // Claim ownership before the command: a lost control reply may still have
         // created the forward, so cancellation must also run on failed startup.
         let forward = Self {
-            manager: network.ssh.clone(),
+            manager: manager.clone(),
             lease,
             rule,
             directory: Some(directory),
@@ -89,6 +113,19 @@ impl SshSocketForward {
         };
         change_forward(&forward.lease, false, &forward.rule).await?;
         Ok(forward)
+    }
+
+    pub(super) fn remote_unix_socket(&self) -> Option<&Path> {
+        match &self.rule.target {
+            SshForwardAddress::Unix(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    pub(super) async fn exec_with_input(
+        &self, command: &str, input: &[u8], timeout: std::time::Duration, limit: usize,
+    ) -> std::io::Result<polar_ssh::SshCommandOutput> {
+        self.manager.exec_with_input(&self.lease, command, input, timeout, limit).await
     }
 
     pub fn socket_path(&self) -> &Path {
@@ -126,9 +163,9 @@ fn validate_local_socket(local: &str) -> Result<(), &'static str> {
 async fn change_forward(
     lease: &SshConnectionLease,
     cancel: bool,
-    rule: &str,
+    rule: &SshLocalForward,
 ) -> Result<(), &'static str> {
-    lease.change_forward(cancel, rule).await.map_err(|error| {
+    lease.change_local_forward(cancel, rule).await.map_err(|error| {
         if error.kind() == std::io::ErrorKind::TimedOut { "ssh_forward_timeout" } else { "ssh_forward_failed" }
     })
 }

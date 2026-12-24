@@ -56,8 +56,9 @@ pub fn project_agent_catalog(input: AgentCatalogInput) -> Vec<AgentCatalogRow> {
                 })
                 .filter(|&p| p != i && agents[p].execution_target_id == a.execution_target_id);
             let text = format!(
-                "{} {} {} {}",
+                "{} {} {} {} {}",
                 a.display_name,
+                a.thread_id,
                 a.metadata.preview.as_deref().unwrap_or(""),
                 a.metadata.cwd.as_deref().unwrap_or(""),
                 machines

@@ -62,6 +62,7 @@ pub fn plan_file_access(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum FileAccess {
+    BrowseRemote { location: crate::RemoteFileLocation },
     Verified {
         reference: crate::FileReference,
         access: Box<FileAccess>,
@@ -139,6 +140,7 @@ pub fn resolve_file(
         return Err("Invalid source file reference".into());
     }
     let reference = crate::FileReference {
+        anchor: None,
         path: path.to_owned(),
         location: None,
     };

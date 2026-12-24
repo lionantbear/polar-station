@@ -24,6 +24,9 @@ var forest:
 var detail_sheet:
 	get:return browser.detail_sheet if browser!=null else null
 
+static func prepare_font_resources()->void:
+	preload("res://depth_forest/spatial_wheel_3d.gd").prepare_font()
+
 func attach(value,controller)->void:
 	_host_model=value;_host_navigation=controller
 func prepare_view_state(value:Dictionary)->void:_initial_state=value.duplicate(true)
@@ -33,11 +36,11 @@ func _ready()->void:
 	column=VBoxContainer.new();column.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT);add_child(column)
 	_configure_host()
 func _configuration()->String:
-	var configuration=preload("res://browsing_configuration.gd").shared(get_tree())
+	var configuration=get_parent().browsing_configuration
 	_configuration_revision=int(configuration.current().revision)
 	return configuration.content()
 func refresh_configuration()->void:
-	var configuration=preload("res://browsing_configuration.gd").shared(get_tree())
+	var configuration=get_parent().browsing_configuration
 	if not _active or int(configuration.current().revision)==_configuration_revision:return
 	var state:Dictionary=snapshot()
 	_initial_state=state.duplicate(true)
@@ -157,3 +160,14 @@ func debug_state()->Dictionary:
 	value["group_id"]=str(browser.sources[browser.active_index].id) if browser!=null else ""
 	return value
 func _update_status()->void:pass
+
+func _filter_active()->bool:
+	return super._filter_active() or get_parent().columbus_filter!=null
+
+func _scope_matches(records:Array)->Array:
+	var selected=get_parent().columbus_filter
+	if selected==null:return records
+	return records.filter(func(record):return selected.has(str(original.records.get(record,{}).get("uuid",""))))
+
+func refresh_session_filter()->void:
+	if initialized:apply_filter(filter_id)

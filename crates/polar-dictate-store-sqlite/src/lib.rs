@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 mod history;
 mod inspection;
+const SETUP_TRIAL: &str = include_str!("../migrations/007_setup_trial.sql");
 const HISTORY_VISIBILITY: &str = include_str!("../migrations/006_history_visibility.sql");
 const INPUTS_SCHEMA: &str = include_str!("../migrations/005_inputs.sql");
 const DELETED_IMPORTS_SCHEMA: &str = include_str!("../migrations/004_deleted_imports.sql");
@@ -104,6 +105,19 @@ impl SqliteDictateStore {
                     sql: HISTORY_VISIBILITY,
                     post_apply: Some(history::refresh_visibility),
                 },
+                SqliteMigration {
+                    descriptor: MigrationDescriptor {
+                        backend: StorageBackend::Sqlite,
+                        component: "polar-dictate".into(),
+                        version: 7,
+                        name: "setup-trial".into(),
+                        path: "polar-dictate/007_setup_trial.sql".into(),
+                        sha256: format!("{:x}", Sha256::digest(SETUP_TRIAL)),
+                        transaction_mode: TransactionMode::Required,
+                    },
+                    sql: SETUP_TRIAL,
+                    post_apply: None,
+                },
             ],
         )?;
         Ok(Self { db, owner })
@@ -136,6 +150,9 @@ fn update(db: &Connection, owner: &str, record: &Recording) -> Result<()> {
         )? == 1,
         "dictate.recording_missing"
     );
+    if record.is_test && record.delivery == polar_dictate::DeliveryState::Delivered {
+        db.execute("INSERT OR IGNORE INTO dictate_verified_setup(owner) VALUES (?1)", [owner])?;
+    }
     history::index_record(db, owner, record)?;
     Ok(())
 }
@@ -166,6 +183,7 @@ impl DictateStore for SqliteDictateStore {
         fresh.set_project(recording.project.clone())?;
         // These are trusted Host configuration snapshots, not frontend state.
         fresh.transcription_mode = recording.transcription_mode;
+        fresh.profile_selection = recording.profile_selection.clone();
         let settings = polar_dictate::VoiceSettings {
             glossary: recording.glossary.clone(),
             ..Default::default()
@@ -208,6 +226,12 @@ impl DictateStore for SqliteDictateStore {
             .db
             .read(move |db| get(db, &owner, &id).map_err(sql_error))
             .await?)
+    }
+    async fn setup_trial_verified(&self) -> Result<bool> {
+        let owner = self.owner.clone();
+        Ok(self.db.read(move |db| db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dictate_verified_setup WHERE owner=?1)", [owner], |row| row.get(0)
+        )).await?)
     }
     async fn usage(&self) -> Result<polar_dictate::StorageUsage> {
         let owner = self.owner.clone();

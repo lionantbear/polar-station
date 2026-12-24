@@ -121,6 +121,18 @@ impl MessageConnectorSettingsV1 {
         Ok(())
     }
 
+    /// A disabled rule is an explicit mute, including for legacy direct sends.
+    pub fn governs(&self, endpoint: &str, thread: &str, provider: ConnectorProviderKind) -> bool {
+        self.routes.iter().any(|r| {
+            r.endpoint_id == endpoint
+                && r.thread_id.as_deref().is_none_or(|id| id == thread)
+                && self
+                    .connectors
+                    .iter()
+                    .any(|c| c.id == r.connector_id && c.provider == provider)
+        })
+    }
+
     pub fn routes_for<'a>(&'a self, endpoint: &str, thread: &str) -> Vec<&'a CodexMessageRouteV1> {
         self.routes
             .iter()
@@ -132,8 +144,16 @@ impl MessageConnectorSettingsV1 {
                             && !self.routes.iter().any(|specific| {
                                 specific.endpoint_id == endpoint
                                     && specific.thread_id.as_deref() == Some(thread)
-                                    && specific.connector_id == r.connector_id
-                                    && specific.destination_ref == r.destination_ref
+                                    && self
+                                        .connectors
+                                        .iter()
+                                        .find(|c| c.id == specific.connector_id)
+                                        .is_some_and(|selected| {
+                                            self.connectors.iter().any(|c| {
+                                                c.id == r.connector_id
+                                                    && c.provider == selected.provider
+                                            })
+                                        })
                             })))
             })
             .collect()

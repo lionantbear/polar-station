@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import uuid
 import tempfile
 from resources import digest, materialize_browsing_config
 try:
@@ -16,6 +17,61 @@ except ImportError:
 
 def run(*args: str, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+def _binary_uuid(path: Path) -> str:
+    # Station builds one architecture per app.
+    output = subprocess.check_output(['xcrun', 'dwarfdump', '--uuid', str(path)], text=True)
+    line, = output.splitlines()
+    return str(uuid.UUID(line.split()[1])).upper()
+
+
+def _archive_symbols(binary: Path, symbols: Path, archive: Path):
+    identifier = _binary_uuid(binary)
+    if _binary_uuid(symbols) != identifier:
+        raise ValueError(f'Mismatched debug symbols for {binary.name}')
+    destination = archive / identifier / symbols.name
+    if not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            staged = Path(tmp) / symbols.name
+            shutil.copytree(symbols, staged)
+            staged.rename(destination)
+    elif _binary_uuid(destination) != identifier:
+        raise ValueError(f'Invalid archived symbols for {binary.name}')
+
+
+def prepare_bundle(app: Path, compiled_app: Path, release: bool):
+    """Prepare only the disposable app copy, before the first signing snapshot."""
+    contents = app / 'Contents'
+    graphics = contents / 'Resources/graphics'
+    receipt = app.parent / 'graphics/provenance.json'
+    receipt.parent.mkdir(exist_ok=True)
+    (graphics / 'provenance.json').replace(receipt)
+    if not release:
+        return
+
+    main = contents / 'MacOS/Polar Station'
+    plugin = contents / 'PlugIns/DockTilePlugin.plugin/Contents'
+    archive = app.parent / 'symbols'
+    _archive_symbols(main, compiled_app.with_suffix('.app.dSYM'), archive)
+    dock_symbols = compiled_app.parent / 'DockTilePlugin.plugin.dSYM'
+    if dock_symbols.is_dir():
+        _archive_symbols(plugin / 'MacOS/DockTilePlugin', dock_symbols, archive)
+    for binary in (main, graphics / 'libgodot.dylib'):
+        before = binary.stat().st_size
+        run('xcrun', 'strip', '-x', str(binary))
+        print(f'{binary.name} bytes before={before} after={binary.stat().st_size}', flush=True)
+
+    # Each bundle resolves images locally. Share only byte-identical catalogs.
+    catalog = contents / 'Resources/Assets.car'
+    dock = plugin / 'Resources/Assets.car'
+    if (catalog.is_file() and dock.is_file() and not catalog.is_symlink() and not dock.is_symlink()
+            and catalog.stat().st_size == dock.stat().st_size and catalog.read_bytes() == dock.read_bytes()):
+        with tempfile.TemporaryDirectory(dir=dock.parent) as tmp:
+            shared = Path(tmp) / dock.name
+            os.link(catalog, shared)
+            shared.replace(dock)
 
 
 def package(source: Path, godot: Path, editor: Path, extension: Path, graphviz: Path, output: Path):
@@ -35,40 +91,16 @@ def package(source: Path, godot: Path, editor: Path, extension: Path, graphviz: 
         shutil.copy2(godot, stage / 'libgodot.dylib')
         run('install_name_tool', '-id', '@rpath/libgodot.dylib', str(stage / 'libgodot.dylib'))
         shutil.copytree(source / 'apps/polar-ideacave-godot', stage / 'project',
-                        ignore=shutil.ignore_patterns('.godot', '*.uid', '*.so', '*.dylib', 'AGENTS.md', 'test-fixtures', '*_selftest.gd', '*_test.gd'))
+                        ignore=shutil.ignore_patterns('.godot', '*.uid', '*.so', '*.dylib', 'AGENTS.md', 'IMPORT.json', 'test-fixtures', '*_selftest.gd', '*_test.gd'))
         materialize_browsing_config(source, stage / 'project')
         shutil.copy2(extension, stage / 'project/native/libpolar_graphics_godot.dylib')
         run('install_name_tool', '-id', '@rpath/libpolar_graphics_godot.dylib', str(stage / 'project/native/libpolar_graphics_godot.dylib'))
         lib = stage / 'graphviz/lib'
         lib.mkdir(parents=True)
         (stage / 'graphviz/bin').mkdir()
-        copied: dict[Path, Path] = {}
+        from macho_bundle import macho_copier
         transformations = []
-        def copy_macho(original: Path, destination: Path):
-            original = original.resolve()
-            if original in copied:
-                return copied[original]
-            if destination.exists():
-                raise ValueError(f'Conflicting library basename: {destination.name}')
-            copied[original] = destination
-            shutil.copy2(original, destination)
-            destination.chmod(destination.stat().st_mode | 0o200)
-            deps = subprocess.check_output(['otool', '-L', str(original)], text=True).splitlines()[1:]
-            for line in deps:
-                dependency = line.strip().split(' (', 1)[0]
-                if dependency.startswith(('/usr/lib/', '/System/Library/')):
-                    continue
-                if Path(dependency).resolve() == original:
-                    run('install_name_tool', '-id', '@rpath/' + destination.name, str(destination))
-                    continue
-                if not dependency.startswith('/'):
-                    raise ValueError(f'Unresolved dependency {dependency} in {original}')
-                target = copy_macho(Path(dependency), lib / Path(dependency).name)
-                relative = os.path.relpath(target, destination.parent)
-                run('install_name_tool', '-change', dependency, '@loader_path/' + relative, str(destination))
-            run('codesign', '--force', '--sign', '-', str(destination))
-            transformations.append({'source_path': str(original), 'source_sha256': hashlib.sha256(original.read_bytes()).hexdigest(), 'bundle_relative_path': str(destination.relative_to(stage)), 'packaged_sha256': hashlib.sha256(destination.read_bytes()).hexdigest(), 'operations': ['copy', 'install_name_tool relocation', 'ad-hoc codesign'], 'license_reviewed': False})
-            return destination
+        copy_macho = macho_copier(stage, lib, transformations)
         copy_macho(graphviz / 'bin/dot', stage / 'graphviz/bin/dot.bin')
         for pattern in ('libgvplugin_core.*.dylib', 'libgvplugin_dot_layout.*.dylib', 'libgvplugin_neato_layout.*.dylib'):
             candidates = sorted((graphviz / 'lib/graphviz').glob(pattern))

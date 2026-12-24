@@ -4,6 +4,7 @@
 extern "C" {
 #endif
 int polar_godot_start(int argc, char **argv, int width, int height, unsigned int fbo);
+int polar_godot_start_owned(int argc, char **argv);
 int polar_godot_frame(int width, int height, unsigned int fbo);
 void polar_godot_stop(void);
 void polar_godot_surface_scale(float scale);
@@ -27,6 +28,7 @@ int polar_godot_step(unsigned int fbo);
 int polar_godot_view_present(uint64_t id, int width, int height, unsigned int destination);
 typedef void (*PolarGraphicsEvent)(const char *json, void *context);
 void polar_godot_view_subscribe(uint64_t id, PolarGraphicsEvent callback, void *context);
+void polar_godot_prepare_search_pipelines(void);
 void polar_godot_view_command(uint64_t id, const char *action, const char *query);
 void polar_godot_view_destroy(uint64_t id);
 /* RenderingDevice presentation. Normal frames remain on the GPU. */

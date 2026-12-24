@@ -12,17 +12,23 @@ pub enum SettingsEditSection {
     SessionSummary,
     Voice,
     VoiceRetention,
+    VoiceTerms,
+    VoiceContext,
     Imessage,
+    TmuxStatusBar,
 }
 impl SettingsEditSection {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 10] = [
         Self::Appearance,
         Self::Attention,
         Self::Monitoring,
         Self::SessionSummary,
         Self::Voice,
         Self::VoiceRetention,
+        Self::VoiceTerms,
+        Self::VoiceContext,
         Self::Imessage,
+        Self::TmuxStatusBar,
     ];
 }
 #[derive(Debug, Deserialize)]
@@ -36,6 +42,7 @@ pub enum SettingsEditInput {
     Edit {
         section: SettingsEditSection,
     },
+    Discard { section: SettingsEditSection },
     BeginSave {
         section: SettingsEditSection,
         request_id: String,
@@ -99,6 +106,11 @@ impl SettingsEditLease {
                         generation: 0,
                     });
                     edit.generation = edit.generation.saturating_add(1);
+                }
+            }
+            SettingsEditInput::Discard { section } => {
+                if self.pending.as_ref().is_none_or(|pending| pending.section != section) {
+                    self.edits.remove(&section);
                 }
             }
             SettingsEditInput::BeginSave {

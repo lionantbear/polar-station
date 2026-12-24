@@ -23,7 +23,26 @@ pub enum GenericInput {
         target_id: String,
         session_id: String,
     },
-    SelectNonInput { window_id:String, pane_id:String },
+    SeedFile {
+        window_id: String,
+        pane_id: String,
+        lease: Lease,
+    },
+    FilePaths {
+        draft_key: String,
+        paths: Vec<String>,
+    },
+    SubmitFile {
+        lease: Lease,
+        route: Box<polar_station_protocol::FileRoute>,
+    },
+    SelectFile {
+        window_id:String, pane_id:String, mode:crate::bottom_bar::Mode,
+        #[serde(default)] host:String, #[serde(default)] recipient:Option<String>,
+        #[serde(default)] target:Option<String>, #[serde(default)] origin:Option<String>,
+        #[serde(default)] title:String,
+    },
+    SelectNonInput { window_id:String, pane_id:String, #[serde(default)] file_origin:Option<String> },
     SessionCompleted {
         request_id: String,
         #[serde(default)]
@@ -56,6 +75,10 @@ pub enum GenericInput {
         lease: Lease,
         text: String,
     },
+    RecoverSend {
+        lease: Lease,
+        intent: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -68,13 +91,14 @@ pub enum Effect {
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum GenericEffect {
+    CopySendText { window_id: String, text: String },
     LearnRefine { sample:crate::learning::LearningSample },
     InsertText {
         lease: Lease,
         text: String,
     },
     SessionRequest {
-        request: Box<crate::terminal::SessionJob>,
+        request: Box<polar_station_session::InputJob>,
     },
     InputBar {
         view: Box<GenericView>,

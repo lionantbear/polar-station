@@ -440,11 +440,7 @@ impl ValueIndex {
             return Err(Error::Integrity);
         }
         let nav = &bytes[navigation..];
-        #[cfg(any(test, feature = "query-metrics"))]
-        let started = std::time::Instant::now();
         let ph = super::navigation::open(nav)?;
-        #[cfg(any(test, feature = "query-metrics"))]
-        super::partitions::write_metrics::record("nav_decode", started.elapsed(), nav.len() as u64, 0);
         if ph.n() != count || ph.max_index() != slots {
             return Err(Error::Integrity);
         }

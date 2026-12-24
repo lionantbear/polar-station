@@ -8,7 +8,7 @@ use std::{error::Error, fmt};
 
 mod content;
 mod screen;
-pub use content::{external_link, parse_content, ContentDocument, ContentKind, ContentNode};
+pub use content::{external_link, parse_content, parse_message, ContentDocument, ContentKind, ContentNode};
 pub use screen::{push_run, screen_runs, screen_runs_for_width, BackgroundRole, SourceSpan, TextRun, TextStyle};
 use serde::{Deserialize, Serialize};
 

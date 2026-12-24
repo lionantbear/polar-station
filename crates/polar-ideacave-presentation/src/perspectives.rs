@@ -1,6 +1,8 @@
 //! Data-only business views over the existing local-preview read model.
 //! Supplied resolved edges retain reader provenance. No admission, file I/O,
 //! camera/geometry, source mutation, or text duplication per perspective.
+mod reader;
+pub use reader::{PerspectiveReader, ReaderEdge};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,6 +23,8 @@ struct Organization {
     group_parents: BTreeMap<String, Option<String>>,
     group_depths: BTreeMap<String, usize>,
     group_order: Vec<String>,
+    shared_members: BTreeMap<usize,String>,
+    include_root: bool,
     max_level: usize,
 }
 
@@ -28,7 +32,8 @@ type AdjacentEntry = (usize, String, String, usize, bool);
 
 pub struct PerspectiveSession {
     config: Value,
-    graph: Value,
+    graph: Box<dyn PerspectiveReader>,
+    ids: BTreeSet<String>,
     uuids: BTreeMap<String, Vec<String>>,
     organizations: BTreeMap<String, Organization>,
     projections: BTreeMap<(String, usize), Value>,
@@ -150,23 +155,28 @@ pub fn validate_configuration(text: &str) -> Result<Value, String> {
 }
 impl PerspectiveSession {
     pub fn new(config: &str, graph: &str) -> Result<Self, String> {
-        let config = validate_configuration(config)?;
         let graph: Value = serde_json::from_str(graph).map_err(|e| e.to_string())?;
-        let records = graph["records"]
+        graph["records"]
             .as_object()
             .ok_or("Missing reader records")?;
         graph["relations"]
             .as_array()
             .ok_or("Missing reader relations")?;
+        Self::from_reader(config, Box::new(graph))
+    }
+    pub fn from_reader(config: &str, graph: Box<dyn PerspectiveReader>) -> Result<Self, String> {
+        let config = validate_configuration(config)?;
+        let ids: BTreeSet<_> = graph.ids().into_iter().collect();
         let mut uuids: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for (id, record) in records {
-            if let Some(uuid) = record["uuid"].as_str().filter(|u| !u.is_empty()) {
-                uuids.entry(uuid.to_owned()).or_default().push(id.clone());
+        for id in &ids {
+            if let Some(uuid) = graph.text(id, "uuid").filter(|u| !u.is_empty()) {
+                uuids.entry(uuid.into_owned()).or_default().push(id.clone());
             }
         }
         let mut session = Self {
             config,
             graph,
+            ids,
             uuids,
             organizations: BTreeMap::new(),
             projections: BTreeMap::new(),
@@ -193,9 +203,8 @@ impl PerspectiveSession {
                 if target["kind"] != "tree" {
                     return true;
                 }
-                let record = &self.graph["records"][*id];
-                record["key"] == target["node"]
-                    && record["source_sha256"].as_str()
+                self.graph.text(id, "key").as_deref() == target["node"].as_str()
+                    && self.graph.text(id, "source_sha256").as_deref()
                         == target["content"]["id"]
                             .as_str()
                             .map(|v| v.trim_start_matches("sha256:"))
@@ -219,24 +228,24 @@ impl PerspectiveSession {
         if has_business {
             return;
         }
-        let roots = self.graph["roots"].as_array().cloned().unwrap_or_default();
-        for (order, id) in roots.iter().filter_map(Value::as_str).enumerate() {
-            let record = &self.graph["records"][id];
-            let Some(uuid) = record["uuid"].as_str().filter(|uuid| !uuid.is_empty()) else {
+        let roots = self.graph.roots();
+        for (order, id) in roots.iter().enumerate() {
+            let Some(uuid) = self.graph.text(id, "uuid").filter(|uuid| !uuid.is_empty()) else {
                 continue;
             };
             let name = format!("recorded-{uuid}-{order}");
             let root_name = format!("{name}-root");
-            let target = if let Some(sha) = record["source_sha256"]
-                .as_str()
+            let target = if let Some(sha) = self
+                .graph
+                .text(id, "source_sha256")
                 .filter(|sha| !sha.is_empty())
             {
-                json!({"kind":"tree","uuid":uuid,"node":record["key"],"content":{"id":format!("sha256:{sha}")}})
+                json!({"kind":"tree","uuid":uuid,"node":self.graph.text(id,"key"),"content":{"id":format!("sha256:{sha}")}})
             } else {
                 json!({"kind":"object","uuid":uuid})
             };
             self.config["nodes"][&root_name] = json!({"relations":{"root-00":{"target":target}}});
-            self.config["nodes"][&name] = json!({"properties":{"role":"business-perspective","title":record["title"],"business_question":"Browse the recorded structure of this loaded document","data_support":"recorded-structure","order":100+order},"relations":{"root":{"target":{"node":root_name}},"organization":{"target":{"node":"recorded-organization"}},"grouping":{"target":{"node":"grouping-business"}}}});
+            self.config["nodes"][&name] = json!({"properties":{"role":"business-perspective","title":self.graph.text(id,"title"),"business_question":"Browse the recorded structure of this loaded document","data_support":"recorded-structure","order":100+order},"relations":{"root":{"target":{"node":root_name}},"organization":{"target":{"node":"recorded-organization"}},"grouping":{"target":{"node":"grouping-business"}}}});
         }
         self.config["nodes"]["recorded-organization"] = json!({"properties":{"algorithm":"breadth_first","relation_policy":[{"composition":true,"direction":"outgoing"}]}});
     }
@@ -251,7 +260,7 @@ impl PerspectiveSession {
         json!(views)
     }
     pub fn stats(&self) -> Value {
-        json!({"organization_builds":self.organization_builds,"partition_builds":self.partition_builds,"source_nodes":self.graph["records"].as_object().map_or(0, |r|r.len()),"source_relations":self.graph["relations"].as_array().map_or(0, |r|r.len())})
+        json!({"organization_builds":self.organization_builds,"partition_builds":self.partition_builds,"source_nodes":self.ids.len(),"source_relations":self.graph.edge_count()})
     }
     fn organize(&self, perspective: &str) -> Result<Organization, String> {
         let view = &self.config["nodes"][perspective];
@@ -273,29 +282,24 @@ impl PerspectiveSession {
         let anchor_types = group_rule["properties"]["anchor_node_types"]
             .as_array()
             .ok_or("Missing group types")?;
-        let records = self.graph["records"].as_object().ok_or("Missing records")?;
-        let edges = self.graph["relations"]
-            .as_array()
-            .ok_or("Missing relations")?;
         let mut adjacent: BTreeMap<String, Vec<AdjacentEntry>> = BTreeMap::new();
-        for (edge_index, edge) in edges.iter().enumerate() {
-            if edge["resolved"] != true {
-                continue;
-            }
-            let (Some(from), Some(to)) = (edge["from"].as_str(), edge["to"].as_str()) else {
+        for edge_index in 0..self.graph.edge_count() {
+            let Some(edge) = self.graph.edge(edge_index) else {
                 continue;
             };
-            if !records.contains_key(from) || !records.contains_key(to) {
+            let (from, to) = (edge.from.as_ref(), edge.to.as_ref());
+            if edge.resolved != Some(true) || !self.ids.contains(from) || !self.ids.contains(to) {
                 continue;
             }
             for (rank, policy) in policies.iter().enumerate() {
-                if !(policy["composition"] == true && edge["composition"] == true)
-                    && (policy["composition"] == true || policy["relation"] != edge["type"])
+                if !(policy["composition"] == true && edge.composition)
+                    && (policy["composition"] == true
+                        || policy["relation"].as_str() != edge.kind.as_deref())
                 {
                     continue;
                 }
                 let direction = policy["direction"].as_str().unwrap_or("");
-                let slot = edge["slot"].as_str().unwrap_or("").to_owned();
+                let slot = edge.slot.to_string();
                 if matches!(direction, "outgoing" | "both") {
                     adjacent.entry(from.to_owned()).or_default().push((
                         rank,
@@ -348,13 +352,25 @@ impl PerspectiveSession {
         let mut group_depths = BTreeMap::new();
         for id in &nodes {
             let parent_group = parents.get(id).map(|p| membership[&p.from].clone());
-            if id == &root || anchor_types.contains(&records[id]["type"]) {
+            let kind = self.graph.text(id, "type");
+            if id == &root || anchor_types.iter().any(|ty| ty.as_str() == kind.as_deref()) {
                 let depth = parent_group.as_ref().map_or(0, |p| group_depths[p] + 1);
                 membership.insert(id.clone(), id.clone());
                 group_depths.insert(id.clone(), depth);
                 group_parents.insert(id.clone(), parent_group);
             } else {
                 membership.insert(id.clone(), parent_group.ok_or("Missing parent group")?);
+            }
+        }
+        let mut shared_members = BTreeMap::new();
+        if let Some(kind) = group_rule["properties"]["member_node_type"].as_str() {
+            for parent in group_depths.keys() {
+                for (_, _, child, edge, reverse) in adjacent.get(parent).into_iter().flatten() {
+                    if !reverse && membership.get(child).is_some_and(|primary| primary != parent)
+                        && self.graph.text(child,"type").as_deref() == Some(kind) {
+                        shared_members.insert(*edge,parent.clone());
+                    }
+                }
             }
         }
         let mut group_order = Vec::new();
@@ -376,6 +392,10 @@ impl PerspectiveSession {
             group_parents,
             group_depths,
             group_order,
+            shared_members,
+            include_root: group_rule["properties"]["include_root"]
+                .as_bool()
+                .unwrap_or(true),
             max_level,
         })
     }
@@ -391,7 +411,8 @@ impl PerspectiveSession {
             self.organization_builds += 1;
         }
         let organization = &self.organizations[perspective];
-        let level = requested_level.min(organization.max_level);
+        let min_level = usize::from(!organization.include_root && organization.max_level > 0);
+        let level = requested_level.clamp(min_level, organization.max_level);
         let key = (perspective.to_owned(), level);
         if let Some(cached) = self.projections.get(&key) {
             return Ok(cached.clone());
@@ -408,25 +429,31 @@ impl PerspectiveSession {
             groups.entry(group.clone()).or_default().push(id.clone());
             membership.insert(id.clone(), group);
         }
+        if !organization.include_root {
+            // Only groups carrying result records at this granularity belong on the wheel.
+            let extra: BTreeSet<_> = organization.shared_members.values()
+                .filter_map(|parent| membership.get(parent).cloned()).collect();
+            groups.retain(|group, members| {
+                group != &organization.root
+                    && (extra.contains(group) || members.iter().any(|id| !organization.group_depths.contains_key(id)))
+            });
+            membership.retain(|_, group| groups.contains_key(group));
+        }
         let groups: Vec<Value> = organization.group_order.iter().filter_map(|id| {
-            groups.get(id).map(|members| json!({"id":id,"members":members,"parent":organization.group_parents[id],"title":self.graph["records"][id]["title"],"depth":organization.group_depths[id]}))
+            groups.get(id).map(|members| json!({"id":id,"members":members,"parent":organization.group_parents[id],"title":self.graph.text(id,"title"),"depth":organization.group_depths[id]}))
         }).collect();
         // Occurrences are presentation data, never admitted graph nodes. Keep
         // canonical membership and every original edge/direction unchanged.
         let mut references = BTreeMap::new();
         let mut reference_edges = Vec::new();
-        for (edge_index, edge) in self.graph["relations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .enumerate()
-        {
-            if edge["resolved"] == false {
-                continue;
-            }
-            let (Some(from), Some(to)) = (edge["from"].as_str(), edge["to"].as_str()) else {
+        for edge_index in 0..self.graph.edge_count() {
+            let Some(edge) = self.graph.edge(edge_index) else {
                 continue;
             };
+            if edge.resolved == Some(false) {
+                continue;
+            }
+            let (from, to) = (edge.from.as_ref(), edge.to.as_ref());
             let (Some(a), Some(b)) = (membership.get(from), membership.get(to)) else {
                 continue;
             };
@@ -436,36 +463,40 @@ impl PerspectiveSession {
             for (group, remote, target_group, local_from, local_to) in
                 [(a, to, b, Some(from), None), (b, from, a, None, Some(to))]
             {
+                let member = organization.shared_members.contains_key(&edge_index);
+                if member && local_from.is_none() { continue; }
                 let id = format!(
                     "@group-reference:{}",
                     serde_json::to_string(&(group, remote))
                         .expect("reference identity is serializable")
                 );
                 references.entry(id.clone()).or_insert_with(
-                    || json!({"id":id,"node":remote,"group":group,"target_group":target_group}),
+                    || json!({"id":id,"node":remote,"group":group,"target_group":target_group,"member":member}),
                 );
                 reference_edges.push(json!({"group":group,"from":local_from.unwrap_or(&id),"to":local_to.unwrap_or(&id),"edge":edge_index}));
             }
         }
-        let result = json!({"ok":true,"perspective":perspective,"root":organization.root,"nodes":organization.nodes,"parents":organization.parents,"groups":groups,"membership":membership,"references":references.into_values().collect::<Vec<_>>(),"reference_edges":reference_edges,"level":level,"max_level":organization.max_level});
+        let result = json!({"ok":true,"perspective":perspective,"root":organization.root,"nodes":organization.nodes,"parents":organization.parents,"groups":groups,"membership":membership,"references":references.into_values().collect::<Vec<_>>(),"reference_edges":reference_edges,"level":level,"min_level":min_level,"max_level":organization.max_level});
         self.projections.insert(key, result.clone());
         self.partition_builds += 1;
         Ok(result)
     }
     pub fn matches(&self, filter: &str) -> Result<Value, String> {
         let clauses = filter_clauses(&self.config, filter)?;
-        let ids: Vec<&String> = self.graph["records"]
-            .as_object()
-            .ok_or("Missing records")?
+        let ids: Vec<_> = self
+            .ids
             .iter()
-            .filter(|(_, node)| {
+            .filter(|id| {
+                if clauses.is_empty() {
+                    return true;
+                }
+                let kind = self.graph.text(id, "type");
                 clauses.iter().all(|clause| {
-                    clause["values"]
-                        .as_array()
-                        .is_some_and(|values| values.contains(&node["type"]))
+                    clause["values"].as_array().is_some_and(|values| {
+                        values.iter().any(|item| item.as_str() == kind.as_deref())
+                    })
                 })
             })
-            .map(|(id, _)| id)
             .collect();
         Ok(json!(ids))
     }
@@ -476,20 +507,20 @@ impl PerspectiveSession {
             return Ok(json!([]));
         }
         let mut results = Vec::new();
-        for (id, node) in self.graph["records"].as_object().ok_or("Missing records")? {
-            let title = node["title"].as_str().unwrap_or(id);
-            let uuid = node["uuid"].as_str().unwrap_or("");
+        for id in &self.ids {
+            let title = self
+                .graph
+                .text(id, "title")
+                .unwrap_or_else(|| id.as_str().into());
+            let uuid = self.graph.text(id, "uuid").unwrap_or_default();
             let title_lower = title.to_lowercase();
             let exact = title_lower == query || uuid.to_lowercase() == query;
             let hit = exact
                 || title_lower.contains(&query)
                 || uuid.to_lowercase().contains(&query)
-                || node["properties"]
-                    .to_string()
-                    .to_lowercase()
-                    .contains(&query);
+                || self.graph.properties_contain(id, &query);
             if hit {
-                results.push((!exact, id, json!({"id":id,"title":title,"source":node["source"],"key":node["key"],"uuid":uuid})));
+                results.push((!exact, id, json!({"id":id,"title":title,"source":self.graph.text(id,"source"),"key":self.graph.text(id,"key"),"uuid":uuid})));
             }
         }
         results.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));

@@ -1,9 +1,10 @@
 //! Execution-Host channel workers; SQLite remains the only delivery ledger.
-use super::application_state::{wait_for_work, wait_configuration, DeliveryChannel};
+use super::application_state::{wait_for_work, DeliveryChannel};
 use super::codex_control::CodexControlService;
 use super::imessage_sender::now_ms;
 use crate::host_identity::CredentialStore;
 use polar_station_settings::CodexControlSettingsV1;
+use polar_connector_runtime::notify::{self,NotifyReceiptV1,NotifyStatusV1,TelegramTarget};
 use polar_station_store_sqlite::CodexSubmissionRow;
 use polar_telegram::{
     TelegramApiFailure, TelegramBotApiClient, TelegramClient, TelegramClientProvider,
@@ -49,12 +50,15 @@ impl TelegramRuntime {
         Self(tokio::spawn(async move {
             let mut backoff = 1;
             loop {
+                // Register before reading either configuration and keep the
+                // same receiver through setup, active I/O and backoff.
+                let mut changes = service.publisher.subscribe_configuration();
                 let config = service.config.read().await.clone();
                 if !config.telegram.enabled {
                     service
                         .channel_status(CodexChannelStateV1::Disabled, None)
                         .await;
-                    wait_configuration_change(&service, &config).await;
+                    if changes.changed().await.is_err() { break; }
                     continue;
                 }
                 service
@@ -63,7 +67,7 @@ impl TelegramRuntime {
                 // Dropping this future cancels long polls, sends and current RPC waits.
                 let result = tokio::select! {
                     result = run_epoch(&service, &config, credentials.clone(), &origin, lock_root.as_ref()) => Some(result),
-                    _ = wait_configuration_change(&service, &config) => None,
+                    changed = changes.changed() => { if changed.is_err() { break; } None },
                 };
                 let error = result.and_then(Result::err);
                 let Some(error) = error else {
@@ -83,12 +87,12 @@ impl TelegramRuntime {
                     backoff = (backoff * 2).min(30);
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {},
-                        _ = wait_configuration_change(&service, &config) => { backoff = 1; },
+                        changed = changes.changed() => { if changed.is_err() { break; } backoff = 1; },
                     }
                 } else {
                     // A webhook, consumer conflict, identity mismatch or missing
                     // credential needs an explicit configuration change.
-                    wait_configuration_change(&service, &config).await;
+                    if changes.changed().await.is_err() { break; }
                     backoff = 1;
                 }
             }
@@ -169,29 +173,6 @@ fn provider_failure(error: &anyhow::Error) -> ChannelFailure {
             code: "telegram_transport",
             retry_after: Some(Duration::from_secs(1)),
         },
-    }
-}
-
-async fn wait_configuration_change(
-    service: &CodexControlService,
-    expected: &CodexControlSettingsV1,
-) {
-    let mut events = service.publisher.subscribe_work();
-    let revision = service
-        .settings
-        .load_message_connectors()
-        .ok()
-        .map(|s| s.revision);
-    loop {
-        if *service.config.read().await != *expected { return; }
-        match wait_configuration(&mut events).await {
-            Ok((kind, changed))
-                if kind == super::application_state::ConfigurationKind::Connectors && Some(changed) != revision => { return; }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
-                if service.settings.load_message_connectors().ok().map(|s| s.revision) != revision => { return; }
-            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
-            _ => {}
-        }
     }
 }
 
@@ -308,11 +289,10 @@ async fn receive_loop(
             .map(u64::try_from)
             .transpose()
             .map_err(|_| "invalid_telegram_cursor")?;
-        let batch = client
-            .poll_batch(BOT_NAME, offset, 30)
+        let batch = notify::receive(client,BOT_NAME,offset)
             .await
             .map_err(|e| provider_failure(&e))?;
-        service.receive_telegram(bot, batch).await?;
+        service.receive_telegram(bot, offset, batch).await?;
     }
 }
 async fn send_loop(
@@ -320,7 +300,7 @@ async fn send_loop(
     client: &TelegramBotApiClient,
     bot: i64,
 ) -> Result<(), ChannelFailure> {
-    let mut events = service.publisher.subscribe_work();
+    let mut events = service.publisher.subscribe_work(DeliveryChannel::Telegram);
     let mut retention = tokio::time::interval(Duration::from_secs(60));
     retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -333,10 +313,10 @@ async fn send_loop(
             service.deliver_telegram(client, bot, BOT_NAME).await?;
             service.acknowledge_telegram(client, bot, BOT_NAME).await?;
         }
-        // Wake on durable work, including lag recovery, with a bounded retention timer.
+        // Wake on durable work or configuration changes, with a bounded retention timer.
         tokio::select! {
-            result = wait_for_work(&mut events, DeliveryChannel::Telegram) => {
-                if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return Ok(()); }
+            result = wait_for_work(&mut events) => {
+                if result.is_err() { return Ok(()); }
             },
             _ = retention.tick() => {
                 service.ledger.expire_transient_text(now_ms()).map_err(|_| "ledger_unavailable")?;
@@ -380,7 +360,11 @@ impl CodexControlService {
                         && serde_json::to_string(d).ok().as_ref() == Some(&row.destination_key)
                 });
                 let binding_current = match self.binding_row(&row.binding_id) {
-                    Ok(binding) => binding.revision == row.binding_revision,
+                    Ok(binding) => binding.enabled && binding.revision == row.binding_revision
+                        && config.telegram.destinations.iter().any(|d| Some(&d.id)==binding.telegram_destination_ref.as_ref()
+                            && serde_json::to_string(d).ok().as_ref()==Some(&row.destination_key))
+                        && !self.settings.load_message_connectors().map_err(|_|"settings_unavailable")?
+                            .governs(&binding.endpoint_id,&binding.thread_id,polar_station_settings::ConnectorProviderKind::Telegram),
                     Err("binding_not_found") => false,
                     Err(code) => return Err(code.into()),
                 };
@@ -409,12 +393,11 @@ impl CodexControlService {
                 }
                 text
             };
-            let result = client
-                .send_text(TelegramOutboundMessage {
+            let result = notify::deliver(client,&row.id, TelegramOutboundMessage {
                     bot_name: name.into(),
                     chat_id: row.chat_id.ok_or("invalid_destination")?,
                     text: body,
-                })
+                },TelegramTarget::Chat)
                 .await;
             let (status, message_id, error) = send_result(&result);
             self.ledger
@@ -482,14 +465,13 @@ impl CodexControlService {
             }
             drop(config);
             drop(_gate);
-            let result = client
-                .send_text_reply(
+            let result = notify::deliver(client,&row.intent_id,
                     TelegramOutboundMessage {
                         bot_name: name.into(),
                         chat_id: row.chat_id.ok_or("source_denied")?,
                         text: acknowledgement(&row).into(),
                     },
-                    row.message_id.and_then(|id| i32::try_from(id).ok()),
+                    TelegramTarget::Reply(row.message_id.and_then(|id| i32::try_from(id).ok()).ok_or("source_denied")?),
                 )
                 .await;
             let (status, message_id, error) = send_result(&result);
@@ -515,16 +497,18 @@ impl CodexControlService {
 }
 
 fn send_result(
-    result: &anyhow::Result<polar_telegram::TelegramSentMessage>,
+    result: &anyhow::Result<NotifyReceiptV1>,
 ) -> (&'static str, Option<i64>, Option<String>) {
     match result {
-        Ok(sent) => ("sent", Some(i64::from(sent.message_id)), None),
+        Ok(sent) => match sent.provider_message_id.as_ref().and_then(|s|s.parse::<i64>().ok()) {
+            Some(id) if sent.status==NotifyStatusV1::Sent && id>0=>("sent",Some(id),None),
+            _=>("unknown",None,Some("telegram_receipt_missing".into())),
+        },
         Err(error) => {
-            let status = match error.downcast_ref::<TelegramApiFailure>() {
-                Some(TelegramApiFailure::RateLimited { .. }) => "pending",
-                Some(TelegramApiFailure::Rejected { code }) if *code >= 500 => "unknown",
-                Some(_) => "rejected",
-                None => "unknown",
+            let status = match notify::failure_status(error) {
+                NotifyStatusV1::RateLimited=>"pending",
+                NotifyStatusV1::Rejected=>"rejected",
+                _=>"unknown",
             };
             (status, None, Some(provider_failure(error).code.into()))
         }

@@ -19,7 +19,7 @@ impl ConnectorMonitor {
 
     pub fn start(service: Arc<CodexControlService>) -> Self {
         Self(tokio::spawn(async move {
-            let mut changes = service.publisher.subscribe_work();
+            let mut changes = service.publisher.subscribe_work(DeliveryChannel::Connector);
             let mut peers = BTreeMap::new();
             let mut retention = tokio::time::interval(Duration::from_secs(60));
             retention.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -27,8 +27,8 @@ impl ConnectorMonitor {
                 let failed = run(&service, &mut peers).await.is_err();
                 loop {
                     tokio::select! {
-                        result=wait_for_work(&mut changes, DeliveryChannel::Connector)=>{
-                            if matches!(result, Err(tokio::sync::broadcast::error::RecvError::Closed)) { return; }
+                        result=wait_for_work(&mut changes)=>{
+                            if result.is_err() { return; }
                             break;
                         },
                         _=tokio::time::sleep(Duration::from_secs(3)), if failed=>break,
@@ -177,6 +177,8 @@ async fn run(
                 .map_err(|_| "invalid_connector_publication")?;
         let Some(connector) = settings.connectors.iter().find(|c| {
             c.enabled && c.id == p.connector_id && Some(&c.host_id) == row.sender_host_id.as_ref()
+                && (row.status!="pending" || settings.routes_for(&p.endpoint_id,&p.thread_id).iter().any(|route|
+                    route.connector_id==p.connector_id && route.destination_ref==p.destination_ref))
         }) else {
             service
                 .ledger
@@ -204,24 +206,10 @@ async fn run(
                 delivery_id: p.delivery_id(),
             }
         };
-        if row.status == "pending" {
-            service
-                .ledger
-                .transition_notification(&row.id, "pending", "awaiting_receipt", None, None)
-                .map_err(|_| "ledger_unavailable")?;
-        }
-        let mut result = call(service, peers, connector, command).await;
-        if matches!(&result,Ok(ConnectorResultV1::Error{code}) if code=="receipt_not_found") {
-            result = call(
-                service,
-                peers,
-                connector,
-                ConnectorCommandV1::Publish {
-                    publication: p.clone(),
-                },
-            )
-            .await;
-        }
+        if row.status == "pending" && !service.ledger.transition_notification(&row.id, "pending", "awaiting_receipt", None, None)
+                .map_err(|_| "ledger_unavailable")? {continue;}
+        // A lost receipt cannot grant permission to publish again.
+        let result = call(service, peers, connector, command).await;
         match result {
             Ok(ConnectorResultV1::Receipt {
                 delivery_id,
@@ -250,7 +238,7 @@ async fn run(
                     .transition_notification(
                         &row.id,
                         "awaiting_receipt",
-                        "failed",
+                        if code=="receipt_not_found" {"unknown"} else {"failed"},
                         None,
                         Some(code),
                     )
@@ -290,17 +278,10 @@ async fn deliver_inbound(
             _ => "unknown",
         }));
     }
-    let Some(binding) = service
+    let Some((binding_id, revision)) = service
         .ledger
-        .bindings()
+        .active_thread_binding(&service.owner, &message.endpoint_id, &message.thread_id)
         .map_err(|_| "ledger_unavailable")?
-        .into_iter()
-        .find(|b| {
-            b.enabled
-                && b.owner_host_id == service.owner
-                && b.endpoint_id == message.endpoint_id
-                && b.thread_id == message.thread_id
-        })
     else {
         return Ok(None);
     };
@@ -308,11 +289,8 @@ async fn deliver_inbound(
         .submit(
             &principal,
             CodexCommandV1::QueueText {
-                binding_id: binding.id,
-                expected_revision: binding
-                    .revision
-                    .try_into()
-                    .map_err(|_| "invalid_revision")?,
+                binding_id,
+                expected_revision: revision.try_into().map_err(|_| "invalid_revision")?,
                 intent_id: message.id.clone(),
                 text: message.text.clone(),
             },

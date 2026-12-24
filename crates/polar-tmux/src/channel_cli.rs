@@ -183,6 +183,7 @@ impl Host {
             client_state_path: None,
                 socket_path: local_ipc::default_socket_path()?,
                 registration: LocalClientFrame::Register {
+                    ssh_onboarding: false, ssh_address_lists: false,
                     frontend_id: format!("station-cli-{}", random_uuid_v4()),
                     platform: HostPlatform::current(),
                     // Registration requires an action. Without RefreshSnapshotV1 this

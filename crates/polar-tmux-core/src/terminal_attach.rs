@@ -12,6 +12,21 @@ use crate::{
 pub struct TmuxTerminalRequest {
     client: TmuxClient,
     session: Option<String>,
+    read_only: bool,
+    program_status: bool,
+}
+
+impl TmuxTerminalRequest {
+    /// Advertise an OSC 7501 receiver on this guarded terminal only.
+    pub fn program_status(mut self, enabled: bool) -> Self {
+        self.program_status = enabled;
+        self
+    }
+
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
+    }
 }
 
 impl TmuxClient {
@@ -20,10 +35,12 @@ impl TmuxClient {
         Ok(TmuxTerminalRequest {
             client: self.clone(),
             session: Some(session.into()),
+            read_only: false,
+            program_status: false,
         })
     }
     pub fn prepare_terminal_channel(&self) -> TmuxResult<TmuxTerminalRequest> {
-        if !matches!(self.target, TmuxTarget::MultiplexedSsh { .. }) {
+        if !matches!(self.target, TmuxTarget::Ssh { .. }) {
             return Err(TmuxError::invalid_input(
                 "prepared channel requires managed SSH",
             ));
@@ -31,6 +48,8 @@ impl TmuxClient {
         Ok(TmuxTerminalRequest {
             client: self.clone(),
             session: None,
+            read_only: false,
+            program_status: false,
         })
     }
 }
@@ -68,6 +87,7 @@ pub struct TmuxTerminalAttachPlan {
     pub client: TmuxClient,
     pub session_id: String,
     preparation: bool,
+    remote_command: Option<String>,
 }
 
 /// Verified Session identity from the shared target observation. The private
@@ -157,7 +177,8 @@ impl TmuxTerminalCommand {
             tmux_args.extend(["-L".into(), socket.clone()]);
         }
         tmux_args.extend(["attach-session".into(), "-t".into(), session_id.clone()]);
-        tmux_args.extend(["-f".to_owned(), "ignore-size".to_owned()]);
+        let flags = if request.read_only { "read-only,ignore-size" } else { "ignore-size" };
+        tmux_args.extend(["-f".to_owned(), flags.to_owned()]);
         // tty_start_tty flushes pending terminal output. Emit identity only after
         // attach returns, using the command queue's now-attached exact client.
         // This is one tmux/SSH invocation, with no additional network round trip.
@@ -187,6 +208,9 @@ impl TmuxTerminalCommand {
                 0
             };
             let attach = tmux_args.split_off(prefix);
+            if request.program_status {
+                tmux_args.extend(["-T".into(), "programstatus".into()]);
+            }
             // argv command separators become grammar in if-shell's command
             // string, not quoted literal arguments to attach-session.
             let attach_command = tmux_command_sequence(&attach);
@@ -200,8 +224,10 @@ impl TmuxTerminalCommand {
                 attach_command,
             ]);
         }
+        // GUI Hosts may lack a locale and SSH servers may ignore it. The
+        // outer tmux client owns the encoding even for a guarded attach.
         let command = format!(
-            "{REMOTE_TMUX_PATH_ASSIGNMENT}; exec {executable} {}",
+            "{REMOTE_TMUX_PATH_ASSIGNMENT}; exec {executable} -u {}",
             polar_ssh::shell_arguments(&tmux_args)
         );
         Ok(Self {
@@ -212,7 +238,7 @@ impl TmuxTerminalCommand {
         })
     }
     pub fn deferred_binding_command(&self) -> TmuxResult<Vec<u8>> {
-        if !matches!(self.client.target, TmuxTarget::MultiplexedSsh { .. })
+        if !matches!(self.client.target, TmuxTarget::Ssh { .. })
             || self.script.contains(['\n', '\r'])
         {
             return Err(TmuxError::invalid_input("invalid deferred binding command"));
@@ -222,6 +248,10 @@ impl TmuxTerminalCommand {
 }
 
 impl TmuxTerminalAttachPlan {
+    pub fn remote_command(&self) -> Option<&str> {
+        self.remote_command.as_deref()
+    }
+
     /// Open the existing SSH/PTY channel before the shared observation finishes.
     /// The shell executes no tmux work until Host supplies the generated bound
     /// command. Readiness is private metadata, never terminal content.
@@ -260,7 +290,7 @@ impl TmuxTerminalAttachPlan {
             }
             let command = polar_ssh::prepared_terminal_script(&identity_prefix)
                 .map_err(|_| TmuxError::invalid_input("invalid prepared terminal marker"))?;
-            let (program, args) = client.target.terminal_command(command)?;
+            let (program, args, remote_command) = terminal_launch(&client, command)?;
             return Ok(Self {
                 program,
                 args,
@@ -268,11 +298,12 @@ impl TmuxTerminalAttachPlan {
                 client,
                 session_id: String::new(),
                 preparation: true,
+                remote_command,
             });
         }
 
         let operation = TmuxTerminalCommand::build(plan, nonce, binding)?;
-        let (program, args) = operation.client.target.terminal_command(operation.script)?;
+        let (program, args, remote_command) = terminal_launch(&operation.client, operation.script)?;
         Ok(Self {
             program,
             args,
@@ -280,11 +311,50 @@ impl TmuxTerminalAttachPlan {
             client: operation.client,
             session_id: operation.session_id,
             preparation: false,
+            remote_command,
         })
     }
 }
 
+fn terminal_launch(client: &TmuxClient, script: String) -> TmuxResult<(String, Vec<String>, Option<String>)> {
+    if matches!(client.target, TmuxTarget::Ssh { .. }) {
+        // The Host executes the plan through a verified SSH terminal channel.
+        Ok((String::new(), Vec::new(), Some(script)))
+    } else {
+        let (program, args) = client.target.terminal_command(script)?;
+        Ok((program, args, None))
+    }
+}
+
+/// Only this module can construct commands for the restricted SSH observer.
+pub(crate) struct GuardedViewport(Vec<String>, crate::TmuxControlEpoch);
+
+impl GuardedViewport {
+    pub(crate) fn into_parts(self) -> (Vec<String>, crate::TmuxControlEpoch) {
+        (self.0, self.1)
+    }
+}
+
 impl TmuxClient {
+    async fn run_viewport(
+        &self,
+        args: Vec<String>,
+        epoch: Option<crate::TmuxControlEpoch>,
+        binding: Option<&TmuxSessionBinding>,
+    ) -> TmuxResult<String> {
+        let Some(stream) = self.control_connection.as_ref().filter(|c| c.remote_viewport()) else {
+            return self.run_checked_owned_guarded(args, epoch).await;
+        };
+        let (Some(epoch), Some(_)) = (epoch, binding) else {
+            return Err(TmuxError::invalid_input("SSH viewport needs a current session and selection"));
+        };
+        let reply = stream.viewport(GuardedViewport(args, epoch), self.command_timeout).await?;
+        if reply.failed {
+            return Err(self.classify_failed_message(reply.output.trim(), Some(1), "1"));
+        }
+        Ok(reply.output)
+    }
+
     /// One native command checks the exact live client and activates its size.
     /// The receipt already supplies its name, so no name-discovery RTT is needed.
     pub async fn activate_terminal_size(
@@ -349,7 +419,7 @@ impl TmuxClient {
         tracing::info!(target: "polar_station_operation", component="Tmux", event="terminal_size_refresh_execute");
         tracing::info!(target: "polar_station_operation", component="Tmux", event="terminal_size_winch_planned", child_pid=client.pid);
         let output = self
-            .run_checked_owned_guarded(
+            .run_viewport(
                 vec![
                     "if-shell".into(),
                     "-F".into(),
@@ -360,6 +430,7 @@ impl TmuxClient {
                     "display-message -p POLAR_TERMINAL_CLIENT_ABSENT".into(),
                 ],
                 epoch,
+                binding,
             )
             .await?;
         if output.trim() == "POLAR_TERMINAL_CLIENT_ABSENT" {
@@ -399,7 +470,7 @@ impl TmuxClient {
             condition = format!("#{{&&:{condition},{}}}", binding.condition()?);
         }
         let output = self
-            .run_checked_owned_guarded(
+            .run_viewport(
                 vec![
                     "if-shell".into(),
                     "-F".into(),
@@ -410,6 +481,7 @@ impl TmuxClient {
                     "display-message -p POLAR_TERMINAL_CLIENT_ABSENT".into(),
                 ],
                 Some(epoch),
+                binding,
             )
             .await?;
         if output.trim() == "POLAR_TERMINAL_CLIENT_ABSENT" {

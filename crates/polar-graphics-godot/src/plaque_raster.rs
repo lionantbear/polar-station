@@ -6,7 +6,7 @@ use godot::prelude::*;
 #[derive(GodotClass)]
 #[class(base=RefCounted, init)]
 struct PolarPlaqueRaster {
-    base: Base<RefCounted>,
+    godot_base: Base<RefCounted>,
 }
 
 #[godot_api]

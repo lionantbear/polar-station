@@ -3,7 +3,7 @@ import CPolarStationDesktopClient
 
 /// Only delivers native edit observations to the original Settings domain.
 @MainActor public final class SettingsEditInteraction {
-    public enum Section:String { case appearance,attention,monitoring,sessionSummary="session_summary",voice,voiceRetention="voice_retention",imessage }
+    public enum Section:String { case appearance,attention,monitoring,sessionSummary="session_summary",voice,voiceRetention="voice_retention",voiceTerms="voice_terms",voiceContext="voice_context",imessage,tmuxStatusBar="tmux_status_bar" }
     private struct State:Decodable {
         struct Row:Decodable {let section:String;let replace:Bool;let revision:UInt64?}
         let revision:UInt64?
@@ -23,6 +23,7 @@ import CPolarStationDesktopClient
     public var rebaseLabel:String {state?.rebase_label ?? ""}
     public func rebase() {send(["type":"rebase"])}
     public func observe(_ revision:UInt64) {send(["type":"observe","revision":revision])}
+    public func discard(_ section:Section) {send(["type":"discard","section":section.rawValue])}
     public func edited(_ section:Section) {send(["type":"edit","section":section.rawValue])}
     public func replaces(_ section:Section)->Bool {state?.sections.first{$0.section==section.rawValue}?.replace ?? true}
     public func begin(_ section:Section,request:String)->UInt64? {

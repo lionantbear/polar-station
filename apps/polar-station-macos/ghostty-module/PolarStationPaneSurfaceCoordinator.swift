@@ -14,7 +14,9 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
     var displayRetired: ((String) -> Void)?
     var displayInteraction: (() -> Void)?
     var displayActivated: ((String) -> Void)?
+    var inputPanePressed: ((NSWindow, String) -> Void)?
     var displaySelected: ((String) -> Void)?
+    var setupRetired: ((String) -> Void)?
     var setupSelected:((NSWindow,String)->Void)?
     var terminalSelected: ((NSWindow, String, String, String) -> Void)?
     var displayFailed: ((String, String) -> Void)?
@@ -36,18 +38,50 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         return String(cString: selected.text)
     }
     private var setupPanes:[String:PolarStationToolSetupSurface]=[:]
+    func setupPane(_ id: String) -> PolarStationToolSetupSurface? { setupPanes[id] }
+    var closeRecovery: ((String, String) -> Void)?
+    private var recoveryKeys = Set<UInt16>()
+    func canCloseRecovery(_ id: String, channel: String) -> Bool {
+        residentPanes[id]?.channelID == channel && recoveryOverlays[id]?.canClose == true
+    }
+    var closeSetup: ((String) -> Void)?
     private struct PendingSetup {
+        let origin: PolarStationToolSetupSurface.Origin
         let setup:ToolSetupLaunchV1
-        let started:@MainActor (String?)->Void
         let exited:@MainActor (UInt32?)->Void
     }
-    private var pendingSetup:PendingSetup?
-    func stageSetup(_ setup:ToolSetupLaunchV1,started:@escaping @MainActor (String?)->Void,exited:@escaping @MainActor (UInt32?)->Void) throws {
-        guard pendingSetup == nil else {throw PolarStationNativeExecutorError.workspaceUnavailable}
-        pendingSetup=PendingSetup(setup:setup,started:started,exited:exited)
+    // The launch material is consumed during layout. Keep only the callback
+    // and deadline until AppKit mounts that attempt's view or the PTY exits.
+    private struct SetupStart {
+        let started: @MainActor (String?) -> Void
+        let deadline: Task<Void, Never>
     }
-    func failPendingSetup(_ message:String) {
-        let pending=pendingSetup;pendingSetup=nil;pending?.started(message)
+    private var setupStarts: [String: SetupStart] = [:]
+    private var pendingSetup:PendingSetup?
+    func stageSetup(_ setup:ToolSetupLaunchV1,origin:PolarStationToolSetupSurface.Origin,started:@escaping @MainActor (String?)->Void,exited:@escaping @MainActor (UInt32?)->Void) throws {
+        let id = setup.id
+        guard pendingSetup == nil, setupStarts[id] == nil else {throw PolarStationNativeExecutorError.workspaceUnavailable}
+        let deadline = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            self?.completeSetupStart(id, error: "The setup terminal could not be attached to its workspace.")
+        }
+        setupStarts[id] = SetupStart(started: started, deadline: deadline)
+        pendingSetup = PendingSetup(origin: origin, setup: setup) { [weak self] code in
+            // ToolPreparation accepts exit while launching and rechecks once.
+            self?.takeSetupStart(id)
+            exited(code)
+        }
+    }
+    @discardableResult private func takeSetupStart(_ id: String) -> SetupStart? {
+        if pendingSetup?.setup.id == id { pendingSetup = nil }
+        let start = setupStarts.removeValue(forKey: id)
+        start?.deadline.cancel()
+        return start
+    }
+    func completeSetupStart(_ id: String, error: String?) {
+        guard let start = takeSetupStart(id) else { return }
+        if let error { NSLog("Station setup %@ failed before attachment: %@", id, error) }
+        start.started(error)
     }
     func confirmSetupRetirement(retaining:Set<String>) async -> Bool {
         for (id,setup) in setupPanes where !retaining.contains(id) {
@@ -138,6 +172,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     private var residentPanes: [String: ResidentPane] = [:]
     private var placeholders: [String: Ghostty.SurfaceView] = [:]
+    private var backgroundPlaceholders: [String: Ghostty.SurfaceView] = [:]
     private var retirementLeases: [String: RetirementLease] = [:]
     private var failedRetirementLeaseIDs: Set<String> = []
     private var retirementState = NativeSurfaceRetirementState()
@@ -153,8 +188,9 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         NotificationCenter.default.addObserver(self, selector: #selector(surfacePointerDown(_:)), name: .init("PolarStationSurfacePointerDown"), object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(windowBlurred(_:)), name: NSWindow.didResignKeyNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(surfaceBlurred(_:)), name: .init("PolarStationTerminalBlurred"), object: nil)
-        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .keyUp]) { [weak self] event in
-            MainActor.assumeIsolated { self?.humanInteraction(event) }
+        inputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .keyDown, .keyUp]) { [weak self] event in
+            if MainActor.assumeIsolated({ self?.handleRecoveryKey(event) == true }) { return nil }
+            if event.type != .keyDown { MainActor.assumeIsolated { self?.humanInteraction(event) } }
             return event
         }
         NotificationCenter.default.addObserver(
@@ -167,7 +203,9 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     func reset() {
         for id in Array(setupPanes.keys) {retireSetup(id)}
-        failPendingSetup("The originating workspace closed before setup started.")
+        if let id = pendingSetup?.setup.id {
+            completeSetupStart(id, error: "The originating workspace closed before setup started.")
+        }
         for id in Array(displayPanes.keys) { retireDisplay(id) }
         focusedPaneID = nil
         for id in residentPanes.keys { sendRecovery(paneID: id, command: .unobserveRecovery) }
@@ -177,6 +215,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         readyBindingGenerations.removeAll()
         residentPanes.removeAll()
         placeholders.removeAll()
+        backgroundPlaceholders.removeAll()
         retirementLeases.removeAll()
         failedRetirementLeaseIDs.removeAll()
         retirementState = NativeSurfaceRetirementState()
@@ -208,8 +247,67 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         residentPanes[paneID]?.surface ?? setupPanes[paneID]?.view ?? displayPanes[paneID]?.display.view
     }
 
+    var residentTerminalPaneIDs: Set<String> { Set(residentPanes.keys) }
+
+    struct TerminalTransfer {
+        let from: String
+        let to: String
+        let surface: Ghostty.SurfaceView
+    }
+
+    func terminalTransfers(to workspace: PolarStationNativeWorkspace) -> [TerminalTransfer] {
+        guard let backendPath = backendSocket?()?.path, !backendSuspended else { return [] }
+        let panes = workspace.tabs.flatMap(\.panes)
+        let desiredIDs = Set(panes.map(\.id))
+        let terminals = panes.compactMap { pane -> (id: String, binding: Binding)? in
+            guard pane.content == nil, let target = pane.executionTargetID, let session = pane.tmuxSessionID
+            else { return nil }
+            return (pane.id, binding(executionTargetID: target, tmuxSessionID: session, source: pane.source))
+        }
+        return terminals.compactMap { terminal in
+            guard residentPanes[terminal.id] == nil,
+                  !terminals.contains(where: { $0.id != terminal.id && $0.binding == terminal.binding })
+            else { return nil }
+            let sources = residentPanes.filter { id, resident in
+                !desiredIDs.contains(id) && resident.binding == terminal.binding && resident.backendPath == backendPath
+            }
+            guard sources.count == 1, let source = sources.first else { return nil }
+            return .init(from: source.key, to: terminal.id, surface: source.value.surface)
+        }
+    }
+
+    func commitTerminalTransfers(_ transfers: [TerminalTransfer]) {
+        for transfer in transfers {
+            // The terminal survives, but its old placement no longer owns the grid.
+            if focusedPaneID == transfer.from { focusPane(nil) }
+            guard let resident = residentPanes.removeValue(forKey: transfer.from) else { continue }
+            residentPanes[transfer.to] = resident
+            if let overlay = recoveryOverlays.removeValue(forKey: transfer.from) {
+                let paneID = transfer.to
+                overlay.action = { [weak self] command in self?.sendRecovery(paneID: paneID, command: command) }
+            overlay.closePane = { [weak self] in
+                guard let channel = self?.residentPanes[paneID]?.channelID else { return }
+                self?.closeRecovery?(paneID, channel)
+            }
+                recoveryOverlays[paneID] = overlay
+            }
+        }
+    }
+
+    @discardableResult
+    func synchronizeFontSize(_ points: UInt8, in controller: TerminalController) -> Int {
+        var failures = 0
+        for view in controller.surfaceTree {
+            guard let surface = view.surface,
+                  ghostty_surface_synchronize_polar_font_size(surface, Float32(points))
+            else { failures += 1; continue }
+        }
+        return failures
+    }
+
     func surfaces(
         for panes: [PolarStationNativePane],
+        workspaceName: String,
         controller: TerminalController,
         fontSize: UInt8
     ) -> [String: Ghostty.SurfaceView] {
@@ -226,14 +324,23 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
                     do {
                         guard let app=controller.ghostty.app else {throw PolarStationNativeExecutorError.workspaceUnavailable}
                         let setup=try PolarStationToolSetupSurface(app:app,setup:pending.setup,fontSize:fontSize,exited:pending.exited)
+                        setup.origin = pending.origin
+                        let setupID = pending.setup.id
+                        let paneID = pane.id
+                        setup.view.dismissResult = { [weak self] in self?.closeSetup?(setupID) }
                         setupPanes[pane.id]=setup;result[pane.id]=setup.view
-                        DispatchQueue.main.async {[weak self,weak setup] in
-                            guard let setup,self?.setupPanes[pane.id] === setup,setup.view.window != nil else {
-                                pending.started("The setup terminal could not be attached to its workspace.");return
+                        setup.mounted = { [weak self, weak setup, weak controller] window in
+                            guard let self, let setup, self.setupPanes[paneID] === setup,
+                                  setup.content.setupID == setupID else { return }
+                            guard controller?.window === window else {
+                                NSLog("Station setup %@ Pane %@ mounted outside expected window", setupID, paneID)
+                                return
                             }
-                            pending.started(nil)
+                            NSLog("Station setup %@ Pane %@ mounted", setupID, paneID)
+                            setup.mounted = nil
+                            self.completeSetupStart(setupID, error: nil)
                         }
-                    } catch {pending.started(error.localizedDescription)}
+                    } catch {completeSetupStart(pending.setup.id, error: error.localizedDescription)}
                     continue
                 }
                 // No launch material after restore. Use the existing processless
@@ -289,6 +396,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             }
             let resident = makePaneSurface(
                 binding: expectedBinding,
+                workspaceName: workspaceName,
                 controller: controller,
                 fontSize: fontSize
             )
@@ -312,8 +420,20 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
     func placeholder(
         for tabID: String,
         controller: TerminalController,
-        fontSize: UInt8
+        fontSize: UInt8,
+        processless: Bool = false
     ) -> Ghostty.SurfaceView {
+        if processless {
+            if let existing = backgroundPlaceholders[tabID] { return existing }
+            guard let app = controller.ghostty.app else { preconditionFailure("Ghostty runtime is unavailable") }
+            var configuration = Ghostty.SurfaceConfiguration()
+            configuration.fontSize = Float32(fontSize)
+            let view = Ghostty.SurfaceView(app, baseConfig: configuration, stationDisplayOnly: true)
+            backgroundPlaceholders[tabID] = view
+            placeholders[tabID] = nil
+            return view
+        }
+        backgroundPlaceholders[tabID] = nil
         if let existing = placeholders[tabID] {
             return existing
         }
@@ -324,6 +444,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     func removePlaceholder(for tabID: String) {
         placeholders[tabID] = nil
+        backgroundPlaceholders[tabID] = nil
     }
 
     func placeholderSnapshot() -> [String: Ghostty.SurfaceView] {
@@ -338,6 +459,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     func prunePlaceholders(retaining tabIDs: Set<String>) {
         placeholders = placeholders.filter { tabIDs.contains($0.key) }
+        backgroundPlaceholders = backgroundPlaceholders.filter { tabIDs.contains($0.key) }
     }
 
     func rebindChangedPaneContent(
@@ -414,6 +536,8 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             for (id,waiter) in viewReadyWaiters where waiter.paneID == pane.id {
                 finishViewWaiter(id,error:CancellationError())
             }
+            // Retry replaces the PTY but keeps the Pane and its selection.
+            if pane.content?.kind == .toolSetup { setupRetired?(pane.id) }
             retireSetup(pane.id)
             retireDisplay(pane.id)
             guard let leaseID = beginRetirement(paneID: pane.id) else {
@@ -466,6 +590,10 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         guard let resident = residentPanes.removeValue(forKey: paneID) else {
             return nil
         }
+        return registerRetirement(paneID: paneID, resident: resident)
+    }
+
+    private func registerRetirement(paneID: String, resident: ResidentPane) -> String {
         let leaseID = UUID().uuidString.lowercased()
         let lease = RetirementLease(
             id: leaseID,
@@ -588,39 +716,16 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     private func makePaneSurface(
         binding initialBinding: Binding,
+        workspaceName: String,
         controller: TerminalController,
         fontSize: UInt8
     ) -> ResidentPane {
         let identifier = UUID().uuidString.lowercased()
-        let paneDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("polar-tmux/panes", isDirectory: true)
-        try? FileManager.default.createDirectory(
-            at: paneDirectory,
-            withIntermediateDirectories: true
-        )
-        let helper = Bundle.main.bundleURL
-            .appendingPathComponent("Contents/Helpers/polar-tmux").path
         let channelID = "macos-surface-\(identifier)"
-        let controlSocketURL = paneDirectory
-            .appendingPathComponent("pane-\(identifier.prefix(12)).sock")
-        var arguments = [
-            helper, "pane-host",
-            "--channel-id", channelID,
-            "--channel-generation", "1",
-            "--control-socket", controlSocketURL.path,
-            "--host-socket", backendSocket?()?.path ?? "/unavailable-station-backend.sock",
-            "--initial-execution-target", initialBinding.executionTargetID,
-            "--initial-session", initialBinding.tmuxSessionID,
-        ]
-        if let source = initialBinding.source {
-            let data = try? JSONEncoder().encode(source)
-            // Encoding failure must reject launch, never drop the identity guard.
-            arguments += ["--initial-source", data.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"]
-        }
+        let terminalConfig = terminalConfiguration(initialBinding, channelID: channelID, workspaceName: workspaceName)
         var configuration = Ghostty.SurfaceConfiguration()
         configuration.fontSize = Float32(fontSize)
-        configuration.command = arguments.map(shellQuote).joined(separator: " ")
-        let surface = makeSurface(controller, configuration: configuration)
+        let surface = makeSurface(controller, configuration: configuration, terminalConfig: terminalConfig)
         if let handle = surface.surface { ghostty_surface_set_polar_native_control(handle, true) }
         return ResidentPane(
             surface: surface,
@@ -628,7 +733,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             binding: initialBinding,
             channelID: channelID,
             channelGeneration: 1,
-            controlSocketURL: controlSocketURL,
+            controlSocketURL: URL(string: "station-terminal:")!,
             contentRevision: 1,
             backendPath: backendSocket?()?.path ?? "/unavailable-station-backend.sock"
         )
@@ -639,6 +744,10 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             let overlay = PolarStationTerminalRecoveryOverlay()
             if let initial = PolarStationTerminalRecoveryView.unavailable() { overlay.render(initial) }
             overlay.action = { [weak self] command in self?.sendRecovery(paneID: paneID, command: command) }
+            overlay.closePane = { [weak self] in
+                guard let channel = self?.residentPanes[paneID]?.channelID else { return }
+                self?.closeRecovery?(paneID, channel)
+            }
             resident.surface.addSubview(overlay)
             overlay.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
@@ -715,8 +824,17 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         }
     }
 
+    // AppKit can retain the responder across a reparent and send no focus edge.
+    func terminalFocusSettled(_ paneID: String, surface: Ghostty.SurfaceView) {
+        guard let resident = residentPanes[paneID], resident.surface === surface,
+              let window = surface.window, window.isKeyWindow,
+              window.firstResponder === surface else { return }
+        focusPane(paneID)
+        if let handle = surface.surface { ghostty_surface_refresh(handle) }
+    }
+
     func selectRestoredInput(paneID: String, window: NSWindow) {
-        if setupPanes[paneID] != nil || displayPanes[paneID]?.content.kind == .toolSetup {
+        if setupPanes[paneID] != nil || displayPanes[paneID]?.content.kind == .toolSetup || displayPanes[paneID]?.content.kind == .fileBrowser {
             setupSelected?(window,paneID)
         } else if displayPanes[paneID] != nil {
             displaySelected?(paneID)
@@ -731,7 +849,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             focusPane(nil);setupSelected?(window,entry.key);return
         }
         if let surface=notification.object as? Ghostty.SurfaceView,let window=surface.window,window.isKeyWindow,
-           let entry=displayPanes.first(where:{$0.value.display.view === surface && $0.value.content.kind == .toolSetup}) {
+           let entry=displayPanes.first(where:{$0.value.display.view === surface && ($0.value.content.kind == .toolSetup || $0.value.content.kind == .fileBrowser)}) {
             focusPane(nil);setupSelected?(window,entry.key);return
         }
         if let surface = notification.object as? Ghostty.SurfaceView,
@@ -759,7 +877,12 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             let nativeFocused = pane.content.kind != .lgpText &&
                 (window.firstResponder as? NSView)?.isDescendant(of: pane.display.view) == true
             guard window.firstResponder === pane.display.view || nativeFocused else { continue }
-            if pane.content.kind != .lgpText || NSEvent.pressedMouseButtons & 1 == 0 { displaySelected?(id) }
+            if pane.content.kind == .fileBrowser {
+                focusPane(nil)
+                setupSelected?(window, id)
+            } else if pane.content.kind != .lgpText || NSEvent.pressedMouseButtons & 1 == 0 {
+                displaySelected?(id)
+            }
         }
         for (id, resident) in residentPanes where resident.surface.window === window && window.firstResponder === resident.surface {
             observeRecovery(paneID: id, resident: resident)
@@ -791,6 +914,7 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
               let event = notification.userInfo?["event"] as? NSEvent,
               event.type == .leftMouseDown,
               let entry = displayPanes.first(where: { $0.value.display.view === surface }) else { return }
+        guard entry.value.content.kind == .lgpText else { return }
         // The Surface owns hit testing and may consume this focus-transfer
         // click. Track it before that happens; only an undragged release below
         // selects the conversation, preserving transcript selection gestures.
@@ -798,6 +922,22 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
         entry.value.display.beginPointer()
         chatPointer = (entry.key, event.locationInWindow, false)
         focusPane(nil)
+    }
+
+    private func handleRecoveryKey(_ event: NSEvent) -> Bool {
+        if event.type == .keyUp { return recoveryKeys.remove(event.keyCode) != nil }
+        guard event.type == .keyDown, [36, 76, 53].contains(event.keyCode) else { return false }
+        if event.isARepeat { return recoveryKeys.contains(event.keyCode) }
+        recoveryKeys.remove(event.keyCode)
+        guard event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty,
+              let window = event.window, window.isKeyWindow, window.attachedSheet == nil,
+              let id = focusedPaneID, let surface = residentPanes[id]?.surface,
+              window.firstResponder === surface, (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true,
+              let overlay = recoveryOverlays[id], overlay.canClose else { return false }
+        guard event.keyCode == 53 || overlay.canResume else { return false }
+        recoveryKeys.insert(event.keyCode)
+        overlay.performRecovery(close: event.keyCode == 53)
+        return true
     }
 
     private func humanInteraction(_ event: NSEvent) {
@@ -841,21 +981,31 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
             }
             return
         }
-        if let window = event.window, let root = window.contentView,
-           let hit = root.hitTest(root.convert(event.locationInWindow, from: nil)) {
-            for (id, pane) in displayPanes where pane.display.view.window === window {
-                guard pane.content.kind == .localDiagnostics || pane.content.kind == .remoteHosts || pane.content.kind == .settingsText else { continue }
-                guard hit === pane.display.view || hit.isDescendant(of: pane.display.view) else { continue }
+        guard event.type == .leftMouseDown, let window = event.window,
+              let root = window.contentView,
+              let hit = root.hitTest(root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow)
+        else { return }
+        // Observe the actual target before NSTableView or a control tracks the
+        // press. The local monitor still delivers the original event unchanged.
+        for (id, pane) in displayPanes where pane.display.view.window === window {
+            guard hit === pane.display.view || hit.isDescendant(of: pane.display.view) else { continue }
+            switch pane.content.kind {
+            case .fileBrowser:
+                focusPane(nil)
+                inputPanePressed?(window, id)
+            case .localDiagnostics, .remoteHosts, .settingsText, .settingsPane:
                 focusPane(nil)
                 displaySelected?(id)
-                return
+            default: break
             }
+            return
         }
-        for (id, resident) in residentPanes where resident.surface.window === event.window {
-            guard resident.surface.bounds.contains(resident.surface.convert(event.locationInWindow, from: nil)) else { continue }
+        for (id, resident) in residentPanes where resident.surface.window === window {
+            guard hit === resident.surface || hit.isDescendant(of: resident.surface) else { continue }
             StationOperationTrace.record(70, identity: resident.channelID, generation: Self.selectionSequence + 1)
             observeRecovery(paneID: id, resident: resident)
             focusPane(id, clicked: true)
+            inputPanePressed?(window, id)
             break
         }
     }
@@ -871,16 +1021,36 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 
     private func makeSurface(
         _ controller: TerminalController,
-        configuration: Ghostty.SurfaceConfiguration
+        configuration: Ghostty.SurfaceConfiguration,
+        terminalConfig: String? = nil
     ) -> Ghostty.SurfaceView {
         guard let app = controller.ghostty.app else {
             preconditionFailure("Ghostty runtime is unavailable")
         }
-        return Ghostty.SurfaceView(app, baseConfig: configuration)
+        return Ghostty.SurfaceView(app, baseConfig: configuration, stationTerminalConfig: terminalConfig)
     }
 
-    private func shellQuote(_ value: String) -> String {
-        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    private func terminalConfiguration(_ binding: Binding, channelID: String, workspaceName: String) -> String {
+        struct Config: Encodable {
+            struct Channel: Encodable {
+                let id: String
+                let generation: UInt64 = 1
+            }
+            let binding: PolarTmuxPaneContentBinding
+            let size = ["columns": 80, "rows": 24]
+            let channel: Channel
+            let workspace_name: String
+        }
+        let content = PolarTmuxPaneContentBinding(
+            executionTarget: binding.executionTargetID,
+            tmuxSessionID: binding.tmuxSessionID,
+            source: binding.source
+        )
+        do {
+            return String(decoding: try JSONEncoder().encode(Config(binding: content, channel: .init(id: channelID), workspace_name: workspaceName)), as: UTF8.self)
+        } catch {
+            preconditionFailure("Invalid direct Station terminal binding")
+        }
     }
 
     private func token(for object: AnyObject) -> String {
@@ -892,12 +1062,30 @@ final class PolarStationPaneSurfaceCoordinator: NSObject {
 private final class PolarStationTerminalRecoveryOverlay: NSVisualEffectView {
     var action: ((PolarTmuxPaneContentCommand) -> Void)?
     private let spinner = NSProgressIndicator()
+    private let heading = NSTextField(wrappingLabelWithString: "")
     private let message = NSTextField(wrappingLabelWithString: "")
     private let detail = NSTextField(wrappingLabelWithString: "")
     private lazy var retry = NSButton(title: "", target: self, action: #selector(retryClicked))
     private lazy var details = NSButton(title: "", target: self, action: #selector(detailsClicked))
     private var expanded = false
-    private(set) var retryAllowed = false
+    var closePane: (() -> Void)?
+    private var recoveryAction: String?
+    private lazy var closeButton = NSButton(title: "", target: self, action: #selector(closeClicked))
+    private lazy var controls = NSStackView(views: [retry, closeButton, details])
+    var canResume: Bool { recoveryAction == "resume" }
+    var canClose: Bool { !isHidden && !closeButton.isHidden }
+    func performRecovery(close: Bool) {
+        if close { closeClicked() } else if retry.isEnabled { retryClicked() }
+    }
+    override func layout() {
+        let narrow = (superview?.bounds.width ?? 400) < 340
+        let orientation: NSUserInterfaceLayoutOrientation = narrow ? .vertical : .horizontal
+        if controls.orientation != orientation {
+            controls.orientation = orientation
+            controls.alignment = narrow ? .leading : .centerY
+        }
+        super.layout()
+    }
 
     init() {
         super.init(frame: .zero)
@@ -907,9 +1095,15 @@ private final class PolarStationTerminalRecoveryOverlay: NSVisualEffectView {
         layer?.cornerRadius = 8
         spinner.style = .spinning
         spinner.controlSize = .small
-        let controls = NSStackView(views: [retry, details])
+        for button in [retry, closeButton, details] {
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 32).isActive = true
+        }
+        retry.bezelColor = .controlAccentColor
+        message.font = .systemFont(ofSize: 13, weight: .semibold)
         controls.spacing = 8
-        let stack = NSStackView(views: [NSStackView(views: [spinner, message]), controls, detail])
+        heading.font = .systemFont(ofSize: 11, weight: .medium)
+        heading.textColor = .secondaryLabelColor
+        let stack = NSStackView(views: [heading, NSStackView(views: [spinner, message]), controls, detail])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 6
@@ -925,9 +1119,15 @@ private final class PolarStationTerminalRecoveryOverlay: NSVisualEffectView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func render(_ view: PolarStationTerminalRecoveryView) {
         isHidden = !view.visible || view.phase == "hidden"
-        retryAllowed = view.retryEnabled
+        heading.isHidden = view.phase != "paused"
+        heading.stringValue = view.detail
+        recoveryAction = view.action
+        closeButton.isHidden = view.phase != "paused"
+        closeButton.title = "Close  ⎋"
+        closeButton.toolTip = "Close this pane only (Esc)"
         message.stringValue = view.message
-        retry.title = view.retryLabel
+        retry.title = view.retryLabel + (canResume ? "  ↵" : "")
+        retry.toolTip = canResume ? view.retryLabel + " (Return)" : nil
         details.title = view.detailsLabel
         let busy = view.phase == "probing" || view.phase == "attaching"
         spinner.isHidden = !busy
@@ -943,7 +1143,12 @@ private final class PolarStationTerminalRecoveryOverlay: NSVisualEffectView {
         detail.stringValue = "\(view.detail)\n\(view.probeTimeLabel)：\(date)"
         detail.isHidden = !expanded
     }
-    @objc private func retryClicked() { action?(.probeRecovery) }
+    @objc private func closeClicked() { if canClose { closePane?() } }
+    @objc private func retryClicked() {
+        guard retry.isEnabled else { return }
+        retry.isEnabled = false
+        action?(recoveryAction.map { .recover($0) } ?? .probeRecovery)
+    }
     @objc private func detailsClicked() { expanded.toggle(); detail.isHidden = !expanded }
 }
 #endif

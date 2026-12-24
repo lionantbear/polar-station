@@ -6,10 +6,6 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "bot-api")]
 use crate::bot_api::TelegramBotApiClient;
 use crate::config::{TelegramClientProvider, TelegramProviderBotConfig, TelegramProviderConfig};
-#[cfg(feature = "grammers")]
-use crate::grammers::GrammersTelegramClient;
-#[cfg(feature = "mock")]
-use crate::mock::MockTelegramClient;
 use crate::runtime::{
     TelegramDownloadedFile, TelegramInboundEnvelope, TelegramOutboundDocument,
     TelegramOutboundMessage, TelegramOutboundPhoto, TelegramSentMessage, TelegramTypingAction,
@@ -146,13 +142,8 @@ pub(crate) struct ResolvedTelegramBotConfig {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct ResolvedTelegramRuntimeConfig {
-    pub upload_directory: Option<std::path::PathBuf>,
     pub provider: TelegramClientProvider,
     pub bot_api_base_url: String,
-    pub api_id: Option<String>,
-    pub api_hash: Option<String>,
-    pub session_bundle_ref: Option<String>,
-    pub session_dir: Option<String>,
     pub poll_interval_ms: u64,
     pub bots: Vec<ResolvedTelegramBotConfig>,
 }
@@ -165,59 +156,16 @@ pub async fn build_client_from_env(
     build_resolved_client(resolved).await
 }
 
-/// Managed hosts bind all provider-owned files before starting a client.
-pub async fn build_client_for_instance(
-    config: &TelegramProviderConfig,
-    resolver: &dyn CredentialBundleResolver,
-    instance: &polar_runtime_paths::InstancePathPlan,
-) -> Result<BoxedTelegramClient> {
-    use polar_runtime_paths::{RuntimeArea, RuntimeModule};
-    let mut resolved = resolve_runtime_config(config, resolver).await?;
-    if matches!(
-        resolved.provider,
-        TelegramClientProvider::Grammers | TelegramClientProvider::Mock
-    ) {
-        let expected = instance.directory_path(RuntimeModule::Telegram, RuntimeArea::Secrets);
-        if let Some(actual) = &resolved.session_dir {
-            anyhow::ensure!(
-                std::path::Path::new(actual) == expected,
-                "telegram session_dir differs from its instance binding"
-            );
-        }
-        let sessions = instance.open_directory(RuntimeModule::Telegram, RuntimeArea::Secrets)?;
-        let uploads = instance.open_directory(RuntimeModule::Telegram, RuntimeArea::Tmp)?;
-        resolved.session_dir = Some(sessions.path().display().to_string());
-        resolved.upload_directory = Some(uploads.path().to_path_buf());
-    }
-    build_resolved_client(resolved).await
-}
-
 async fn build_resolved_client(
     resolved: ResolvedTelegramRuntimeConfig,
 ) -> Result<BoxedTelegramClient> {
     match resolved.provider {
-        // Current environment note:
-        // - `telegramtest` is configured to use `Grammers`
-        // - `BotApi` stays available as a supported provider surface, but it
-        //   is not the main validation path for Telegram changes
         #[cfg(feature = "bot-api")]
         TelegramClientProvider::BotApi => {
             Ok(Box::new(TelegramBotApiClient::from_env(&resolved).await?))
         }
         #[cfg(not(feature = "bot-api"))]
         TelegramClientProvider::BotApi => Err(anyhow!("bot-api provider is not enabled")),
-        #[cfg(feature = "grammers")]
-        TelegramClientProvider::Grammers => {
-            Ok(Box::new(GrammersTelegramClient::from_env(&resolved).await?))
-        }
-        #[cfg(not(feature = "grammers"))]
-        TelegramClientProvider::Grammers => Err(anyhow!("grammers provider is not enabled")),
-        #[cfg(feature = "mock")]
-        TelegramClientProvider::Mock => {
-            Ok(Box::new(MockTelegramClient::from_env(&resolved).await?))
-        }
-        #[cfg(not(feature = "mock"))]
-        TelegramClientProvider::Mock => Err(anyhow!("mock provider is not enabled")),
     }
 }
 
@@ -225,7 +173,6 @@ pub(crate) async fn resolve_runtime_config(
     config: &TelegramProviderConfig,
     resolver: &dyn CredentialBundleResolver,
 ) -> Result<ResolvedTelegramRuntimeConfig> {
-    let (api_id, api_hash) = resolve_grammers_bundle(config, resolver).await?;
     let mut bots = Vec::with_capacity(config.bots.len());
     for bot in &config.bots {
         bots.push(ResolvedTelegramBotConfig {
@@ -234,36 +181,11 @@ pub(crate) async fn resolve_runtime_config(
         });
     }
     Ok(ResolvedTelegramRuntimeConfig {
-        upload_directory: None,
         provider: config.provider,
         bot_api_base_url: config.bot_api_base_url.clone(),
-        api_id,
-        api_hash,
-        session_bundle_ref: config.session_bundle_ref.clone(),
-        session_dir: config.session_dir.clone(),
         poll_interval_ms: config.poll_interval_ms,
         bots,
     })
-}
-
-async fn resolve_grammers_bundle(
-    config: &TelegramProviderConfig,
-    resolver: &dyn CredentialBundleResolver,
-) -> Result<(Option<String>, Option<String>)> {
-    let Some(credential_bundle_ref) = config.credential_bundle_ref.as_deref() else {
-        return Ok((None, None));
-    };
-    match resolver
-        .resolve_credential_bundle(credential_bundle_ref)
-        .await?
-    {
-        CredentialBundle::TelegramGrammers { api_id, api_hash } => {
-            Ok((Some(api_id), Some(api_hash)))
-        }
-        _ => Err(anyhow!(
-            "telegram runtime credential bundle type is unsupported"
-        )),
-    }
 }
 
 async fn resolve_bot_bundle(

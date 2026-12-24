@@ -62,18 +62,55 @@ pub const Connection = struct {
     accessibility_label: []const u8,
 };
 
-pub const MachineConnection = struct { id: []const u8, display_name: []const u8, destination: []const u8, route_profile: ?SshRouteProfile = null };
+pub const DeviceKey = struct { source: []const u8, fingerprint: []const u8, wait_for_unlock: bool = false };
+pub const AgentKey = struct { identity: DeviceKey, public_key: []const u8, comment: []const u8 };
+pub const MachineConnection = struct { auto_connect: ?bool = null, identity:?DeviceKey=null, clear_identity:bool=false, id: []const u8, display_name: []const u8, destination: []const u8, route_profile: ?SshRouteProfile = null, clear_address_list: bool = false,
+    pub fn jsonStringify(self: MachineConnection, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (.{ "id", "display_name", "destination", "route_profile" }) |name| {
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        if (self.auto_connect) |enabled| {
+            try writer.objectField("auto_connect");
+            try writer.write(enabled);
+        }
+        if (self.identity) |key| {
+            try writer.objectField("identity");
+            try writer.write(key);
+        }
+        inline for (.{ "clear_identity", "clear_address_list" }) |name| {
+            if (@field(self, name)) {
+                try writer.objectField(name);
+                try writer.write(true);
+            }
+        }
+        try writer.endObject();
+    }
+};
 pub const PolarConnection = struct { id: []const u8, display_name: []const u8, execution_target_id: []const u8, socket_path: []const u8, expected_node_id: []const u8, expected_peer_uid: ?u32 = null };
-pub const ConnectionCheck = struct { target_id: []const u8, polar: bool, ready: bool, summary: []const u8 };
-pub const MachineConnectionStatus = struct { id: []const u8, connection: Connection };
-pub const Connections = struct { workspace_transfer_supported: bool = false, host_transfer_supported: bool = false, machine_statuses: []const MachineConnectionStatus = &.{}, last_check: ?ConnectionCheck = null, revision: []const u8 = "", machines: []const MachineConnection = &.{}, polar_instances: []const PolarConnection = &.{} };
+pub const ConnectionCheck = struct { request_id: []const u8 = "", target_id: []const u8, polar: bool, ready: bool, summary: []const u8 };
+pub const MachineConnectionStatus = struct { piv_unlocked: bool = false, waiting_for_key: bool = false, active_address:?usize=null, address_errors:[]const []const u8=&.{}, negotiated_algorithms:?[]const u8=null, id: []const u8, connection: Connection };
+pub const NamedHost = struct { id: []const u8, display_name: []const u8 };
+pub const PreviousSshKey = struct { host_id: []const u8, destination: []const u8, fingerprint: []const u8 };
+pub const Connections = struct { named_hosts: ?[]const NamedHost = null, ssh_address_lists:bool=false, workspace_transfer_supported: bool = false, host_transfer_supported: bool = false, machine_statuses: []const MachineConnectionStatus = &.{}, last_check: ?ConnectionCheck = null, previous_ssh_keys: []const PreviousSshKey = &.{}, revision: []const u8 = "", machines: []const MachineConnection = &.{}, polar_instances: []const PolarConnection = &.{} };
 
+pub const SshAddress = struct { host: []const u8, port:u16, lan_only:bool = false, jump_host_id: ?[]const u8 = null };
+pub const RouteSelection = enum {first_ready, prefer_rank};
 pub const SshRouteProfile = struct {
-    lan_address: []const u8,
-    lan_port: u16,
-    wan_host: []const u8,
-    wan_port: u16,
+    addresses: ?[]const SshAddress = null,
+    managed_host_key: ?[]const u8 = null,
+    selection: RouteSelection = .first_ready,
+    lan_address: []const u8 = "",
+    lan_port: u16 = 22,
+    wan_host: []const u8 = "",
+    wan_port: u16 = 22,
     doh_providers: []const []const u8,
+
+    pub fn jsonStringify(self: SshRouteProfile, writer: anytype) !void {
+        if (self.addresses) |items| return writer.write(.{ .addresses=items,.selection=self.selection,.doh_providers=self.doh_providers,.managed_host_key=self.managed_host_key });
+        return writer.write(.{.lan_address=self.lan_address,.lan_port=self.lan_port,.wan_host=self.wan_host,.wan_port=self.wan_port,.doh_providers=self.doh_providers});
+    }
 };
 
 pub const WorkspaceSshTargetEditor = struct {
@@ -111,9 +148,11 @@ pub const SessionReplacement = struct {
 };
 
 pub const SessionRow = struct {
+    registration: ?SessionReplacement = null,
     identity: SessionIdentity,
     session_kind: []const u8 = "terminal",
     original_agent_id: ?[]const u8 = null,
+    can_restart_codex: bool = false,
     display_name: []const u8,
     detail_label: ?[]const u8 = null,
     target_label: []const u8,
@@ -235,7 +274,32 @@ pub const AttentionBadge = struct {
     highest_state: AttentionState = .idle,
 };
 
+pub const PaneChoice = struct {
+    session_name: ?[]const u8 = null,
+    remote: bool = false,
+    transport: ?TransportStatus = null,
+    hidden: bool = false,
+    can_toggle: bool = false,
+    visibility_label: [:0]const u8 = "Hide Pane",
+    replacement: ?[]const u8 = null,
+    up: ?usize = null,
+    down: ?usize = null,
+    icon_path: [:0]const u8,
+    id: []const u8,
+    number: usize,
+    kind: []const u8,
+    title: []const u8,
+    label: []const u8,
+    file: bool,
+    host: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+    cwd: ?[]const u8 = null,
+    preview: ?[]const u8 = null,
+    updated_at: ?i64 = null,
+};
+
 pub const Pane = struct {
+    choice: ?PaneChoice = null,
     content: ?@import("../station_content.zig").Content = null,
     id: []const u8,
     execution_target_id: []const u8,
@@ -253,6 +317,7 @@ pub const Pane = struct {
 };
 
 pub const Tab = struct {
+    folded: bool = false,
     id: []const u8,
     title: []const u8,
     selected: bool,
@@ -265,6 +330,7 @@ pub const Tab = struct {
 };
 
 pub const WorkspaceMap = struct {
+    folded_tabs_expanded: bool = false,
     workspace_id: []const u8,
     workspace_name: []const u8,
     desired_revision: u64,
@@ -323,7 +389,9 @@ pub const CodexEndpoint = struct {
 pub const SessionTargetGroup = struct { id: []const u8, title: []const u8, state: []const u8, message: ?[]const u8, stale: bool };
 
 pub const Projection = struct {
+    terminal_aliases: []const SessionTerminalAlias = &.{},
     target_tools_inspection: bool = false,
+    check_session_structure: bool,
     agent_sessions: []const AgentSession = &.{},
     session_groups: []const SessionTargetGroup = &.{},
     codex_endpoints: []const CodexEndpoint = &.{},
@@ -608,6 +676,7 @@ pub const RecoveryView = extern struct {
 pub extern "c" fn polar_station_recovery_view(connected: bool, target_known: bool, pending: bool) RecoveryView;
 
 pub const Model = struct {
+    workspace_source: ?*@import("polar_station_c").StationWorkspaceSource = null,
     allocator: std.mem.Allocator,
     connection: ConnectionState = .connecting,
     host_id: ?[]u8 = null,
@@ -741,7 +810,7 @@ pub const Model = struct {
     }
 };
 
-fn transportStatus(
+pub fn transportStatus(
     lifecycle: session_runtime.Lifecycle,
 ) TransportStatus {
     return switch (lifecycle) {
@@ -760,8 +829,15 @@ pub const CodexThreadMetadata = struct {
     agent_role: ?[]const u8 = null,
     agent_nickname: ?[]const u8 = null,
 };
+pub const SessionTerminalAlias = struct {
+    session: SessionIdentity,
+    runtime_tmux_session_id: []const u8,
+};
+
 pub const AgentSession = struct {
+    live_terminals: []const SessionIdentity = &.{},
     terminals: []const SessionIdentity = &.{},
+    terminal_aliases: []const SessionTerminalAlias = &.{},
     metadata: ?CodexThreadMetadata = null,
     execution_target_id: []const u8,
     owner_host_id: []const u8,
@@ -770,4 +846,6 @@ pub const AgentSession = struct {
     display_name: []const u8,
     status: []const u8,
     loaded: bool,
+
+
 };

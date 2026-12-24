@@ -130,7 +130,7 @@ impl PolarAccessSocketServer {
         .await??;
         let sequence = self
             .next_connection
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| anyhow::anyhow!("connection generation exhausted"))?;
         let (mut reader, mut writer) = tokio::io::split(reader);
         let (events, mut event_rx) = mpsc::channel(32);

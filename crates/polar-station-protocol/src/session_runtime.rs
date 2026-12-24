@@ -85,6 +85,10 @@ pub struct SessionProjectionV1 {
     pub key: SessionKeyV1,
     pub display_name: String,
     pub lifecycle: SessionLifecycleV1,
+    /// The Host verified completion of this managed Codex execution.
+    /// Only local presentation removal is permitted, never Session End.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub close_codex_panes: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_generation: Option<SshTransportGenerationV1>,
     pub revision: u64,
@@ -95,6 +99,12 @@ pub struct SessionProjectionV1 {
 impl SessionProjectionV1 {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         self.key.validate()?;
+        if self.close_codex_panes
+            && (!matches!(self.lifecycle, SessionLifecycleV1::Ended | SessionLifecycleV1::Unavailable)
+                || !self.key.tmux_session_id.starts_with("station-session-"))
+        {
+            return Err(ProtocolValidationError::InvalidIdentifier("managed Codex exit"));
+        }
         validate_display_label(&self.display_name, "Session display name")?;
         require_positive(self.revision, "Session revision")?;
         if let Some(generation) = &self.transport_generation {
@@ -276,6 +286,9 @@ pub enum TerminalConsumerLifecycleV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TerminalConsumerStatusV1 {
+    /// Verified managed Codex TUI on a writable attachment. Ignore until Ready.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_tui: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<Box<TerminalRecoveryViewV1>>,
     pub consumer_id: String,
@@ -327,6 +340,7 @@ pub enum TerminalBridgeFrameV1 {
         binding_generation: u64,
         size: TerminalSizeV1,
     },
+    Recover(TerminalRecoveryActionV1),
     DismissRecovery,
     RetainBinding {
         binding_generation: u64,
@@ -342,6 +356,7 @@ pub enum TerminalBridgeFrameV1 {
         binding_generation: u64,
     },
     Retire,
+    ToolSetupExit { code: u8 },
     Status(TerminalConsumerStatusV1),
 }
 
@@ -377,7 +392,7 @@ impl TerminalBridgeFrameV1 {
             Self::Detach { binding_generation } | Self::RetainBinding { binding_generation } => {
                 require_positive(*binding_generation, "terminal binding generation")
             }
-            Self::Retire | Self::Retry | Self::DismissRecovery => Ok(()),
+            Self::Retire | Self::Recover(_) | Self::Retry | Self::DismissRecovery | Self::ToolSetupExit { .. } => Ok(()),
             Self::Status(status) => status.validate(),
         }
     }
@@ -424,11 +439,13 @@ pub fn encode_terminal_bridge_frame_v1(
     let (kind, payload) = match frame {
         TerminalBridgeFrameV1::Control(intent) => (12, encode_control(intent)?),
         TerminalBridgeFrameV1::ControlStatus(state) => (13, encode_control(state)?),
+        TerminalBridgeFrameV1::ToolSetupExit { code } => (14, vec![*code]),
         TerminalBridgeFrameV1::Focus {
             focused,
             binding_generation,
             size,
         } => (11, encode_control(&(focused, binding_generation, size))?),
+        TerminalBridgeFrameV1::Recover(action) => (18, encode_control(action)?),
         TerminalBridgeFrameV1::Retry => (8, Vec::new()),
         TerminalBridgeFrameV1::DismissRecovery => (9, Vec::new()),
         TerminalBridgeFrameV1::RetainBinding { binding_generation } => {
@@ -483,6 +500,7 @@ pub fn decode_terminal_bridge_frame_v1(
     let frame = match kind {
         12 => TerminalBridgeFrameV1::Control(decode_control(payload)?),
         13 => TerminalBridgeFrameV1::ControlStatus(decode_control(payload)?),
+        14 if payload.len() == 1 => TerminalBridgeFrameV1::ToolSetupExit { code: payload[0] },
         11 => {
             let (focused, binding_generation, size) = decode_control(payload)?;
             TerminalBridgeFrameV1::Focus {
@@ -491,6 +509,7 @@ pub fn decode_terminal_bridge_frame_v1(
                 size,
             }
         }
+        18 => TerminalBridgeFrameV1::Recover(decode_control(payload)?),
         8 if payload.is_empty() => TerminalBridgeFrameV1::Retry,
         9 if payload.is_empty() => TerminalBridgeFrameV1::DismissRecovery,
         10 => TerminalBridgeFrameV1::RetainBinding {
@@ -560,4 +579,4 @@ fn validate_bounded_environment_value(
     Ok(())
 }
 
-pub use polar_tmux_types::{TerminalRecoveryPhaseV1, TerminalRecoveryViewV1};
+pub use polar_tmux_types::{TerminalRecoveryActionV1, TerminalRecoveryPhaseV1, TerminalRecoveryViewV1};

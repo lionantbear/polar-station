@@ -2,6 +2,8 @@
 //! rules and ownership live in native_workspace_state; read-only joins live in
 //! native_workspace_view. This file owns native object identity and minimal diffs.
 
+const global = @import("../../../global.zig");
+
 const std = @import("std");
 const adw = @import("adw");
 const gio = @import("gio");
@@ -9,11 +11,11 @@ const glib = @import("glib");
 const gobject = @import("gobject");
 const gtk = @import("gtk");
 
+const PaneBadgeMode = @import("shortcuts.zig").PaneBadgeMode;
 const Application = @import("../class/application.zig").Application;
 const Surface = @import("../class/surface.zig").Surface;
 const Tab = @import("../class/tab.zig").Tab;
 const Window = @import("../class/window.zig").Window;
-const configpkg = @import("../../../config.zig");
 const controller_model = @import("control_center/model.zig");
 const control_intent = @import("control_center/intent.zig");
 const protocol = @import("protocol.zig");
@@ -75,39 +77,79 @@ pub const NativePaneView = struct {
     tmux_session_id: []const u8,
 };
 
+
 pub const CloseFocusedPaneTarget = union(enum) {
     managed: []const u8,
     native_split: *Surface,
 };
 
 pub const Executor = struct {
-    const PendingLifecycle = struct { candidate: native_workspace_store.OwnedCatalog, owner: ?*Executor, archive: bool, revision: u64, transfer: bool = false, apply_layout: bool = false, awaiting_editor: bool = false };
+    const PendingLifecycle = struct {
+        arena: std.heap.ArenaAllocator,
+        command: []const u8 = "",
+        owner: ?*Executor,
+        revision: u64 = 0,
+        archive: bool = false,
+        transfer: bool = false,
+        destination: ?[]const u8 = null,
+        apply_layout: bool = false,
+        focus: ?[]const u8 = null,
+        background: bool = false,
+        setup: bool = false,
+        prompt: bool = false,
+        awaiting_editor: bool = false,
+    };
 
     const PaneReservation = struct { id: []u8, tab_id: []u8, count: usize };
     allocator: std.mem.Allocator,
     app: *Application,
+    pane_badge_mode: PaneBadgeMode = .hidden,
     identity: protocol.FrontendIdentity,
     content_lifecycle: content_lifecycle.Lifecycle,
     content_hooks: ContentHooks = .{},
     managed_window: ?*Window = null,
     current: ?AppliedRenderState = null,
     applying_physical_snapshot: bool = false,
+    columbus_preview: ?struct { tab: []u8, pane: []u8 } = null,
     backend_suspended: bool = false,
     workspace: workspace_state.State,
     workspace_store: ?native_workspace_store.Store = null,
     persistence_revision: u64 = 0,
+    acknowledged_revision: u64 = 0,
+    pending_edit: ?struct {
+        revision: u64,
+        workspace: []u8,
+        generation: u64,
+        focus: ?[]u8,
+        columbus: bool,
+        activate: bool,
+        render: bool,
+        selection: bool,
+        showing: ?[]u8 = null,
+        non_input: bool = false,
+        file_origin: ?native_surface_transition.FileOrigin = null,
+        setup: ?std.json.Parsed(setup_surface.Material) = null,
+    } = null,
+    catalog_loaded: bool = false,
     catalog_owner: ?*Executor = null,
     pending_lifecycle: ?PendingLifecycle = null,
-    reservations: [9]?PaneReservation = .{null} ** 9,
+    reservations: [9]?PaneReservation = @splat(null),
+
+    pub fn sessionPaneReservations(self: *const Executor, tab_id: []const u8, excluding: []const u8) usize {
+        var count: usize = 0;
+        for (self.reservations) |item| if (item) |entry| {
+            if (std.mem.eql(u8, entry.tab_id, tab_id) and !std.mem.eql(u8, entry.id, excluding))
+                count += entry.count;
+        };
+        return count;
+    }
 
     pub fn reserveSessionPanes(self: *Executor, id: []const u8, tab_id: []const u8, count: usize) !void {
         const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         const tab = snapshot.tab(tab_id) orelse return error.TabNotFound;
-        var reserved: usize = 0;
-        for (self.reservations) |item| if (item) |entry| {
-            if (std.mem.eql(u8, entry.tab_id, tab_id) and !std.mem.eql(u8, entry.id, id)) reserved += entry.count;
-        };
-        if (tab.panes.len + reserved + count > 9) return error.TabFull;
+        var placement = try @import("workspace_lifecycle.zig").planPanePlacement(self.allocator, tab.*, &.{}, self.sessionPaneReservations(tab_id, id), count);
+        defer placement.deinit();
+        if (placement.value.full) return error.TabFull;
         self.releaseSessionPanes(id);
         for (&self.reservations) |*slot| if (slot.* == null) {
             const owned_id = try self.allocator.dupe(u8, id);
@@ -127,6 +169,13 @@ pub const Executor = struct {
 
     fn validateSessionReservations(self: *Executor, candidate: renderpkg.Snapshot) !void {
         for (candidate.tabs) |tab| {
+            for (tab.panes) |pane| {
+                if (!pane.isTerminal() or pane.source != null or !std.mem.startsWith(u8, pane.tmux_session_id, "$")) continue;
+                const before = self.nativeWorkspaceSnapshot() orelse return error.UnregisteredSession;
+                const original = (before.pane(pane.id) orelse return error.UnregisteredSession).pane;
+                if (!std.mem.eql(u8, original.execution_target_id, pane.execution_target_id) or
+                    !std.mem.eql(u8, original.tmux_session_id, pane.tmux_session_id)) return error.UnregisteredSession;
+            }
             var count = tab.panes.len;
             for (self.reservations) |item| if (item) |entry| {
                 if (std.mem.eql(u8, entry.tab_id, tab.id)) count += entry.count;
@@ -158,29 +207,37 @@ pub const Executor = struct {
     fn lifecycle(self: *Executor) *content_lifecycle.Lifecycle {
         return &(self.catalog_owner orelse self).content_lifecycle;
     }
-    pub fn createWindowWorkspace(self: *Executor, name: []const u8) !void {
-        var previous = try self.admitNativeCatalog(try self.workspace.prepareCatalogAction(.{ .create_workspace = .{ .name = name } }));
-        defer if (previous) |*old| old.deinit();
+    fn submitLifecycle(self: *Executor, target: []const u8, edit: anytype, options: PendingLifecycle) !void {
+        const root = self.catalog_owner orelse self;
+        var pending = options;
+        errdefer pending.arena.deinit();
+        if (!root.catalog_loaded or root.pending_edit != null or root.pending_lifecycle != null) return error.NativeTransactionInProgress;
+        const catalog = (root.workspace.catalog orelse return error.NativeWorkspaceUnavailable).value;
+        const a = pending.arena.allocator();
+        if (pending.destination) |id| pending.destination = try a.dupe(u8, id);
+        if (pending.focus) |id| pending.focus = try a.dupe(u8, id);
+        pending.command = try std.json.Stringify.valueAlloc(a, .{
+            .base_revision = catalog.catalog_revision, .workspace_id = target,
+            .initial_tab_id = catalog.workspaces[0].tabs[0].id, .edit = edit,
+        }, .{});
+        pending.awaiting_editor = pending.setup or pending.prompt;
+        if (!pending.awaiting_editor) try root.enqueueLayoutCommand(pending.command);
+        pending.revision = root.persistence_revision;
+        root.pending_lifecycle = pending;
+        if (pending.awaiting_editor) @import("main.zig").confirmSettingsPromptRetirement(root);
     }
 
     pub fn rememberOpenWindows(self: *Executor, ids: []const []const u8) !void {
-        if ((self.catalog_owner orelse self).pending_lifecycle != null) return;
-        var catalog = self.nativeWorkspaceCatalog() orelse return;
+        if ((self.catalog_owner orelse self).pending_lifecycle != null or (self.catalog_owner orelse self).pending_edit != null) return;
+        const catalog = self.nativeWorkspaceCatalog() orelse return;
         var equal = catalog.open_workspace_ids.len == ids.len;
         if (equal) for (ids, catalog.open_workspace_ids) |a, b| {
             if (!std.mem.eql(u8, a, b)) { equal = false; break; }
         };
         if (equal) return;
-        catalog.open_workspace_ids = ids;
-        catalog.catalog_revision = try std.math.add(u64, catalog.catalog_revision, 1);
-        if (self.managed_window == null and ids.len > 0) catalog.selected_workspace_id = ids[0];
-        const root = self.catalog_owner orelse self;
-        var owned = try native_workspace_store.OwnedCatalog.clone(self.allocator, catalog);
-        errdefer owned.deinit();
-        try self.enqueueNativeState(owned.value);
-        var previous = root.workspace.catalog;
-        root.workspace.catalog = owned;
-        if (previous) |*old| old.deinit();
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "open_windows", .ids = ids });
     }
 
     pub fn lifecycleDecision(self: *const Executor, action: []const u8, target: ?[]const u8) !std.json.Parsed(@import("workspace_lifecycle.zig").Decision) {
@@ -210,7 +267,7 @@ pub const Executor = struct {
         if (root.pending_lifecycle != null) return error.NativeTransactionInProgress;
         // Settings edits process-wide definitions; a window-local catalog view
         // overlays selection and must not become the management write candidate.
-        var catalog = if (management)
+        const catalog = if (management)
             (root.workspace.catalog orelse return error.NativeWorkspaceUnavailable).value
         else
             self.nativeWorkspaceCatalog() orelse return error.NativeWorkspaceUnavailable;
@@ -221,28 +278,14 @@ pub const Executor = struct {
         if (!root.workspace.unbound and root.workspace.workspace_id == null) {
             root.workspace.workspace_id = try root.allocator.dupe(u8, root.workspace.snapshot().?.workspace_id);
         }
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const archived = try arena.allocator().alloc([]const u8, catalog.archived_workspace_ids.len + 1);
-        var count: usize = 0;
-        for (catalog.archived_workspace_ids) |id| if (!std.mem.eql(u8, id, target)) { archived[count] = id; count += 1; };
-        if (archive) { archived[count] = target; count += 1; }
-        catalog.archived_workspace_ids = archived[0..count];
-        const open = try arena.allocator().alloc([]const u8, catalog.open_workspace_ids.len);
-        count = 0;
-        for (catalog.open_workspace_ids) |id| if (!archive or !std.mem.eql(u8, id, target)) { open[count] = id; count += 1; };
-        catalog.open_workspace_ids = open[0..count];
-        catalog.selected_workspace_id = decision.value.selected;
-        catalog.catalog_revision = try std.math.add(u64, catalog.catalog_revision, 1);
-        var candidate = try native_workspace_store.OwnedCatalog.clone(self.allocator, catalog);
-        errdefer candidate.deinit();
         try self.workspace.begin();
         errdefer self.workspace.end();
         const retiring = archive and if (self.nativeWorkspaceSnapshot()) |snapshot| std.mem.eql(u8, snapshot.workspace_id, target) else false;
-        const ask = retiring and (@import("main.zig").settingsPromptInWindow(self.managed_window) or self.setupRemoved(null));
-        if (!ask) try root.enqueueNativeState(candidate.value);
-        root.pending_lifecycle = .{ .candidate = candidate, .owner = if (retiring) self else null, .archive = archive, .revision = root.persistence_revision, .awaiting_editor=ask };
-        if(ask) @import("main.zig").confirmSettingsPromptRetirement(root);
+        try self.submitLifecycle(target, .{ .intent = @as([]const u8, if (archive) "archive" else "restore") }, .{
+            .arena = std.heap.ArenaAllocator.init(root.allocator), .owner = if (retiring) self else null, .archive = archive,
+            .prompt = retiring and @import("main.zig").settingsPromptInWindow(self.managed_window),
+            .setup = retiring and self.setupRemoved(null),
+        });
     }
 
     /// Rename only saved metadata through the same serialized catalog writer.
@@ -254,73 +297,54 @@ pub const Executor = struct {
         }
         self.retryContentRetirements();
     }
-    pub fn manageBackendCatalog(self:*Executor,bytes:[]const u8) !u64 {
-        const root=self.catalog_owner orelse self;
-        if(root.pending_lifecycle!=null)return error.NativeTransactionInProgress;
-        var candidate=try native_workspace_store.decodeCatalog(self.allocator,bytes);errdefer candidate.deinit();
-        const current=if(root.workspace.catalog)|v|v.value else return error.NativeWorkspaceUnavailable;
-        if(candidate.value.catalog_revision!=current.catalog_revision)return error.WorkspaceChanged;
-        candidate.value.catalog_revision=try std.math.add(u64,current.catalog_revision,1);
-        try root.workspace.begin();errdefer root.workspace.end();try root.enqueueNativeState(candidate.value);
-        root.pending_lifecycle=.{.candidate=candidate,.owner=root,.archive=false,.revision=root.persistence_revision};
-        return root.persistence_revision;
-    }
-    pub fn manageReplace(self:*Executor,bytes:[]const u8) !u64 {
-        const root=self.catalog_owner orelse self;
-        if(root.pending_lifecycle!=null)return error.NativeTransactionInProgress;
-        var updated=try native_workspace_store.decodeWorkspace(self.allocator,bytes);defer updated.deinit();
-        const saved=if(root.workspace.catalog)|*v|v.value else return error.NativeWorkspaceUnavailable;
-        const workspaces=try self.allocator.dupe(renderpkg.Snapshot,saved.workspaces);defer self.allocator.free(workspaces);
-        var found=false;
-        for(workspaces)|*w|if(std.mem.eql(u8,w.workspace_id,updated.value.workspace_id)){
-            updated.value.workspace_revision=try std.math.add(u64,w.workspace_revision,1);w.*=updated.value;found=true;break;
-        };
-        if(!found)return error.WorkspaceNotFound;
-        var catalog=saved;catalog.workspaces=workspaces;catalog.catalog_revision=try std.math.add(u64,catalog.catalog_revision,1);
-        var candidate=try native_workspace_store.OwnedCatalog.clone(self.allocator,catalog);errdefer candidate.deinit();
-        try self.workspace.begin();errdefer self.workspace.end();try root.enqueueNativeState(candidate.value);
-        root.pending_lifecycle=.{.candidate=candidate,.owner=null,.archive=false,.revision=root.persistence_revision};return catalog.catalog_revision;
+    pub fn commitBackendReferences(self: *Executor, bytes: []const u8) !u64 {
+        const request = try std.json.parseFromSlice(struct { base_revision: u64, edit: std.json.Value }, self.allocator, bytes, .{});
+        defer request.deinit();
+        const catalog = self.nativeWorkspaceCatalog() orelse return error.NativeWorkspaceUnavailable;
+        if (request.value.base_revision != catalog.catalog_revision) return error.WorkspaceChanged;
+        const intent = @import("workspace_transfer_window.zig").string(request.value.edit, "intent");
+        if (!std.mem.eql(u8, intent, "verify") and !std.mem.eql(u8, intent, "protect_catalog") and
+            !std.mem.eql(u8, intent, "resolve_catalog")) return error.InvalidWorkspaceAction;
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(request.value.edit);
+        return (self.catalog_owner orelse self).persistence_revision;
     }
 
-    pub fn manageImport(self:*Executor,bytes:[]const u8) !void {
-        const root=self.catalog_owner orelse self;
-        if(root.pending_lifecycle!=null) return error.NativeTransactionInProgress;
-        var imported=try native_workspace_store.decodeWorkspace(self.allocator,bytes);defer imported.deinit();
-        const saved=if(root.workspace.catalog)|*v|v.value else return error.NativeWorkspaceUnavailable;
-        for(saved.workspaces)|w|if(std.mem.eql(u8,w.workspace_id,imported.value.workspace_id))return error.DuplicateWorkspace;
-        const workspaces=try self.allocator.alloc(renderpkg.Snapshot,saved.workspaces.len+1);defer self.allocator.free(workspaces);
-        @memcpy(workspaces[0..saved.workspaces.len],saved.workspaces);workspaces[saved.workspaces.len]=imported.value;
-        var catalog=saved;catalog.workspaces=workspaces;catalog.catalog_revision=try std.math.add(u64,catalog.catalog_revision,1);
-        var candidate=try native_workspace_store.OwnedCatalog.clone(self.allocator,catalog);errdefer candidate.deinit();
-        try self.workspace.begin();errdefer self.workspace.end();try root.enqueueNativeState(candidate.value);
-        root.pending_lifecycle=.{.candidate=candidate,.owner=null,.archive=false,.revision=root.persistence_revision};
+    pub fn setWorkspaceFont(self: *Executor, points: i64) !u64 {
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "font", .points = points });
+        return (self.catalog_owner orelse self).persistence_revision;
+    }
+
+    pub fn manageResolution(self: *Executor, target: []const u8, bytes: []const u8) !u64 {
+        const inputs = try std.json.parseFromSlice(struct {
+            workspace_revision: u64, associations: std.json.Value, polar_instances: std.json.Value,
+        }, self.allocator, bytes, .{});
+        defer inputs.deinit();
+        const catalog = self.nativeWorkspaceCatalog() orelse return error.NativeWorkspaceUnavailable;
+        const revision = try std.math.add(u64, catalog.catalog_revision, 1);
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitTargetEdit(target, .{ .intent = "resolve_workspace",
+            .workspace_revision = inputs.value.workspace_revision, .associations = inputs.value.associations,
+            .polar_instances = inputs.value.polar_instances });
+        return revision;
+    }
+
+    pub fn manageImport(self: *Executor, bytes: []const u8) !void {
+        const imported = try std.json.parseFromSlice(std.json.Value, self.allocator, bytes, .{});
+        defer imported.deinit();
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "import_copy", .copy = imported.value });
     }
 
     pub fn manageRename(self: *Executor, target: []const u8, name: []const u8) !void {
-        const root = self.catalog_owner orelse self;
-        if (root.pending_lifecycle != null) return error.NativeTransactionInProgress;
-        if (std.mem.trim(u8, name, " \t\r\n").len == 0) return error.InvalidWorkspaceName;
-        const saved = if (root.workspace.catalog) |*value| value.value else return error.NativeWorkspaceUnavailable;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        var catalog = saved;
-        const workspaces = try arena.allocator().dupe(renderpkg.Snapshot, saved.workspaces);
-        var found = false;
-        for (workspaces) |*workspace| {
-            if (!std.mem.eql(u8, workspace.workspace_id, target)) continue;
-            workspace.workspace_name = name;
-            workspace.workspace_revision = try std.math.add(u64, workspace.workspace_revision, 1);
-            found = true;
-        }
-        if (!found) return error.WorkspaceNotFound;
-        catalog.workspaces = workspaces;
-        catalog.catalog_revision = try std.math.add(u64, catalog.catalog_revision, 1);
-        var candidate = try native_workspace_store.OwnedCatalog.clone(self.allocator, catalog);
-        errdefer candidate.deinit();
         try self.workspace.begin();
         errdefer self.workspace.end();
-        try root.enqueueNativeState(candidate.value);
-        root.pending_lifecycle = .{ .candidate = candidate, .owner = null, .archive = false, .revision = root.persistence_revision };
+        try self.submitTargetEdit(target, .{ .intent = "rename_workspace", .name = name });
     }
 
     pub fn unbindWorkspace(self: *Executor) !void {
@@ -368,6 +392,7 @@ pub const Executor = struct {
     }
 
     pub fn deinit(self: *Executor) void {
+        self.freeColumbusPreview();
         const root = self.catalog_owner orelse self;
         if (root.pending_lifecycle) |*pending| {
             if (pending.owner == self) {
@@ -375,7 +400,14 @@ pub const Executor = struct {
                 root.resolveEditorRetirement(false);
             }
         }
-        if (self.pending_lifecycle) |*pending| pending.candidate.deinit();
+        if (self.pending_edit) |edit| {
+            self.allocator.free(edit.workspace);
+            if (edit.focus) |focus| self.allocator.free(focus);
+            if (edit.showing) |id| self.allocator.free(id);
+            if (edit.file_origin) |origin| origin.deinit();
+            if (edit.setup) |setup| setup.deinit();
+        }
+        if (self.pending_lifecycle) |*pending| pending.arena.deinit();
         for (self.reservations) |item| if (item) |entry| {
             self.allocator.free(entry.id); self.allocator.free(entry.tab_id);
         };
@@ -482,24 +514,6 @@ pub const Executor = struct {
         return null;
     }
 
-    /// Refresh native Tab-label controls even when Control Center is closed.
-    pub fn syncTabFocusIndicators(self: *const Executor) void {
-        const current = self.current orelse return;
-        if (!current.windowExists()) return;
-        const snapshot = self.nativeWorkspaceSnapshot() orelse return;
-        for (current.tabs.items) |tab| {
-            if (!tab.active) continue;
-            const native = snapshot.tab(tab.tab_id) orelse continue;
-            const page = current.window.getTabView().getPage(tab.tab.as(gtk.Widget));
-            const focused = native.display_mode == .focus;
-            const icon = gio.ThemedIcon.new(if (focused) "view-fullscreen-symbolic" else "view-grid-symbolic");
-            defer icon.unref();
-            page.setIndicatorIcon(icon.as(gio.Icon));
-            page.setIndicatorActivatable(1);
-            page.setIndicatorTooltip(if (focused) "Focus on — switch to Monitor" else "Focus off — switch to Focus");
-        }
-    }
-
     /// Borrows the one native Workspace mapping. Callers must not retain the
     /// returned slices across a native mutation.
     pub fn nativeWorkspaceSnapshot(
@@ -509,11 +523,9 @@ pub const Executor = struct {
     }
 
     pub fn savePanelVisibility(self: *Executor, layout: bool, inbox_visible: bool) !void {
-        var candidate = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        candidate.layout_map_visible = layout;
-        candidate.inbox_visible = inbox_visible;
-        var previous = try self.rememberNativeWorkspace(candidate);
-        defer if (previous) |*old| old.deinit();
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "visibility", .layout_map = layout, .inbox = inbox_visible });
     }
 
     pub fn nativeWorkspaceCatalog(
@@ -529,20 +541,15 @@ pub const Executor = struct {
     pub fn nativeWorkspaceMap(
         self: *const Executor,
         allocator: std.mem.Allocator,
-        projection: *const controller_model.Projection,
-        cache: ?*const session_runtime.Cache,
+        rows: *workspace_view.View,
+        model: *const controller_model.Model,
     ) !?controller_model.WorkspaceMap {
         const snapshot = self.nativeWorkspaceSnapshot() orelse return .{
             .workspace_id = "", .workspace_name = "Open Workspace", .desired_revision = 0,
             .selected_tab_id = "", .tabs = &.{},
         };
-        return try workspace_view.build(
-            allocator,
-            snapshot,
-            projection,
-            cache,
-            self.workspace.observed_pane_id,
-        );
+        return try workspace_view.buildView(allocator, snapshot, rows, model.workspace_source, model.session_cache,
+            self.workspace.observed_pane_id, snapshot.showsFoldedTabs());
     }
 
     pub fn nativeWorkspaceName(self: *const Executor) ?[]const u8 {
@@ -659,6 +666,11 @@ pub const Executor = struct {
 
     /// Applies a relayed Companion command to the native single-writer table
     /// without consulting or committing a Host Workspace projection.
+    fn tabNumber(snapshot: renderpkg.Snapshot, id: []const u8) !usize {
+        for (snapshot.tabs, 0..) |tab, i| if (std.mem.eql(u8, tab.id, id)) return i;
+        return error.UnknownTab;
+    }
+
     pub fn applyNativeWorkspaceAction(
         self: *Executor,
         action: control_intent.Action,
@@ -673,87 +685,118 @@ pub const Executor = struct {
             const selection = action.use_existing_session;
             const workspace = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
             if (!std.mem.eql(u8, workspace.workspace_id, selection.workspace_id)) return error.WorkspaceChanged;
-            var old = false;
-            var existing = false;
-            for (workspace.tabs) |tab| for (tab.panes) |pane| {
-                if (std.mem.eql(u8, pane.execution_target_id, selection.execution_target_id) and std.mem.eql(u8, pane.tmux_session_id, selection.tmux_session_id)) old = true;
-                if (std.mem.eql(u8, pane.execution_target_id, selection.replacement.execution_target_id) and std.mem.eql(u8, pane.tmux_session_id, selection.replacement.tmux_session_id)) existing = true;
-            };
-            if (old and existing) return error.AlreadyAssignedInWorkspace;
+            const old = workspace.sessionPane(selection.execution_target_id, selection.tmux_session_id) != null;
             if (!old) return true;
         }
         try self.workspace.begin();
         // A retirement confirmation transfers this admitted writer to the
         // existing lifecycle transaction until decline or persistence reply.
-        defer if ((self.catalog_owner orelse self).pending_lifecycle == null) self.workspace.end();
-        if (workspace_state.isNativeCatalogAction(action)) {
-            return try self.applyNativeCatalogAction(action);
+        defer if ((self.catalog_owner orelse self).pending_lifecycle == null and (self.catalog_owner orelse self).pending_edit == null) self.workspace.end();
+        switch (action) {
+            .tab_group => |group| {
+                const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+                const index: ?usize = if (group.tab_id) |id| try tabNumber(snapshot, id) else null;
+                const placement: ?struct { neighbor: usize, after: bool } = if (group.placement) |place|
+                    .{ .neighbor = try tabNumber(snapshot, place.neighbor), .after = place.after }
+                else null;
+                try self.submitEdit(.{ .intent = "tab_group", .action = .{
+                    .operation = @tagName(group.operation), .index = index, .placement = placement,
+                } });
+            },
+            .rename_workspace => |v| try self.submitEdit(.{ .intent = "rename_workspace", .name = v.name }),
+            .add_tab => |v| {
+                const generated = if (v.tab_id == null) try workspace_state.newNativeIdentifier(self.allocator) else null;
+                defer if (generated) |id| self.allocator.free(id);
+                try self.submitEdit(.{ .intent = "add_tab", .tab_id = v.tab_id orelse generated.?, .title = v.title });
+            },
+            .set_managed_terminal_font_size => |v| try self.submitEdit(.{ .intent = "font", .points = v.points }),
+            .use_existing_session => |v| try self.submitEdit(.{ .intent = "replace_lost_session",
+                .session = .{ .execution_target_id = v.execution_target_id, .tmux_session_id = v.tmux_session_id },
+                .replacement = .{ .execution_target_id = v.replacement.execution_target_id, .tmux_session_id = v.replacement.tmux_session_id } }),
+            .toggle_session_assignment => |v| {
+                const tab = v.tab_id orelse self.nativeSelectedTabId() orelse return error.SourceTabUnavailable;
+                const generated = if (v.pane_id == null) try workspace_state.newNativeIdentifier(self.allocator) else null;
+                defer if (generated) |id| self.allocator.free(id);
+                try self.submitEdit(.{ .intent = "toggle_session", .tab_id = tab, .pane_id = v.pane_id orelse generated.?,
+                    .session = .{ .execution_target_id = v.execution_target_id, .tmux_session_id = v.tmux_session_id },
+                    .focus_created = v.promote_new, .reserved = self.sessionPaneReservations(tab, v.pane_id orelse "") });
+            },
+            .move_pane => |v| {
+                const saved = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+                const dest = saved.tab(v.to_tab_id) orelse return error.UnknownTab;
+                if (self.sessionPaneReservations(dest.id, "") != 0) return error.NativeTransactionInProgress;
+                try self.submitEdit(.{ .intent = "move_pane", .from_tab_id = v.from_tab_id, .to_tab_id = v.to_tab_id,
+                    .pane_id = v.pane_id, .to_index = if (v.stay_in_source) dest.panes.len else v.to_index,
+                    .stay_in_source = v.stay_in_source, .active = self.observedNativePaneId(v.from_tab_id) });
+            },
+            .select_tab => |v| try self.submitEdit(.{ .intent = "select_tab", .tab_id = v.tab_id }),
+            .reorder_tab => |v| try self.submitEdit(.{ .intent = "reorder_tab", .tab_id = v.tab_id, .to_index = v.to_index }),
+            .reorder_pane => |v| try self.submitEdit(.{ .intent = "reorder_pane", .tab_id = v.tab_id, .pane_id = v.pane_id, .to_index = v.to_index }),
+            .set_pane_hidden => |v| try self.submitEdit(.{ .intent = "set_hidden", .tab_id = v.tab_id, .pane_id = v.pane_id, .hidden = v.hidden }),
+            inline .activate_pane, .select_pane => |v| {
+                const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+                const location = snapshot.pane(v.pane_id) orelse return error.PaneNotFound;
+                try self.submitEdit(.{ .intent = "select_pane", .tab_id = location.tab.id, .pane_id = v.pane_id, .activate = action == .activate_pane });
+            },
+            .toggle_display_mode => |v| try self.submitEdit(.{ .intent = "toggle_mode", .tab_id = v.tab_id, .pane_id = self.observedNativePaneId(v.tab_id) }),
+            else => {
+                if (workspace_state.isNativeCatalogAction(action)) return self.applyNativeCatalogAction(action);
+                return self.applyWorkspaceAction(action);
+            },
         }
-        return self.applyWorkspaceAction(action);
+        return true;
     }
 
     pub fn hasSessionView(self: *const Executor, execution: []const u8, session: []const u8) bool {
-        const snapshot=self.nativeWorkspaceSnapshot() orelse return false;
-        for(snapshot.tabs) |tab| for(tab.panes) |pane| {
-            if(std.mem.eql(u8,pane.execution_target_id,execution) and std.mem.eql(u8,pane.tmux_session_id,session)) return true;
-        };
-        return false;
+        return self.nativePaneIdForSession(execution, session) != null;
     }
     pub const ShownView = struct { workspace: []const u8, tab: []const u8, pane: []const u8, reused: bool };
     pub fn showSession(self: *Executor, execution: []const u8, session: []const u8) !ShownView {
         const before=self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         const selected=self.nativeSelectedTabId() orelse return error.SourceTabUnavailable;
-        var arena=std.heap.ArenaAllocator.init(self.allocator); defer arena.deinit();
-        const a=arena.allocator();
-        var chosen=selected;
-        var source:[]const u8="";
-        var reused=false;
-        for(before.tabs) |tab| {
-            for(tab.panes) |pane| {
-                if(std.mem.eql(u8,pane.execution_target_id,execution) and std.mem.eql(u8,pane.tmux_session_id,session)) {
-                    chosen=tab.id;source=pane.id;reused=true;break;
-                }
+        var chosen = selected;
+        var reused = false;
+        for (before.tabs) |tab| {
+            if (self.nativePaneIdForSessionInTab(tab.id, execution, session) != null) {
+                chosen = tab.id;
+                reused = true;
+                if (std.mem.eql(u8, chosen, selected)) break;
             }
-            if(reused and std.mem.eql(u8,tab.id,selected)) break;
         }
-        if(!reused) { const tab=before.tab(selected) orelse return error.SourceTabUnavailable; if(tab.panes.len>0) source=tab.panes[0].id; }
-        const tab_id=try a.dupe(u8,chosen);const source_id=try a.dupe(u8,source);
-        _=try self.applyNativeWorkspaceAction(.{.select_tab=.{.tab_id=tab_id}});
-        const pane=try self.ensureTerminalVisible(source_id,execution,session);
-        const after=self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        try self.focusTerminal(after,pane);
-        if(self.managed_window) |window| window.as(gtk.Window).present();
-        return .{.workspace=after.workspace_id,.tab=after.selected_tab_id,.pane=pane,.reused=reused};
+        const pane = try self.showTerminal(chosen, execution, session, null);
+        if (self.managed_window) |window| window.as(gtk.Window).present();
+        return .{ .workspace = before.workspace_id, .tab = chosen, .pane = pane, .reused = reused };
     }
 
     pub fn ensureTerminalVisible(self: *Executor, source_pane: []const u8, execution: []const u8, session: []const u8) ![]const u8 {
         const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        const tab_id = blk: {
-            if(source_pane.len==0) break :blk self.nativeSelectedTabId() orelse return error.SourceTabUnavailable;
-            for (before.tabs) |tab| for (tab.panes) |pane| {
-                if (std.mem.eql(u8,pane.id,source_pane)) break :blk tab.id;
-            };
-            return error.SourcePaneUnavailable;
-        };
-        if (!std.mem.eql(u8,tab_id,self.nativeSelectedTabId() orelse return error.SourceTabUnavailable)) return error.SourceTabUnavailable;
-        var arena = std.heap.ArenaAllocator.init(self.allocator); defer arena.deinit();
-        var candidate = try workspace_state.State.planAddSessions(arena.allocator(),before,tab_id,&.{.{.execution_target_id=execution,.tmux_session_id=session}});
-        if ((candidate.tab(tab_id) orelse return error.SourceTabUnavailable).display_mode == .focus) {
-            candidate = try workspace_state.State.planSnapshotAction(arena.allocator(),candidate,.{.toggle_display_mode=.{.tab_id=tab_id}},tab_id);
-        }
-        // tab_id still borrows the previous Catalog until the final lookup.
-        var previous: ?native_workspace_store.OwnedCatalog = null;
-        defer if (previous) |*old| old.deinit();
-        if (candidate.workspace_revision != before.workspace_revision) {
-            try self.workspace.begin(); defer self.workspace.end();
-            previous = try self.commitNativeWorkspace(candidate,.preserve_native);
-        }
-        // Preserving the editor widget alone does not preserve Ghostty's
-        // active Surface; native selection adoption would clear the Chat scope.
-        if(source_pane.len>0) try self.focusTerminal(self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable,source_pane);
-        return self.nativePaneIdForSessionInTab(tab_id,execution,session) orelse error.TargetPaneUnavailable;
+        const selected = self.nativeSelectedTabId() orelse return error.SourceTabUnavailable;
+        const tab = before.tab(selected) orelse return error.SourceTabUnavailable;
+        if (source_pane.len != 0 and tab.pane(source_pane) == null) return error.SourcePaneUnavailable;
+        return self.showTerminal(selected, execution, session, source_pane);
+    }
+
+    fn showTerminal(self: *Executor, tab: []const u8, execution: []const u8, session: []const u8, editor: ?[]const u8) ![]const u8 {
+        const root = self.catalog_owner orelse self;
+        const id = if (self.nativePaneIdForSessionInTab(tab, execution, session)) |existing|
+            try root.allocator.dupe(u8, existing) else try workspace_state.newNativeIdentifier(root.allocator);
+        errdefer root.allocator.free(id);
+        const focus = try root.allocator.dupe(u8, editor orelse id);
+        errdefer root.allocator.free(focus);
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "show_terminal", .tab_id = tab, .pane_id = id,
+            .session = .{ .execution_target_id = execution, .tmux_session_id = session },
+            .reserved = self.sessionPaneReservations(tab, ""), .select = editor == null });
+        root.pending_edit.?.showing = id;
+        root.pending_edit.?.focus = focus;
+        root.pending_edit.?.activate = focus.len != 0;
+        return id;
     }
     pub fn terminalViewState(self: *const Executor, pane_id: []const u8, execution: []const u8, session: []const u8) enum { pending, ready, unavailable } {
+        if ((self.catalog_owner orelse self).pending_edit) |pending| {
+            if (pending.showing) |id| if (std.mem.eql(u8, id, pane_id)) return .pending;
+        }
         const current = if (self.current) |*value| value else return .unavailable;
         for (current.panes.items) |*pane| {
             if (!std.mem.eql(u8,pane.pane_id,pane_id)) continue;
@@ -764,17 +807,133 @@ pub const Executor = struct {
         return .unavailable;
     }
 
-    pub fn appendSessions(self: *Executor, workspace_id: []const u8, tab_id: []const u8, sessions: []const controller_model.SessionIdentity) !void {
-        const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        if (!std.mem.eql(u8, before.workspace_id, workspace_id)) return error.WorkspaceChanged;
+    pub fn checkColumbusCapacity(self: *Executor) !void {
+        const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        const tab = snapshot.tab(snapshot.selected_tab_id) orelse return error.UnknownTab;
+        var placement = try @import("workspace_lifecycle.zig").planPanePlacement(
+            self.allocator, tab.*, &.{}, self.sessionPaneReservations(tab.id, ""), 1,
+        );
+        defer placement.deinit();
+        if (placement.value.full) return error.TabFull;
+    }
+
+    fn freeColumbusPreview(self: *Executor) void {
+        const preview = self.columbus_preview orelse return;
+        self.columbus_preview = null;
+        self.allocator.free(preview.tab);
+        self.allocator.free(preview.pane);
+    }
+
+    pub fn columbusPreviewSession(self: *Executor) ?controller_model.SessionIdentity {
+        const preview = self.columbus_preview orelse return null;
+        const current = if (self.current) |*value| value else return null;
+        const binding = current.findPane(preview.pane) orelse return null;
+        if (!binding.isTerminal() or !std.mem.eql(u8, binding.tab_id, preview.tab)) return null;
+        const terminal = binding.content_state.terminal;
+        return .{ .execution_target_id = terminal.execution_target_id, .tmux_session_id = terminal.tmux_session_id };
+    }
+
+    fn checkColumbusTab(self: *const Executor, tab_id: []const u8) !void {
+        const logical = self.nativeSelectedTabId() orelse return error.WorkspaceChanged;
+        const current = if (self.current) |*value| value else return error.ManagedWindowUnavailable;
+        if (!std.mem.eql(u8, logical, tab_id) or !std.mem.eql(u8, current.activeNativeTabId() orelse "", tab_id))
+            return error.WorkspaceChanged;
+    }
+
+    pub fn previewColumbusPane(self: *Executor, identity: controller_model.SessionIdentity) !void {
+        const source = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const candidate = try workspace_state.State.planAddSessions(arena.allocator(), before, tab_id, sessions);
-        if (candidate.workspace_revision == before.workspace_revision) return;
+        const candidate = try workspace_state.State.planColumbus(arena.allocator(), source, source.selected_tab_id,
+            &.{identity}, false, self.sessionPaneReservations(source.selected_tab_id, ""));
+        const tab = candidate.tab(candidate.selected_tab_id) orelse return error.UnknownTab;
+        const target = tab.sessionPane(identity.execution_target_id, identity.tmux_session_id) orelse return error.UnknownPane;
+        try self.checkColumbusTab(tab.id);
+        if (self.columbus_preview != null) return error.WorkspaceChanged;
+        self.columbus_preview = blk: {
+            const saved_tab = try self.allocator.dupe(u8, tab.id);
+            errdefer self.allocator.free(saved_tab);
+            break :blk .{ .tab = saved_tab, .pane = try self.allocator.dupe(u8, target.id) };
+        };
+        errdefer self.closeColumbusPane() catch |err| std.log.warn("Restore Columbus layout: {s}", .{@errorName(err)});
+
+        try self.applySnapshot(candidate, .force);
+        const current = if (self.current) |*value| value else return error.ManagedWindowUnavailable;
+        const pane = current.findPane(target.id) orelse return error.UnknownPane;
+        const split = pane.tab.getSplitTree();
+        const tree = split.getTree() orelse return error.InvalidLayout;
+        const handle = tree.locate(pane.surface) orelse return error.UnknownPane;
+        if (tree.nodes.len > 1) {
+            tree.zoom(handle);
+            split.as(gobject.Object).notify("tree");
+        }
+        try current.focusTab(tab.id, target.id);
+        self.activateSelectedConversation();
+    }
+
+    fn releaseColumbusZoom(self: *Executor) void {
+        const preview = self.columbus_preview orelse return;
+        defer self.freeColumbusPreview();
+        if (self.current) |*current| if (current.findTab(preview.tab)) |tab| {
+            const split = tab.tab.getSplitTree();
+            if (split.getTree()) |tree| if (tree.zoomed != null) {
+                tree.zoom(null);
+                split.as(gobject.Object).notify("tree");
+            };
+        };
+    }
+
+    pub fn closeColumbusPane(self: *Executor) !void {
+        if (self.columbus_preview == null) return;
+        self.releaseColumbusZoom();
+        const workspace = self.nativeWorkspaceSnapshot() orelse return;
+        try self.applySnapshot(workspace, .preserve_native);
+        try self.checkColumbusTab(workspace.selected_tab_id);
+        try self.focusTerminal(workspace, self.workspace.selectedPane(workspace.selected_tab_id));
+    }
+
+    pub fn placeColumbus(self: *Executor, workspace_id: []const u8, tab_id: []const u8,
+        sessions: []const controller_model.SessionIdentity, batch: bool) !void {
+        const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        if (!std.mem.eql(u8, snapshot.workspace_id, workspace_id)) return error.WorkspaceChanged;
+        if (!batch) try self.checkColumbusTab(tab_id);
+        // Promote only the exact preview binding. The virtual Pane ID survives
+        // the save so the physical tree can retain the same Surface.
+        const preview_id = if (!batch and sessions.len == 1) blk: {
+            const preview = self.columbus_preview orelse break :blk null;
+            const live = self.columbusPreviewSession() orelse break :blk null;
+            if (!std.mem.eql(u8, preview.tab, tab_id) or
+                !std.mem.eql(u8, sessions[0].execution_target_id, live.execution_target_id) or
+                !std.mem.eql(u8, sessions[0].tmux_session_id, live.tmux_session_id)) break :blk null;
+            break :blk preview.pane;
+        } else null;
         try self.workspace.begin();
-        defer self.workspace.end();
-        var previous = try self.commitNativeWorkspace(candidate, .preserve_native);
-        defer if (previous) |*value| value.deinit();
+        errdefer self.workspace.end();
+        if (batch) return self.submitEdit(.{ .intent = "columbus_batch", .sessions = sessions });
+        if (sessions.len != 1) return error.InvalidSessionBinding;
+        const tab = snapshot.tab(tab_id) orelse return error.TabNotFound;
+        const reserved = self.sessionPaneReservations(tab_id, "");
+        var placement = try @import("workspace_lifecycle.zig").planPanePlacement(self.allocator, tab.*, sessions, reserved, 0);
+        defer placement.deinit();
+        if (placement.value.full) return error.TabFull;
+        try self.submitEdit(.{ .intent = "keep_session", .tab_id = tab_id, .pane_id = preview_id, .session = sessions[0], .reserved = reserved });
+    }
+
+    pub fn appendSessions(self: *Executor, workspace_id: []const u8, tab_id: []const u8, sessions: []const controller_model.SessionIdentity) !void {
+        return self.completeResumePlacement(workspace_id, tab_id, sessions, false);
+    }
+
+    /// One receipt covers both the entire batch and its optional promotion to MAIN.
+    pub fn completeResumePlacement(self: *Executor, workspace_id: []const u8, tab_id: []const u8,
+        sessions: []const controller_model.SessionIdentity, focus_single: bool) !void {
+        const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        if (!std.mem.eql(u8, before.workspace_id, workspace_id)) return error.WorkspaceChanged;
+        if (before.tab(tab_id) == null) return error.UnknownTab;
+        const promote = focus_single and sessions.len == 1 and std.mem.eql(u8, before.selected_tab_id, tab_id);
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "append_sessions", .tab_id = tab_id, .sessions = sessions,
+            .focus_single = promote, .reserved = self.sessionPaneReservations(tab_id, "") });
     }
 
     /// Local pointer placement uses the same native commit and Surface reuse
@@ -784,11 +943,27 @@ pub const Executor = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const candidate = try pane_interaction.planDrop(arena.allocator(), current, drop) orelse return false;
+        const source = current.tab(drop.from_tab_id).?.pane(drop.pane_id).?;
+        const target = candidate.tab(drop.to_tab_id).?;
+        const survivor = if (target.pane(drop.pane_id)) |moved| moved else
+            target.sessionPane(source.execution_target_id, source.tmux_session_id) orelse return error.UnknownPane;
+        const root = self.catalog_owner orelse self;
+        const focus_id = try root.allocator.dupe(u8, survivor.id);
+        errdefer root.allocator.free(focus_id);
+        const index = for (target.panes, 0..) |pane, i| {
+            if (std.mem.eql(u8, pane.id, survivor.id)) break i;
+        } else return error.UnknownPane;
+        try self.validateSessionReservations(candidate);
         try self.workspace.begin();
-        defer self.workspace.end();
-        var previous_catalog = try self.commitNativeWorkspace(candidate, .force);
-        defer if (previous_catalog) |*previous| previous.deinit();
-        try self.focusTerminal(candidate, drop.pane_id);
+        errdefer self.workspace.end();
+        if (std.mem.eql(u8, drop.from_tab_id, drop.to_tab_id)) {
+            try self.submitEdit(.{ .intent = "reorder_pane", .tab_id = drop.to_tab_id, .pane_id = drop.pane_id, .to_index = index });
+        } else {
+            try self.submitEdit(.{ .intent = "move_pane", .from_tab_id = drop.from_tab_id, .to_tab_id = drop.to_tab_id,
+                .pane_id = drop.pane_id, .to_index = index, .active = self.observedNativePaneId(drop.from_tab_id) });
+        }
+        root.pending_edit.?.activate = true;
+        root.pending_edit.?.focus = focus_id;
         return true;
     }
 
@@ -814,7 +989,6 @@ pub const Executor = struct {
         const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         const tab_id = current.activeNativeTabId() orelse return error.UnknownTab;
         const tab = snapshot.tab(tab_id) orelse return error.UnknownTab;
-        if (tab.panes.len >= 9) return error.TabFull;
         const pane_id = if (tab.display_mode == .focus) tab.focused_pane_id else self.nativeSelectedPaneId(tab.id);
         const pane = if (pane_id) |id| tab.pane(id) else null;
         return .{ .workspace_id = snapshot.workspace_id, .tab_id = tab.id, .source = if (pane) |p| if (p.content == null and p.execution_target_id.len > 0 and p.tmux_session_id.len > 0) .{ .execution_target_id = p.execution_target_id, .tmux_session_id = p.tmux_session_id } else null else null };
@@ -829,15 +1003,24 @@ pub const Executor = struct {
         const tab = workspace.tab(workspace.selected_tab_id) orelse return null;
         if (tab.display_mode != .focus or tab.panes.len <= 1 or tab.panes.len > 9) return null;
         var canonical: [9][]const u8 = undefined;
-        for (tab.panes, 0..) |pane, index| canonical[index] = pane.id;
-        const cycle = try native_layout.cycleFocus(canonical[0..tab.panes.len], tab.visual_pane_ids, direction);
+        var count: usize = 0;
+        for (tab.panes) |pane| {
+            if (pane.hidden) continue;
+            canonical[count] = pane.id;
+            count += 1;
+        }
+        if (count < 2) return null;
+        var order: [9][]const u8 = undefined;
+        const cycle = try native_layout.cycleFocus(canonical[0..count], tab.visibleOrder(&order), direction);
         return if (cycle.changed) cycle.mainPaneId() else null;
     }
     pub fn nativeFocusSidebarTarget(self: *Executor, slot: u8) !?[]const u8 {
         const workspace = self.nativeWorkspaceSnapshot() orelse return null;
         const tab = workspace.tab(workspace.selected_tab_id) orelse return null;
         if (tab.display_mode != .focus or slot < 1 or slot >= tab.visual_pane_ids.len) return null;
-        return tab.visual_pane_ids[slot];
+        var order: [9][]const u8 = undefined;
+        const visible = tab.visibleOrder(&order);
+        return if (slot < visible.len) visible[slot] else null;
     }
 
     /// Numbers follow canonical managed Pane identity, not the mutable Focus
@@ -870,70 +1053,141 @@ pub const Executor = struct {
         .{ .pixels = 896, .css_class = "polar-pane-number-size-896" },
     };
 
-    fn resizePaneNumber(overlay: *gtk.Overlay, label: *gtk.Label) void {
-        const widget = label.as(gtk.Widget);
-        const short_side = @min(
-            overlay.as(gtk.Widget).getWidth(),
-            overlay.as(gtk.Widget).getHeight(),
-        );
-        const target = @divTrunc(@max(short_side, 0) * 7, 10);
-        var selected = pane_number_sizes[0].css_class;
-        for (pane_number_sizes) |size| {
-            widget.removeCssClass(size.css_class);
-            if (size.pixels <= target) selected = size.css_class;
-        }
-        widget.addCssClass(selected);
-    }
+    const PaneIdentity = struct {
+        const key = "station-pane-identity";
+        const InputBar = @import("input_bar.zig").InputBar;
+        frame: *gtk.Widget,
+        number: *gtk.Label,
+        pill: *gtk.Widget,
+        name: *gtk.Label,
+        mark: *gtk.Widget,
+        icon: *gtk.DrawingArea,
+        icon_path: ?[:0]u8 = null,
+        size_class: ?[:0]const u8 = null,
 
-    pub fn setNumberBadgesVisible(self: *Executor, window: *Window, visible: bool) void {
+        fn destroy(data: ?*anyopaque) callconv(.c) void {
+            const self: *PaneIdentity = @ptrCast(@alignCast(data orelse return));
+            if (self.icon_path) |path| std.heap.page_allocator.free(path);
+            std.heap.page_allocator.destroy(self);
+        }
+
+        fn create(overlay: *gtk.Overlay) !*PaneIdentity {
+            const self = try std.heap.page_allocator.create(PaneIdentity);
+            const frame = gtk.Overlay.new();
+            const widget = frame.as(gtk.Widget);
+            widget.addCssClass("polar-pane-identity");
+            widget.setCanTarget(0);
+            const probe = gtk.DrawingArea.new();
+            frame.setChild(probe.as(gtk.Widget));
+            const stack = gtk.Box.new(.vertical, 0);
+            stack.as(gtk.Widget).setValign(.center);
+            const digit = gtk.Label.new("");
+            digit.as(gtk.Widget).addCssClass("polar-pane-number");
+            stack.append(digit.as(gtk.Widget));
+            const pill = gtk.Box.new(.horizontal, 7);
+            pill.as(gtk.Widget).setHalign(.center);
+            pill.as(gtk.Widget).addCssClass("polar-pane-title");
+            const icon = InputBar.paneIcon();
+            const name = gtk.Label.new("");
+            name.setEllipsize(.middle);
+            name.setSingleLineMode(1);
+            name.setMaxWidthChars(38);
+            const mark = gtk.Label.new("✓").as(gtk.Widget);
+            pill.append(icon.as(gtk.Widget));
+            pill.append(name.as(gtk.Widget));
+            pill.append(mark);
+            stack.append(pill.as(gtk.Widget));
+            frame.addOverlay(stack.as(gtk.Widget));
+            frame.setClipOverlay(stack.as(gtk.Widget), 1);
+            self.* = .{ .frame = widget, .number = digit, .pill = pill.as(gtk.Widget), .name = name, .mark = mark, .icon = icon };
+            _ = gtk.DrawingArea.signals.resize.connect(probe, *PaneIdentity, resized, self, .{});
+            overlay.addOverlay(widget);
+            overlay.setMeasureOverlay(widget, 0);
+            overlay.setClipOverlay(widget, 1);
+            overlay.as(gobject.Object).setDataFull(key, self, destroy);
+            self.resize(overlay.as(gtk.Widget).getWidth(), overlay.as(gtk.Widget).getHeight());
+            return self;
+        }
+
+        fn resized(_: *gtk.DrawingArea, width: c_int, height: c_int, self: *PaneIdentity) callconv(.c) void {
+            self.resize(width, height);
+        }
+
+        fn resize(self: *PaneIdentity, width: c_int, height: c_int) void {
+            const target = @min(@divTrunc(@max(0, @min(width, height)) * 7, 10), @divTrunc(height - 52, 3) * 2);
+            var selected = pane_number_sizes[0].css_class;
+            for (pane_number_sizes) |size| {
+                if (size.pixels <= target) selected = size.css_class;
+            }
+            const widget = self.number.as(gtk.Widget);
+            if (self.size_class) |previous| {
+                if (std.mem.eql(u8, previous, selected)) return;
+                widget.removeCssClass(previous);
+            }
+            widget.addCssClass(selected);
+            self.size_class = selected;
+        }
+
+        fn show(self: *PaneIdentity, arena: std.mem.Allocator, row: controller_model.PaneChoice, mode: PaneBadgeMode, active: bool) !void {
+            var buf: [4]u8 = undefined;
+            const ordinal = try std.mem.printSentinel(&buf, "{d}", .{row.number}, 0);
+            if (!std.mem.eql(u8, std.mem.span(self.number.getLabel()), ordinal)) self.number.setText(ordinal);
+            const full = mode == .identity;
+            self.pill.setVisible(@intFromBool(full));
+            if (full) {
+                self.frame.removeCssClass("number-only");
+                if (!std.mem.eql(u8, std.mem.span(self.name.getLabel()), row.title))
+                    self.name.setText(try arena.dupeSentinel(u8, row.title, 0));
+                if (self.icon_path == null or !std.mem.eql(u8, self.icon_path.?, row.icon_path)) {
+                    const path = try std.heap.page_allocator.dupeSentinel(u8, row.icon_path, 0);
+                    if (self.icon_path) |old| std.heap.page_allocator.free(old);
+                    self.icon_path = path;
+                    InputBar.setPaneIcon(self.icon, path);
+                }
+            } else self.frame.addCssClass("number-only");
+            self.mark.setVisible(@intFromBool(full and active));
+            if (full and active) self.frame.addCssClass("current") else self.frame.removeCssClass("current");
+            self.frame.setVisible(1);
+        }
+    };
+
+    pub fn setPaneBadgeMode(
+        self: *Executor,
+        window: *Window,
+        mode: PaneBadgeMode,
+        source: workspace_view.Source,
+    ) void {
+        self.pane_badge_mode = mode;
         const current = if (self.current) |*value| value else return;
         if (current.window != window or !current.windowExists()) return;
-        const selected_tab_id = current.activeNativeTabId();
-        const workspace = self.nativeWorkspaceSnapshot() orelse return;
-        const selected = if (selected_tab_id) |tab_id| workspace.tab(tab_id) else null;
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        const tab_id = if (mode != .hidden) current.activeNativeTabId() else null;
+        const workspace = self.nativeWorkspaceSnapshot();
+        const selected = if (tab_id != null and workspace != null) workspace.?.tab(tab_id.?) else null;
+        const rows: []const controller_model.PaneChoice = if (selected) |tab|
+            workspace_view.paneChoices(arena, tab.*, source) catch &.{}
+        else &.{};
+        const active_id = if (selected) |tab|
+            (if (tab.display_mode == .focus) tab.focused_pane_id else self.nativeSelectedPaneId(tab.id))
+        else null;
         for (current.panes.items) |pane| {
             if (!pane.active) continue;
-            const terminal_child = pane.surface.as(adw.Bin).getChild() orelse continue;
-            const overlay = gobject.ext.cast(gtk.Overlay, terminal_child) orelse continue;
-            var badge: ?*gtk.Label = null;
-            var child = overlay.as(gtk.Widget).getFirstChild();
-            while (child) |widget| : (child = widget.getNextSibling()) {
-                if (widget.hasCssClass("polar-pane-number") != 0) {
-                    badge = gobject.ext.cast(gtk.Label, widget);
-                    break;
-                }
-            }
-            var number: ?usize = null;
-            if (visible) if (selected) |tab| {
-                if (std.mem.eql(u8, pane.tab_id, tab.id)) {
-                    for (tab.panes, 0..) |candidate, index| {
-                        if (std.mem.eql(u8, candidate.id, pane.pane_id)) {
-                            number = index + 1;
-                            break;
-                        }
-                    }
-                }
-            };
-            if (number) |value| {
-                const label = badge orelse blk: {
-                    const created = gtk.Label.new("");
-                    const widget = created.as(gtk.Widget);
-                    widget.addCssClass("polar-pane-number");
-                    widget.setHalign(.center);
-                    widget.setValign(.center);
-                    widget.setCanTarget(0);
-                    overlay.addOverlay(widget);
-                    overlay.setMeasureOverlay(widget, 0);
-                    break :blk created;
-                };
-                var text_buffer: [3]u8 = undefined;
-                const text_value = std.fmt.bufPrintZ(&text_buffer, "{d}", .{value}) catch continue;
-                label.setText(text_value);
-                resizePaneNumber(overlay, label);
-                label.as(gtk.Widget).setVisible(1);
-            } else if (badge) |label| {
-                label.as(gtk.Widget).setVisible(0);
-            }
+            const child = pane.surface.as(adw.Bin).getChild() orelse continue;
+            const overlay = gobject.ext.cast(gtk.Overlay, child) orelse continue;
+            const existing: ?*PaneIdentity = if (overlay.as(gobject.Object).getData(PaneIdentity.key)) |ptr|
+                @ptrCast(@alignCast(ptr))
+            else null;
+            const target = for (rows) |row| {
+                if (!row.hidden and std.mem.eql(u8, row.id, pane.pane_id) and
+                    std.mem.eql(u8, pane.tab_id, tab_id.?)) break row;
+            } else null;
+            if (target) |row| {
+                const identity = existing orelse PaneIdentity.create(overlay) catch continue;
+                const active = if (active_id) |id| std.mem.eql(u8, id, row.id) else false;
+                identity.show(arena, row, mode, active) catch identity.frame.setVisible(0);
+            } else if (existing) |identity| identity.frame.setVisible(0);
         }
     }
 
@@ -943,16 +1197,38 @@ pub const Executor = struct {
         if (!root.workspace.unbound and root.workspace.workspace_id == null) {
             root.workspace.workspace_id = try root.allocator.dupe(u8, root.workspace.snapshot().?.workspace_id);
         }
-        var candidate = try self.workspace.prepareTabTransfer(tab_id, target_id, new_name);
-        errdefer candidate.deinit();
+        const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         try self.workspace.begin();
         errdefer self.workspace.end();
-        try root.enqueueNativeState(candidate.value);
-        root.pending_lifecycle = .{ .candidate = candidate, .owner = self, .archive = false, .revision = root.persistence_revision, .transfer = true };
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const destination = target_id orelse try workspace_state.newNativeIdentifier(a);
+        const replacement: ?[]const u8 = if (before.tabs.len == 1) try workspace_state.newNativeIdentifier(a) else null;
+        const options = PendingLifecycle{ .arena = std.heap.ArenaAllocator.init(root.allocator), .owner = self,
+            .transfer = true, .destination = destination };
+        if (target_id != null) {
+            try self.submitLifecycle(before.workspace_id, .{ .intent = "transfer_tab", .target_workspace_id = destination,
+                .tab_id = tab_id, .replacement_tab_id = replacement }, options);
+        } else {
+            try self.submitLifecycle(before.workspace_id, .{ .intent = "transfer_to_new", .id = destination,
+                .name = new_name, .initial_tab_id = try workspace_state.newNativeIdentifier(a),
+                .tab_id = tab_id, .replacement_tab_id = replacement }, options);
+        }
     }
     pub fn resumeBackend(self: *Executor) !void {
         self.backend_suspended = false;
         try self.refreshTransferredWorkspace();
+    }
+
+    pub fn applySavedWorkspaceFont(self: *Executor) !void {
+        const snapshot = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        const applied = if (self.current) |*value| value else return;
+        try applied.synchronizeManagedFontSize(snapshot.font_size_points);
+    }
+
+    pub fn refreshEditedWorkspace(self: *Executor) !void {
+        if (self.nativeWorkspaceSnapshot()) |snapshot| try self.applySnapshot(snapshot, .preserve_native);
     }
 
     pub fn refreshTransferredWorkspace(self: *Executor) !void {
@@ -993,7 +1269,7 @@ pub const Executor = struct {
             return;
         }
         try self.workspace.begin();
-        defer if ((self.catalog_owner orelse self).pending_lifecycle == null) self.workspace.end();
+        defer if ((self.catalog_owner orelse self).pending_lifecycle == null and (self.catalog_owner orelse self).pending_edit == null) self.workspace.end();
         const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
@@ -1001,8 +1277,7 @@ pub const Executor = struct {
         if (std.mem.eql(u8, action, "rename_tab")) {
             const trimmed = std.mem.trim(u8, title orelse "", " \t\r\n");
             if (trimmed.len == 0) return error.InvalidTabTitle;
-            candidate = try workspace_state.State.planSnapshotAction(arena.allocator(), candidate,
-                .{ .rename_tab = .{ .tab_id = tab_id, .title = trimmed } }, null);
+            return self.submitEdit(.{ .intent = "rename_tab", .tab_id = tab_id, .title = trimmed });
         } else {
             var right = false;
             for (before.tabs) |tab| {
@@ -1015,66 +1290,81 @@ pub const Executor = struct {
             }
         }
         const root = self.catalog_owner orelse self;
-        if (root.pending_lifecycle != null) return error.NativeTransactionInProgress;
-        var saved = try self.workspace.prepareWorkspace(candidate);
-        errdefer saved.deinit();
-        const ask=@import("main.zig").settingsPromptRemoved(self.managed_window,candidate) or self.setupRemoved(candidate);
-        if(!ask) try root.enqueueNativeState(saved.value);
-        root.pending_lifecycle = .{ .candidate = saved, .owner = self, .archive = false,
-            .revision = root.persistence_revision, .apply_layout = true, .awaiting_editor=ask };
-        if(ask) @import("main.zig").confirmSettingsPromptRetirement(root);
+        const intent: []const u8 = if (std.mem.eql(u8, action, "close_tab")) "delete_tab" else action;
+        try self.submitLifecycle(before.workspace_id, .{ .intent = intent, .tab_id = tab_id }, .{
+            .arena = std.heap.ArenaAllocator.init(root.allocator), .owner = self, .apply_layout = true,
+            .prompt = @import("main.zig").settingsPromptRemoved(self.managed_window, candidate),
+            .setup = self.setupRemoved(candidate),
+        });
     }
 
     /// Native tab-bar drag changes the same persisted order as Layout arrows.
     /// Do not interpret programmatic reconciliation or foreign pages as input.
     pub fn adoptNativeTabOrder(self: *Executor, view: *adw.TabView, page: *adw.TabPage, position: c_int) !bool {
-        if (self.workspace.committing or self.applying_physical_snapshot or position < 0) return false;
+        if (self.columbus_preview != null or self.workspace.committing or self.applying_physical_snapshot or position < 0) return false;
         const current = if (self.current) |*value| value else return false;
         if (!current.windowExists() or current.window.getTabView() != view) return false;
         const before = self.nativeWorkspaceSnapshot() orelse return false;
-        if (view.getNPages() != before.tabs.len) return false;
-        const native_tab = gobject.ext.cast(Tab, page.getChild()) orelse return false;
-        for (current.tabs.items) |binding| {
-            if (!binding.active or binding.tab != native_tab) continue;
-            const index: usize = @intCast(position);
-            if (index >= before.tabs.len or std.mem.eql(u8, before.tabs[index].id, binding.tab_id)) return false;
-            try self.workspace.begin();
-            defer self.workspace.end();
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            const candidate = try self.workspace.planAction(arena.allocator(), .{ .reorder_tab = .{
-                .tab_id = binding.tab_id, .to_index = index,
-            } }, null);
-            var previous = try self.rememberNativeWorkspace(candidate);
-            defer if (previous) |*old| old.deinit();
-            return true;
+        const id = self.nativeTabIdForPage(page) orelse return false;
+        const moved = before.tab(id) orelse return false;
+        const visible_index: usize = @intCast(position);
+        if (visible_index >= @as(usize, @intCast(view.getNPages()))) return false;
+
+        var ordinary_count: usize = 0;
+        for (before.tabs) |tab| {
+            if (!tab.folded) ordinary_count += 1;
         }
-        return false;
+        const boundary = current.baseline_tab_count + ordinary_count;
+        var action: control_intent.Action = undefined;
+        if (moved.folded and visible_index <= boundary) {
+            const after = visible_index == boundary;
+            const neighbor_position = if (after) visible_index - 1 else visible_index + 1;
+            const neighbor_page = view.getNthPage(@intCast(neighbor_position));
+            const neighbor = self.nativeTabIdForPage(neighbor_page) orelse return false;
+            action = .{ .tab_group = .{ .operation = .restore, .tab_id = id,
+                .placement = .{ .neighbor = neighbor, .after = after } } };
+        } else {
+            if (!moved.folded and visible_index >= boundary) {
+                // A Tab joins the group only when dropped onto its control.
+                self.applying_physical_snapshot = true;
+                defer self.applying_physical_snapshot = false;
+                try current.projectTabMembership(before);
+                return false;
+            }
+            var order_index: usize = if (moved.folded) boundary else current.baseline_tab_count;
+            const target = for (before.tabs, 0..) |tab, index| {
+                if (tab.folded != moved.folded) continue;
+                if (order_index == visible_index) break index;
+                order_index += 1;
+            } else return false;
+            if (std.mem.eql(u8, before.tabs[target].id, id)) return false;
+            action = .{ .reorder_tab = .{ .tab_id = id, .to_index = target } };
+        }
+        return self.applyNativeWorkspaceAction(action);
     }
 
-    /// Adopts a user-selected native Ghostty Tab into the single-writer
-    /// Workspace document. No Host intent or projection round trip occurs.
     pub fn saveNativeSplitRatios(self:*Executor) !void {
-        if(self.workspace.committing or self.applying_physical_snapshot) return;
+        if(self.columbus_preview != null or self.workspace.committing or self.applying_physical_snapshot) return;
         const current=if(self.current) |*value| value else return;
         const snapshot=self.nativeWorkspaceSnapshot() orelse return;
         var arena=std.heap.ArenaAllocator.init(self.allocator);defer arena.deinit();
-        const tabs=try arena.allocator().dupe(renderpkg.Tab,snapshot.tabs);
-        var changed=false;
-        for(tabs) |*tab| {
+        var changes = std.json.Value{ .object = .empty };
+        for(snapshot.tabs) |tab| {
             const binding=current.findTab(tab.id) orelse continue;
+            if (binding.layout == null or binding.layout.?.pane_count != tab.panes.len) continue;
             const tree=binding.tab.getSurfaceTree() orelse continue;
             if(tree.nodes.len<=1 or tree.nodes.len>17)continue;
             var values:std.ArrayListUnmanaged(f32)=.empty;
             try collectSplitRatios(tree,.root,&values,arena.allocator());
-            if(!std.mem.eql(f32,values.items,tab.split_ratios)){tab.split_ratios=values.items;changed=true;}
+            if (std.mem.eql(f32, values.items, tab.split_ratios)) continue;
+            var ratios = std.json.Value{ .array = std.array_list.Managed(std.json.Value).init(arena.allocator()) };
+            for (values.items) |ratio| try ratios.array.append(.{ .float = ratio });
+            try changes.object.put(arena.allocator(), tab.id, ratios);
         }
-        if(!changed)return;
-        try self.workspace.begin();defer self.workspace.end();
-        var candidate=snapshot;candidate.tabs=tabs;
-        candidate.workspace_revision=try std.math.add(u64,snapshot.workspace_revision,1);
-        var previous=try self.rememberNativeWorkspace(candidate);
-        defer if(previous) |*old| old.deinit();
+        if (changes.object.count() == 0) return;
+        try self.workspace.begin();
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "split_positions", .tabs = changes });
     }
     fn collectSplitRatios(tree:*Surface.Tree,node:Surface.Tree.Node.Handle,values:*std.ArrayListUnmanaged(f32),allocator:std.mem.Allocator) !void {
         switch(tree.nodes[node.idx()]){
@@ -1096,40 +1386,57 @@ pub const Executor = struct {
     }
 
     pub fn adoptNativeTabSelection(self: *Executor) !bool {
-        if (self.workspace.committing) return false;
+        if (self.columbus_preview != null or self.workspace.committing or self.applying_physical_snapshot) return false;
         const current = if (self.current) |*value| value else return false;
+        // Adw temporarily unparents a dragged page and selects its neighbour.
+        // Committing that transient selection would recreate the detached Tab.
+        if (!current.window_lifetime.alive or current.window.getTabView().getIsTransferringPage() != 0) return false;
+        if (current.deferred_transfer_refresh) |policy| {
+            const committed = self.nativeWorkspaceSnapshot() orelse return false;
+            try self.applySnapshot(committed, policy);
+            return true;
+        }
         const selected = current.activeNativeTabId() orelse return false;
         const before = self.nativeWorkspaceSnapshot() orelse return false;
         const pane_changed = try self.workspace.observePane(self.observedNativePaneId(selected));
         if (std.mem.eql(u8, selected, before.selected_tab_id)) return pane_changed and before.tab(selected).?.display_mode == .monitor;
         @import("ipc_client.zig").trace(50, selected, 0);
         try self.workspace.begin();
-        defer self.workspace.end();
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const candidate = try self.workspace.planAction(arena.allocator(), .{ .select_tab = .{ .tab_id = selected } }, selected);
-        var previous = try self.rememberNativeWorkspace(candidate);
-        defer if (previous) |*old| old.deinit();
-        @import("ipc_client.zig").trace(51, self.workspace.snapshot().?.selected_tab_id, self.workspace.mutation_revision);
+        errdefer self.workspace.end();
+        try self.submitEdit(.{ .intent = "select_tab", .tab_id = selected });
         return true;
     }
 
     fn applyWorkspaceAction(self: *Executor, action: control_intent.Action) !bool {
+        if (action != .remove_pane) return error.UnsupportedNativeAction;
+        const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        const id = action.remove_pane.pane_id;
+        const tab = (before.pane(id) orelse return error.PaneNotFound).tab;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
-        const before = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        const observed = if (self.current) |*current| current.activeNativeTabId() else null;
-        const candidate = try self.workspace.planAction(arena.allocator(), action, observed);
-        if(@import("main.zig").settingsPromptRemoved(self.managed_window,candidate) or self.setupRemoved(candidate)) {
-            const root=self.catalog_owner orelse self;
-            if(root.pending_lifecycle != null) return error.NativeTransactionInProgress;
-            root.pending_lifecycle=.{.candidate=try self.workspace.prepareWorkspace(candidate),.owner=self,.archive=false,.revision=root.persistence_revision,.apply_layout=true,.awaiting_editor=true};
-            @import("main.zig").confirmSettingsPromptRetirement(root);
-            return true;
+        // Only inspect retained views to decide whether the native editor must ask.
+        const candidate = try self.workspace.planAction(arena.allocator(), action, null);
+        const return_pane = restore_file: {
+            const window = self.managed_window orelse break :restore_file null;
+            const browser = @import("main.zig").filePane(window, id) orelse break :restore_file null;
+            const origin = browser.file_origin orelse break :restore_file null;
+            const kept = candidate.tab(candidate.selected_tab_id) orelse break :restore_file null;
+            break :restore_file origin.restore(kept.id, kept.visual_pane_ids);
+        };
+        var background = false;
+        var restore_monitor = false;
+        if (self.current) |*current| {
+            if (current.findPane(id)) |binding| if (binding.content_state == .setup) {
+                background = current.window.getActiveSurface() != binding.surface;
+                restore_monitor = binding.content_state.setup.controller.restore_monitor;
+            };
         }
-        var previous = try self.commitNativeWorkspace(candidate, workspace_state.selectionPolicyForAction(action));
-        defer if (previous) |*old| old.deinit();
-        try self.focusAfterAction(before, candidate, action);
+        try self.submitLifecycle(before.workspace_id, .{ .intent = "remove_pane", .tab_id = tab.id, .pane_id = id,
+            .return_to = return_pane, .restore_monitor = restore_monitor }, .{
+            .arena = std.heap.ArenaAllocator.init(self.allocator), .owner = self, .apply_layout = true,
+            .prompt = @import("main.zig").settingsPromptRemoved(self.managed_window, candidate),
+            .setup = self.setupRemoved(candidate), .focus = return_pane, .background = background,
+        });
         return true;
     }
 
@@ -1140,29 +1447,9 @@ pub const Executor = struct {
         };
     }
 
-    fn focusAfterAction(
-        self: *Executor,
-        before: renderpkg.Snapshot,
-        after: renderpkg.Snapshot,
-        action: control_intent.Action,
-    ) !void {
-        if (!actionMovesTerminalFocus(action)) return;
-        const tab = after.tab(after.selected_tab_id) orelse return;
-        const requested: ?[]const u8 = switch (action) {
-            .select_pane => |value| blk: {
-                _ = tab.pane(value.pane_id) orelse return;
-                break :blk value.pane_id;
-            },
-            .activate_pane => |value| value.pane_id,
-            .move_pane => |value| value.pane_id,
-            .toggle_session_assignment => |value| if (value.focus_new and std.mem.eql(u8, value.tab_id orelse "", tab.id)) value.pane_id else null,
-            .toggle_display_mode => |value| blk: {
-                if (!std.mem.eql(u8, value.tab_id, tab.id)) return;
-                break :blk if (before.tab(tab.id)) |old| old.focused_pane_id else null;
-            },
-            else => null,
-        };
-        try self.focusTerminal(after, requested);
+    pub fn refocusSessionPane(self: *Executor, pane_id: []const u8) void {
+        const snapshot = self.nativeWorkspaceSnapshot() orelse return;
+        self.focusTerminal(snapshot, pane_id) catch {};
     }
 
     fn focusTerminal(self: *Executor, snapshot: renderpkg.Snapshot, requested: ?[]const u8) !void {
@@ -1183,9 +1470,70 @@ pub const Executor = struct {
     pub fn launchSetup(self:*Executor,material:setup_surface.Material) !void {
         const current=if(self.current) |*value| value else return error.NativeWorkspaceUnavailable;
         if(current.pending_setup != null) return error.NativeTransactionInProgress;
-        current.pending_setup=material;
-        defer if(self.current) |*value| {value.pending_setup=null;};
-        try self.openContent(.{.kind=.tool_setup,.setup_id=material.setup.id,.execution_target_id=material.setup.execution_target_id},null);
+        const snapshot=self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        const tab=snapshot.tab(snapshot.selected_tab_id) orelse return error.UnknownTab;
+        var next=material;
+        next.restore_monitor=tab.display_mode == .monitor;
+        var replace:?[]const u8=null;
+        if (material.replace_setup_id) |id| {
+            for (current.panes.items) |pane| {
+                if (!pane.active or pane.content_state != .setup) continue;
+                const old=pane.content_state.setup;
+                if (!old.controller.finished or !std.mem.eql(u8,old.identity.setup_id,id)) continue;
+                if (!std.mem.eql(u8,pane.tab_id,tab.id)) return error.WorkspaceChanged;
+                next.restore_monitor=old.controller.restore_monitor;
+                replace=pane.pane_id;
+                break;
+            }
+        }
+        const root = self.catalog_owner orelse self;
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, next, .{});
+        defer self.allocator.free(bytes);
+        const owned = try std.json.parseFromSlice(setup_surface.Material, root.allocator, bytes, .{ .allocate = .alloc_always });
+        errdefer owned.deinit();
+        try self.openContent(.{.kind=.tool_setup,.setup_id=material.setup.id,.execution_target_id=material.setup.execution_target_id},replace);
+        root.pending_edit.?.setup = owned;
+    }
+    pub fn recoveryKey(self: *Executor, focus: *gtk.Widget, close: bool) bool {
+        const current = if (self.current) |*value| value else return false;
+        for (current.panes.items) |pane| {
+            if (!pane.active or !pane.isTerminal() or !pane.surface.getFocused()) continue;
+            const widget = pane.surface.as(gtk.Widget);
+            if (focus != widget and focus.isAncestor(widget) == 0) continue;
+            const controls = pane.content_state.terminal.recovery_controls orelse return false;
+            if (!controls.can_close or (!close and controls.action != .@"resume")) return false;
+            controls.perform(close);
+            return true;
+        }
+        return false;
+    }
+
+    fn closeRecovery(ptr: *anyopaque, controls: *terminal_recovery.Controls) void {
+        const self: *Executor = @ptrCast(@alignCast(ptr));
+        const current = if (self.current) |*value| value else return;
+        for (current.panes.items) |pane| {
+            if (!pane.active or !pane.isTerminal() or pane.content_state.terminal.recovery_controls != controls) continue;
+            const id = self.allocator.dupe(u8, pane.pane_id) catch return;
+            defer self.allocator.free(id);
+            _ = self.applyNativeWorkspaceAction(.{ .remove_pane = .{ .pane_id = id } }) catch |err| {
+                std.log.warn("Could not close this Pane: {}", .{err});
+            };
+            return;
+        }
+    }
+
+    pub fn setupResult(self:*Executor,status:setup_surface.Status) !void {
+        const current=if(self.current) |*value| value else return;
+        for(current.panes.items) |pane| {
+            if(!pane.active or pane.content_state != .setup) continue;
+            const setup=pane.content_state.setup;
+            if(!setup.controller.finished or !std.mem.eql(u8,setup.identity.setup_id,status.setup_id)) continue;
+            if(!status.close) return setup.controller.showResult(status);
+            const id=try self.allocator.dupe(u8,pane.pane_id);
+            defer self.allocator.free(id);
+            _=try self.applyNativeWorkspaceAction(.{.remove_pane=.{.pane_id=id}});
+            return;
+        }
     }
     pub fn focusSetup(self:*Executor,id:[]const u8) !void {
         const snapshot=self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
@@ -1215,7 +1563,8 @@ pub const Executor = struct {
         // Creating a Tab emits selection/focus signals synchronously. Keep the
         // accepted catalog alive until its physical tree and focus converge.
         try self.workspace.begin();
-        defer self.workspace.end();
+        errdefer self.workspace.end();
+        const root = self.catalog_owner orelse self;
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const plan = if (replace_pane) |pane_id|
@@ -1225,104 +1574,125 @@ pub const Executor = struct {
             }
         else
             try self.workspace.planOpenContent(arena.allocator(), content);
-        var previous = try self.commitNativeWorkspace(plan.snapshot, .force);
-        defer if (previous) |*value| value.deinit();
-        if (self.current) |*current| try current.focusTab(plan.tab_id, plan.pane_id);
-        if (content.kind == .local_diagnostics or content.kind == .remote_hosts or content.kind == .settings_text or content.kind == .tool_setup or content.kind == .unavailable) {
-            if (self.managed_window) |window| self.content_hooks.nonInput(window, plan.pane_id);
-        } else {
-            self.content_hooks.selected(plan.pane_id);
-            self.content_hooks.activated(plan.pane_id);
+        const workspace = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
+        try self.validateSessionReservations(plan.snapshot);
+        const focus = try root.allocator.dupe(u8, plan.pane_id);
+        errdefer root.allocator.free(focus);
+        var file_origin: ?native_surface_transition.FileOrigin = null;
+        defer if (file_origin) |origin| origin.deinit();
+        if (content.kind == .file_browser and replace_pane == null) {
+            const tab = workspace.tab(plan.tab_id) orelse return error.UnknownTab;
+            const source = if (tab.display_mode == .focus) tab.focused_pane_id else self.observedNativePaneId(tab.id) orelse self.nativeSelectedPaneId(tab.id);
+            if (source) |id| file_origin = try native_surface_transition.FileOrigin.init(self.allocator, tab.id, id);
         }
-    }
-
-    fn commitNativeWorkspace(self: *Executor, candidate: renderpkg.Snapshot, policy: SelectionPolicy) !?native_workspace_store.OwnedCatalog {
-        try self.validateSessionReservations(candidate);
-        // The saved user intent remains authoritative even if a Pane Host or
-        // Ghostty Surface disappears while the physical tree is converging.
-        var previous_catalog = try self.rememberNativeWorkspace(candidate);
-        errdefer if (previous_catalog) |*previous| previous.deinit();
-        // Candidate/action strings can borrow the previous Catalog. Keep that
-        // owner until the whole action finishes, and render the new owned copy.
-        const saved = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        self.applySnapshot(saved, policy) catch |physical_error| {
-            std.log.err("Polar Station saved Layout but physical repair is pending: {s}", .{@errorName(physical_error)});
-            return error.PhysicalRepairPending;
+        const replacing = replace_pane != null and std.mem.eql(u8, replace_pane.?, plan.pane_id);
+        try self.submitEdit(.{ .intent = @as([]const u8, if (replacing) "replace_content" else "open_content"),
+            .tab_id = plan.tab_id, .pane_id = plan.pane_id, .content = content });
+        root.pending_edit.?.focus = focus;
+        root.pending_edit.?.activate = true;
+        root.pending_edit.?.file_origin = file_origin;
+        file_origin = null;
+        root.pending_edit.?.non_input = switch (content.kind) {
+            .file_browser, .local_diagnostics, .remote_hosts, .settings_text, .settings_pane, .tool_setup, .unavailable => true,
+            else => false,
         };
-        return previous_catalog;
-    }
-
-    fn rememberNativeWorkspace(self: *Executor, snapshot: renderpkg.Snapshot) !?native_workspace_store.OwnedCatalog {
-        return self.admitNativeCatalog(try self.workspace.prepareWorkspace(snapshot));
-    }
-
-    fn admitNativeCatalog(self: *Executor, candidate: native_workspace_store.OwnedCatalog) !?native_workspace_store.OwnedCatalog {
-        var owned = candidate;
-        errdefer owned.deinit();
-        if ((self.catalog_owner orelse self).pending_lifecycle != null) return error.NativeTransactionInProgress;
-        const acceptance = try self.workspace.prepareAcceptance(owned);
-        errdefer self.allocator.free(acceptance.selected_id);
-        try self.enqueueNativeState(owned.value);
-        return self.workspace.accept(acceptance);
     }
 
     fn applyNativeCatalogAction(self: *Executor, action: control_intent.Action) !bool {
-        var previous = try self.admitNativeCatalog(try self.workspace.prepareCatalogAction(action));
-        defer if (previous) |*old| old.deinit();
-        const saved = self.nativeWorkspaceSnapshot() orelse return error.NativeWorkspaceUnavailable;
-        self.applySnapshot(saved, .force) catch return error.PhysicalRepairPending;
-        try self.focusTerminal(saved, null);
+        if (action == .delete_workspace) return error.WorkspaceDeletionForbidden;
+        const root = self.catalog_owner orelse self;
+        const catalog = (root.workspace.catalog orelse return error.NativeWorkspaceUnavailable).value;
+        const old = self.nativeWorkspaceSnapshot();
+        const base = old orelse catalog.selected() orelse return error.InvalidSelectedWorkspace;
+        const replacing: ?[]const u8 = if (old != null and !self.workspace.unbound) base.workspace_id else null;
+        var arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const id = if (action == .select_workspace) action.select_workspace.workspace_id else try workspace_state.newNativeIdentifier(a);
+        const switching = replacing != null and !std.mem.eql(u8, replacing.?, id);
+        const options = PendingLifecycle{ .arena = std.heap.ArenaAllocator.init(root.allocator), .owner = self,
+            .destination = id, .apply_layout = true, .setup = switching and self.setupRemoved(null),
+            .prompt = switching and @import("main.zig").settingsPromptInWindow(self.managed_window) };
+        if (action == .select_workspace) {
+            try self.submitLifecycle(id, .{ .intent = "bind_workspace", .replacing = replacing }, options);
+        } else {
+            var name = std.mem.trim(u8, action.create_workspace.name, " \t\r\n");
+            if (std.mem.eql(u8, name, "Workspace")) {
+                var suffix: usize = 2;
+                while (true) : (suffix += 1) {
+                    for (catalog.workspaces) |w| {
+                        if (std.mem.eql(u8, w.workspace_name, name)) break;
+                    } else break;
+                    name = try std.fmt.allocPrint(a, "Workspace {d}", .{suffix});
+                }
+            }
+            try self.submitLifecycle(base.workspace_id, .{ .intent = "create_workspace", .id = id, .name = name,
+                .points = base.font_size_points, .tab_id = try workspace_state.newNativeIdentifier(a), .replacing = replacing }, options);
+        }
         return true;
     }
 
-    pub fn flushNativeState(self: *Executor) !u64 {
+    /// The serial worker checks the base and publishes after read-back. Do
+    /// not retain a pointer to the window across an asynchronous save.
+    fn submitEdit(self: *Executor, edit: anytype) !void {
+        return self.submitTargetEdit(null, edit);
+    }
+
+    fn submitTargetEdit(self: *Executor, target: ?[]const u8, edit: anytype) !void {
         const root = self.catalog_owner orelse self;
-        if (root.pending_lifecycle != null) return error.NativeTransactionInProgress;
-        try root.enqueueNativeState(root.nativeWorkspaceCatalog() orelse return error.NativeWorkspaceUnavailable);
-        return root.persistence_revision;
+        if (!root.catalog_loaded or root.pending_edit != null or root.pending_lifecycle != null) return error.NativeTransactionInProgress;
+        const store = root.workspace_store orelse return error.NativeWorkspaceUnavailable;
+        const catalog = root.workspace.catalog orelse return error.NativeWorkspaceUnavailable;
+        const base = self.nativeWorkspaceSnapshot() orelse catalog.value.workspaces[0];
+        const callback = root.lifecycle().submit_native_state orelse return error.ContentWorkerUnavailable;
+        const next = try std.math.add(u64, root.persistence_revision, 1);
+        const id = try root.allocator.dupe(u8, target orelse base.workspace_id);
+        errdefer root.allocator.free(id);
+        const command = try std.json.Stringify.valueAlloc(self.allocator, .{
+            .base_revision = catalog.value.catalog_revision, .workspace_id = id, .initial_tab_id = base.tabs[0].id, .edit = edit,
+        }, .{});
+        defer self.allocator.free(command);
+        const request = try std.json.Stringify.valueAlloc(self.allocator, .{ .path = store.path, .revision = next, .command = command }, .{});
+        defer self.allocator.free(request);
+        const focus: ?[]u8 = if (@hasField(@TypeOf(edit), "activate")) try root.allocator.dupe(u8, edit.pane_id) else null;
+        errdefer if (focus) |pane| root.allocator.free(pane);
+        const intent: []const u8 = if (@TypeOf(edit) == std.json.Value) @import("workspace_transfer_window.zig").string(edit, "intent") else edit.intent;
+        const columbus = std.mem.eql(u8, intent, "keep_session") or std.mem.eql(u8, intent, "columbus_batch");
+        const resume_focus = if (@hasField(@TypeOf(edit), "focus_single")) edit.focus_single else false;
+        const activate = columbus or resume_focus or std.mem.eql(u8, intent, "move_pane") or std.mem.eql(u8, intent, "toggle_session") or std.mem.eql(u8, intent, "tab_group") or focus != null or std.mem.eql(u8, intent, "select_tab") or
+            std.mem.eql(u8, intent, "add_tab") or std.mem.eql(u8, intent, "toggle_mode");
+        try callback(root.lifecycle().submit_context, request);
+        root.persistence_revision = next;
+        root.pending_edit = .{ .revision = next, .workspace = id, .generation = self.workspace.mutation_revision,
+            .focus = focus, .columbus = columbus, .activate = activate, .selection = std.mem.eql(u8, intent, "select_tab"),
+            .render = !std.mem.eql(u8, intent, "open_windows") and !std.mem.eql(u8, intent, "visibility") and
+                !std.mem.eql(u8, intent, "split_positions") and !std.mem.eql(u8, intent, "import_copy") };
     }
 
     pub fn enqueueInitialStateRead(self: *Executor) !void {
-        const store = self.workspace_store orelse return;
+        const store = self.workspace_store orelse return error.NativeWorkspaceUnavailable;
         const callback = self.lifecycle().submit_native_state orelse return error.ContentWorkerUnavailable;
-        const request = try std.json.Stringify.valueAlloc(self.allocator, .{ .path = store.path, .revision = @as(u64, 0), .document = @as(?[]const u8, null) }, .{});
+        const request = try std.json.Stringify.valueAlloc(self.allocator, .{ .path = store.path, .revision = @as(u64, 0) }, .{});
         defer self.allocator.free(request);
         try callback(self.lifecycle().submit_context, request);
     }
 
-    fn enqueueNativeState(self: *Executor, catalog: native_workspace_store.Catalog) !void {
-        if (self.catalog_owner) |owner| return owner.enqueueNativeState(catalog);
-        const store = self.workspace_store orelse return;
+    fn enqueueLayoutCommand(self: *Executor, command: []const u8) !void {
+        const store = self.workspace_store orelse return error.NativeWorkspaceUnavailable;
         const callback = self.lifecycle().submit_native_state orelse return error.ContentWorkerUnavailable;
-        const document = try native_workspace_store.encodeCatalog(self.allocator, catalog);
-        defer self.allocator.free(document);
-        // Zero identifies the initial read, not an invalid Catalog revision.
         const next = try std.math.add(u64, self.persistence_revision, 1);
-        const request = try std.json.Stringify.valueAlloc(self.allocator, .{ .path = store.path, .revision = next, .document = document }, .{});
+        const request = try std.json.Stringify.valueAlloc(self.allocator, .{ .path = store.path, .revision = next, .command = command }, .{});
         defer self.allocator.free(request);
         try callback(self.lifecycle().submit_context, request);
         self.persistence_revision = next;
     }
-
-    fn pendingRetainedSnapshot(self:*Executor) ?renderpkg.Snapshot {
-        const pending=self.pending_lifecycle orelse return null;
-        const owner=pending.owner orelse return null;
-        if(pending.archive) return null;
-        const id=(owner.nativeWorkspaceSnapshot() orelse return null).workspace_id;
-        if(pending.apply_layout and !std.mem.eql(u8,id,pending.candidate.value.selected_workspace_id)) return null;
-        for(pending.candidate.value.workspaces) |snapshot| if(std.mem.eql(u8,id,snapshot.workspace_id)) return snapshot;
-        return null;
-    }
     pub fn pendingSetupCloseRequired(self:*Executor) bool {
-        const pending=self.pending_lifecycle orelse return false;
-        const owner=pending.owner orelse return false;
-        return owner.setupRemoved(self.pendingRetainedSnapshot());
+        const pending = self.pending_lifecycle orelse return false;
+        return pending.owner != null and pending.setup;
     }
     pub fn pendingPromptCloseRequired(self:*Executor) bool {
-        const pending=self.pending_lifecycle orelse return false;
-        const owner=pending.owner orelse return false;
-        if(self.pendingRetainedSnapshot()) |snapshot| return @import("main.zig").settingsPromptRemoved(owner.managed_window,snapshot);
-        return @import("main.zig").settingsPromptInWindow(owner.managed_window);
+        const pending = self.pending_lifecycle orelse return false;
+        return pending.owner != null and pending.prompt;
     }
     pub fn pendingCloseParent(self:*Executor) ?*gtk.Window {
         const pending=self.pending_lifecycle orelse return null;
@@ -1334,13 +1704,22 @@ pub const Executor = struct {
         const pending=if(self.pending_lifecycle) |*value| value else return;
         if(!pending.awaiting_editor) return;
         if(!accepted or pending.owner==null) {
-            pending.candidate.deinit();self.pending_lifecycle=null;self.workspace.end();return;
+            pending.arena.deinit();self.pending_lifecycle=null;self.workspace.end();return;
         }
-        self.enqueueNativeState(pending.candidate.value) catch |err| {
-            pending.candidate.deinit();self.pending_lifecycle=null;self.workspace.end();
+        self.enqueueLayoutCommand(pending.command) catch |err| {
+            pending.arena.deinit();self.pending_lifecycle=null;self.workspace.end();
             @import("main.zig").settingsPromptPersistenceFailed(@errorName(err));return;
         };
         pending.awaiting_editor=false;pending.revision=self.persistence_revision;
+    }
+
+    fn acceptReceipt(self: *Executor, receipt: []const u8) !?native_workspace_store.OwnedCatalog {
+        var prior = self.workspace.catalog orelse return error.NativeWorkspaceUnavailable;
+        const header = try std.json.parseFromSlice(struct { catalog_revision: u64 }, self.allocator, receipt, .{ .ignore_unknown_fields = true });
+        defer header.deinit();
+        if (header.value.catalog_revision == prior.value.catalog_revision) return null;
+        self.workspace.catalog = try native_workspace_store.applyReceipt(self.allocator, &prior, receipt);
+        return prior;
     }
 
     pub fn applyNativeStateResponse(self: *Executor, payload: []const u8) !bool {
@@ -1348,46 +1727,100 @@ pub const Executor = struct {
         var parsed = try std.json.parseFromSlice(Response, self.allocator, payload, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const value = parsed.value;
+        if (value.revision > 0) {
+            if (value.revision <= self.acknowledged_revision or value.revision > self.persistence_revision) return false;
+            self.acknowledged_revision = value.revision;
+        }
+        if (self.pending_edit) |pending| {
+            if (pending.revision == value.revision) {
+                self.pending_edit = null;
+                defer self.allocator.free(pending.workspace);
+                defer if (pending.showing) |id| self.allocator.free(id);
+                defer if (pending.setup) |setup| setup.deinit();
+                var file_origin = pending.file_origin;
+                defer if (file_origin) |origin| origin.deinit();
+                defer if (pending.focus) |pane| self.allocator.free(pane);
+                defer self.workspace.end();
+                if (value.@"error" != null) {
+                    if (pending.setup) |setup| @import("main.zig").toolSetupStarted(setup.value.source, "Could not save the setup Pane.");
+                    if (pending.render) if (@import("main.zig").committedEditWindow(pending.workspace, pending.generation)) |owner| {
+                        if (owner.nativeWorkspaceSnapshot()) |saved| try owner.applySnapshot(saved, .force);
+                    };
+                    return error.NativeStatePersistenceFailed;
+                }
+                const receipt = value.document orelse return error.InvalidLayoutReceipt;
+                var previous = try self.acceptReceipt(receipt);
+                const changed = previous != null;
+                defer if (previous) |*old| old.deinit();
+                if (!pending.render) return changed;
+                const owner = @import("main.zig").committedEditWindow(pending.workspace, pending.generation) orelse return changed;
+                if (pending.columbus) owner.releaseColumbusZoom();
+                const snapshot = owner.nativeWorkspaceSnapshot() orelse return changed;
+                if (pending.setup) |setup| if (owner.current) |*current| { current.pending_setup = setup.value; };
+                defer if (pending.setup != null) { if (owner.current) |*current| current.pending_setup = null; };
+                if (file_origin != null) if (owner.managed_window) |window| owner.content_hooks.seedFile(window, pending.focus.?);
+                if (changed or pending.columbus) owner.applySnapshot(snapshot, if (pending.activate) .force else .preserve_native) catch return error.PhysicalRepairPending;
+                if (pending.non_input) {
+                    const id = pending.focus.?;
+                    if (owner.current) |*current| try current.focusTab(snapshot.selected_tab_id, id);
+                    if (owner.managed_window) |window| {
+                        if (file_origin != null) if (@import("main.zig").filePane(window, id)) |browser| {
+                            browser.file_origin = file_origin;
+                            file_origin = null;
+                        };
+                        owner.content_hooks.nonInput(window, id);
+                    }
+                } else if (pending.activate) try owner.focusTerminal(snapshot, pending.focus);
+                if (pending.selection) @import("ipc_client.zig").trace(51, snapshot.selected_tab_id, pending.generation);
+                return true;
+            }
+        }
         if (self.pending_lifecycle) |pending| {
             if (!pending.awaiting_editor and value.revision == pending.revision) {
                 self.pending_lifecycle = null;
                 self.workspace.end();
-                var candidate = pending.candidate;
-                if (value.@"error" != null) { candidate.deinit(); return error.NativeStatePersistenceFailed; }
-                var previous = self.workspace.catalog;
-                self.workspace.catalog = candidate;
+                var arena = pending.arena;
+                defer arena.deinit();
+                if (value.@"error" != null) return error.NativeStatePersistenceFailed;
+                var previous = try self.acceptReceipt(value.document orelse return error.InvalidLayoutReceipt);
                 defer if (previous) |*old| old.deinit();
                 if (pending.apply_layout) if (pending.owner) |owner| {
-                    // Bind selection only after the single catalog write succeeds.
-                    if (owner.workspace.workspace_id) |id| owner.allocator.free(id);
-                    owner.workspace.workspace_id = try owner.allocator.dupe(u8, candidate.value.selected_workspace_id);
+                    if (pending.destination) |destination| {
+                        const binding = try owner.allocator.dupe(u8, destination);
+                        if (owner.workspace.workspace_id) |id| owner.allocator.free(id);
+                        owner.workspace.workspace_id = binding;
+                        owner.workspace.unbound = false;
+                    }
                     try owner.refreshTransferredWorkspace();
+                    if (!pending.background) if (owner.nativeWorkspaceSnapshot()) |snapshot| try owner.focusTerminal(snapshot, pending.focus);
                 };
                 if (pending.archive) if (pending.owner) |owner| { try owner.unbindWorkspace(); };
-                if (pending.transfer) if (pending.owner) |owner| { try @import("main.zig").finishNativeTabTransfer(owner, candidate.value.selected_workspace_id); };
+                if (pending.transfer) if (pending.owner) |owner| { try @import("main.zig").finishNativeTabTransfer(owner, pending.destination.?); };
                 return true;
             }
         }
-        if (value.revision != self.persistence_revision) return false;
         if (value.@"error" != null) return error.NativeStatePersistenceFailed;
+        if (value.revision != self.persistence_revision) return false;
         if (value.revision != 0) return false;
-        const document = value.document orelse return false;
+        if (self.catalog_loaded) return false;
+        const document = value.document orelse {
+            self.catalog_loaded = true;
+            return false;
+        };
         @import("ipc_client.zig").trace(19, "", 0);
-        var migrated_settings=false;
         const acceptance = blk: {
             var saved = try native_workspace_store.decodeCatalog(self.allocator, document);
-            migrated_settings=saved.value.settings_migrated;
             errdefer saved.deinit();
             break :blk try self.workspace.prepareAcceptance(saved);
         };
         var previous = self.workspace.accept(acceptance);
+        self.catalog_loaded = true;
         defer if (previous) |*old| old.deinit();
         if (self.managed_window != null) {
             const snapshot = self.nativeWorkspaceSnapshot().?;
             try self.applySnapshot(snapshot, .preserve_native);
             try self.focusTerminal(snapshot, null);
         }
-        if(migrated_settings) try self.enqueueNativeState(self.nativeWorkspaceCatalog().?);
         return true;
     }
 
@@ -1397,20 +1830,8 @@ pub const Executor = struct {
         tmux_session_id: []const u8,
     ) ?[]const u8 {
         const workspace = self.nativeWorkspaceSnapshot() orelse return null;
-        for (workspace.tabs) |tab| {
-            for (tab.panes) |pane| {
-                if (std.mem.eql(
-                    u8,
-                    pane.execution_target_id,
-                    execution_target_id,
-                ) and std.mem.eql(
-                    u8,
-                    pane.tmux_session_id,
-                    tmux_session_id,
-                )) return pane.id;
-            }
-        }
-        return null;
+        const pane = workspace.sessionPane(execution_target_id, tmux_session_id) orelse return null;
+        return pane.id;
     }
 
     pub fn nativePaneIdForSessionInTab(
@@ -1504,10 +1925,21 @@ pub const Executor = struct {
 
     fn applySnapshot(
         self: *Executor,
-        snapshot: renderpkg.Snapshot,
+        logical_snapshot: renderpkg.Snapshot,
         selection_policy: SelectionPolicy,
     ) !void {
         if (self.backend_suspended) return;
+        if (self.current) |*current| {
+            if (current.window_lifetime.alive and current.window.getTabView().getIsTransferringPage() != 0) {
+                // The catalog may still advance. Keep no borrowed snapshot.
+                if (current.deferred_transfer_refresh != .force) current.deferred_transfer_refresh = selection_policy;
+                return;
+            }
+            current.deferred_transfer_refresh = null;
+        }
+        var projection_arena = std.heap.ArenaAllocator.init(self.allocator);
+        defer projection_arena.deinit();
+        const snapshot = try self.physicalSnapshot(projection_arena.allocator(), logical_snapshot, selection_policy);
         self.applying_physical_snapshot = true;
         defer self.applying_physical_snapshot = false;
         @import("ipc_client.zig").trace(15, "", snapshot.workspace_revision);
@@ -1550,6 +1982,23 @@ pub const Executor = struct {
         self.retryContentRetirements();
     }
 
+    fn physicalSnapshot(self: *const Executor, allocator: std.mem.Allocator, snapshot: renderpkg.Snapshot, policy: SelectionPolicy) !renderpkg.Snapshot {
+        if (!hasSharedTerminal(snapshot) and !hasHiddenPane(snapshot)) return snapshot;
+        var selected = snapshot.selected_tab_id;
+        var resident: std.ArrayList([]const u8) = .empty;
+        if (self.current) |current| {
+            if (std.mem.eql(u8, current.workspace_id, snapshot.workspace_id)) {
+                if (policy == .preserve_native) if (current.activeNativeTabId()) |native| {
+                    if (snapshot.tab(native) != null) selected = native;
+                };
+                for (current.panes.items) |pane| {
+                    if (pane.active and pane.isTerminal()) try resident.append(allocator, pane.pane_id);
+                }
+            }
+        }
+        return (try renderpkg.singleWindowProjection(allocator, snapshot, selected, resident.items)) orelse snapshot;
+    }
+
     /// Called for explicit native Pane/Tab navigation, never for arbitrary
     /// focus changes into an editor, menu, search field or popover.
     pub fn terminalSelection(self: *Executor, allocator: std.mem.Allocator, pane_id: []const u8) ?[]u8 {
@@ -1558,8 +2007,8 @@ pub const Executor = struct {
         for (current.panes.items) |pane| {
             if (!pane.active or pane.surface != surface or !pane.isTerminal() or !std.mem.eql(u8,pane.pane_id,pane_id)) continue;
             const core = pane.surface.core() orelse return null;
-            core.renderer_state.mutex.lock();
-            defer core.renderer_state.mutex.unlock();
+            core.renderer_state.mutex.lockUncancelable(global.io());
+            defer core.renderer_state.mutex.unlock(global.io());
             const selection = core.io.terminal.screens.active.selection orelse return null;
             var selected = core.dumpTextLocked(allocator,selection) catch return null;
             defer selected.deinit(allocator);
@@ -1572,12 +2021,23 @@ pub const Executor = struct {
     pub fn activateSelectedConversation(self: *Executor) void {
         const current = if (self.current) |*value| value else return;
         if (!current.windowExists()) return;
+        if (self.nativeSelectedTabId()) |tab| {
+            if (self.nativeSelectedPaneId(tab)) |id| {
+                for (current.panes.items) |pane| {
+                    if (!pane.active or !std.mem.eql(u8, pane.pane_id, id)) continue;
+                    if (pane.content_state == .display and pane.content_state.display.identity.kind == .file_browser) {
+                        self.content_hooks.nonInput(current.window, pane.pane_id);
+                        return;
+                    }
+                }
+            }
+        }
         const surface = current.window.getActiveSurface() orelse return;
         for (current.panes.items) |pane| {
             if (pane.active and pane.surface == surface) {
                 switch (pane.content_state) {
                     .display => |display| {
-                        if (display.identity.kind == .local_diagnostics or display.identity.kind == .remote_hosts or display.identity.kind == .settings_text)
+                        if (display.identity.kind == .file_browser or display.identity.kind == .local_diagnostics or display.identity.kind == .remote_hosts or display.identity.kind == .settings_text or display.identity.kind == .settings_pane)
                             self.content_hooks.nonInput(current.window, pane.pane_id)
                         else self.content_hooks.selected(pane.pane_id);
                     },
@@ -1621,10 +2081,13 @@ pub const Executor = struct {
                     const was_ready = pane.content_state.terminal.view_ready;
                     pane.content_state.terminal.view_ready = std.mem.eql(u8,phase,"hidden");
                     if (pane.content_state.terminal.source != null and was_ready != pane.content_state.terminal.view_ready) self.activateSelectedConversation();
+                    if (pane.content_state.terminal.source == null and !was_ready and pane.content_state.terminal.view_ready)
+                        @import("main.zig").refreshRestoredInput(current.window, pane.pane_id);
                     if (std.mem.eql(u8, phase, "hidden") or std.mem.eql(u8, phase, "recovered")) pane.content_state.terminal.focus_listener.ready(revision);
                     const child = pane.surface.as(adw.Bin).getChild() orelse continue;
                     const overlay = gobject.ext.cast(gtk.Overlay, child) orelse continue;
-                    if (pane.content_state.terminal.recovery_controls == null) pane.content_state.terminal.recovery_controls = try terminal_recovery.Controls.create(current.arena.allocator(), self.lifecycle(), overlay, pane.surface.as(gtk.Widget), pane.content_state.terminal.content_control_socket, pane.content_state.terminal.content_channel_id, pane.content_state.terminal.content_channel_generation);
+                    if (pane.content_state.terminal.recovery_controls == null) pane.content_state.terminal.recovery_controls = try terminal_recovery.Controls.create(current.arena.allocator(), self, closeRecovery, self.lifecycle(), overlay, pane.surface.as(gtk.Widget), pane.content_state.terminal.content_control_socket, pane.content_state.terminal.content_channel_id, pane.content_state.terminal.content_channel_generation);
+                    pane.content_state.terminal.recovery_controls.?.revision = revision;
                     try pane.content_state.terminal.recovery_controls.?.render((result.get("view") orelse return error.InvalidContentResponse).object);
                 }
             }
@@ -1747,10 +2210,12 @@ fn findAddedSurface(
 }
 
 const AppliedRenderState = struct {
+    deferred_transfer_refresh: ?SelectionPolicy = null,
     hooks: ContentHooks = .{},
     arena: std.heap.ArenaAllocator,
     app: *Application,
     workspace_id: []const u8,
+    workspace_name: []const u8,
     workspace_revision: u64,
     snapshot_fingerprint: []const u8,
     window: *Window,
@@ -1758,11 +2223,15 @@ const AppliedRenderState = struct {
     owns_window: bool,
     pending_setup:?setup_surface.Material=null,
     baseline_tab_count: usize,
+    parked_tabs: ?*adw.TabView = null,
     window_id: []const u8,
     tabs: std.ArrayList(TabBinding) = .empty,
     panes: std.ArrayList(PaneBinding) = .empty,
 
     const TabBinding = struct {
+        display_number: usize = 0,
+        displayed_folded: bool = false,
+        displayed_focus: ?bool = null,
         tab_id: []const u8,
         title: []const u8,
         physical_tab_id: []const u8,
@@ -1846,6 +2315,7 @@ const AppliedRenderState = struct {
             .arena = arena,
             .app = app,
             .workspace_id = try alloc.dupe(u8, snapshot.workspace_id),
+            .workspace_name = try alloc.dupe(u8, snapshot.workspace_name),
             .workspace_revision = snapshot.workspace_revision,
             .snapshot_fingerprint = try alloc.dupe(
                 u8,
@@ -1878,6 +2348,7 @@ const AppliedRenderState = struct {
             .arena = arena,
             .app = app,
             .workspace_id = try alloc.dupe(u8, snapshot.workspace_id),
+            .workspace_name = try alloc.dupe(u8, snapshot.workspace_name),
             .workspace_revision = snapshot.workspace_revision,
             .snapshot_fingerprint = try alloc.dupe(
                 u8,
@@ -1912,6 +2383,7 @@ const AppliedRenderState = struct {
             if (tab.placeholder_surface) |surface| surface.unref();
             tab.tab.as(gobject.Object).unref();
         }
+        if (self.parked_tabs) |view| view.as(gobject.Object).unref();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -1981,6 +2453,8 @@ const AppliedRenderState = struct {
         selection_policy: SelectionPolicy,
         lifecycle: *content_lifecycle.Lifecycle,
     ) !void {
+        if (!std.mem.eql(u8, self.workspace_name, snapshot.workspace_name))
+            self.workspace_name = try self.arena.allocator().dupe(u8, snapshot.workspace_name);
         if (std.mem.eql(
             u8,
             self.snapshot_fingerprint,
@@ -2000,7 +2474,7 @@ const AppliedRenderState = struct {
         }
 
         for (snapshot.tabs) |tab| try self.ensureTab(tab, lifecycle);
-        try self.moveRetainedPaneSurface(snapshot, lifecycle);
+        try self.moveRetainedPaneSurfaces(snapshot, lifecycle);
         for (snapshot.tabs) |tab| {
             var bindings_changed = false;
             for (tab.panes) |pane| {
@@ -2029,105 +2503,182 @@ const AppliedRenderState = struct {
         try self.verify();
     }
 
-    /// A runtime intent moves at most one Pane between Tabs. Linux can detach
-    /// that Pane's existing Surface from the source tree and install the same
-    /// pointer in the destination tree; terminal content is rebound only when
-    /// the target or tmux Session also changed.
-    fn moveRetainedPaneSurface(
+    const RetainedMove = struct {
+        index: usize,
+        target_tab_id: []const u8,
+        desired: renderpkg.Pane,
+        pane_id: []const u8,
+    };
+
+    const DetachingTab = struct {
+        source: *TabBinding,
+        desired: ?*const renderpkg.Tab,
+        retained_tree: ?Surface.Tree = null,
+    };
+
+    /// Transfer the existing Surface objects and their content channels.
+    /// Detach every source before installing any destination so the trees
+    /// can exchange Surfaces without giving a widget two parents.
+    fn moveRetainedPaneSurfaces(
         self: *AppliedRenderState,
         snapshot: renderpkg.Snapshot,
         lifecycle: *content_lifecycle.Lifecycle,
     ) !void {
-        var moved_index: ?usize = null;
-        var target_tab_id: []const u8 = undefined;
-        var desired_pane: renderpkg.Pane = undefined;
+        const scratch = self.arena.child_allocator;
+        var moves: std.ArrayList(RetainedMove) = .empty;
+        defer moves.deinit(scratch);
         for (snapshot.tabs) |tab| {
-            _ = try desiredNativeLayout(tab);
             for (tab.panes) |pane| {
-                const index = self.findActivePaneIndex(pane.id) orelse continue;
-                if (std.mem.eql(u8, self.panes.items[index].tab_id, tab.id)) {
-                    continue;
-                }
-                if (moved_index != null) return error.BatchRuntimeMutation;
-                moved_index = index;
-                target_tab_id = tab.id;
-                desired_pane = pane;
+                const index = self.transferCandidate(snapshot, pane) orelse continue;
+                const resident = &self.panes.items[index];
+                if (std.mem.eql(u8, resident.tab_id, tab.id) and std.mem.eql(u8, resident.pane_id, pane.id)) continue;
+                try moves.append(scratch, .{
+                    .index = index,
+                    .target_tab_id = tab.id,
+                    .desired = pane,
+                    .pane_id = if (std.mem.eql(u8, resident.pane_id, pane.id)) resident.pane_id else try self.arena.allocator().dupe(u8, pane.id),
+                });
             }
         }
-        const index = moved_index orelse return;
-        const source_tab_id = self.panes.items[index].tab_id;
-        const source_desired = snapshot.tab(source_tab_id);
-        const target_desired = snapshot.tab(target_tab_id) orelse
-            return error.UnknownTab;
-        try self.preflightMoveLayout(
-            source_tab_id,
-            source_desired,
-            self.panes.items[index].pane_id,
-        );
-        try self.preflightMoveLayout(
-            target_tab_id,
-            target_desired,
-            self.panes.items[index].pane_id,
-        );
-        _ = self.findTab(target_tab_id) orelse return error.UnknownTab;
-        const mutation = native_surface_transition.planContentMutation(
-            source_tab_id,
-            self.panes.items[index].attach_fingerprint,
-            target_tab_id,
-            desired_pane.attach_fingerprint,
-        );
-        if (mutation == .move_and_rebind) {
-            // A semantic identity switch must retire the old physical surface;
-            // ordinary same-identity cross-tab moves retain it below.
-            if (!self.panes.items[index].isTerminal() or desired_pane.content != null)
-                return error.ContentIdentityRequiresNewSurface;
-            try self.rebindPaneContent(
-                &self.panes.items[index],
-                desired_pane,
-                lifecycle,
+        if (moves.items.len == 0) return;
+
+        var sources: std.ArrayList(DetachingTab) = .empty;
+        defer {
+            for (sources.items) |*source| {
+                if (source.retained_tree) |*tree| tree.deinit();
+            }
+            sources.deinit(scratch);
+        }
+        for (self.tabs.items) |*tab| {
+            if (!tab.active) continue;
+            var departing: [9][]const u8 = undefined;
+            var count: usize = 0;
+            for (moves.items) |move| {
+                const pane = &self.panes.items[move.index];
+                if (pane.tab != tab.tab) continue;
+                if (count == departing.len) return error.InvalidLayout;
+                departing[count] = pane.pane_id;
+                count += 1;
+            }
+            if (count == 0) continue;
+            const desired = snapshot.tab(tab.tab_id);
+            try self.preflightMoveLayout(tab.tab_id, desired, moves.items);
+            const current = tab.layout orelse return error.InvalidLayout;
+            const retained = try native_surface_transition.layoutAfterDetach(current, departing[0..count]);
+            const source = try sources.addOne(scratch);
+            source.* = .{ .source = tab, .desired = desired };
+            if (desired != null) {
+                if (retained) |layout| source.retained_tree = try self.buildTree(layout);
+            }
+        }
+
+        var rebind: ?RetainedMove = null;
+        for (moves.items) |*move| {
+            const pane = &self.panes.items[move.index];
+            const target = snapshot.tab(move.target_tab_id) orelse return error.UnknownTab;
+            try self.preflightMoveLayout(target.id, target, moves.items);
+            move.target_tab_id = (self.findTab(target.id) orelse return error.UnknownTab).tab_id;
+            if (native_surface_transition.planContentMutation(
+                pane.tab_id,
+                pane.attach_fingerprint,
+                target.id,
+                move.desired.attach_fingerprint,
+            ) == .move_and_rebind) {
+                if (moves.items.len != 1 or !pane.isTerminal() or !move.desired.isTerminal()) {
+                    return error.ContentIdentityRequiresNewSurface;
+                }
+                rebind = move.*;
+            }
+        }
+        if (rebind) |move| {
+            try self.rebindPaneContent(&self.panes.items[move.index], move.desired, lifecycle);
+        }
+
+        // Ghostty closes a Tab when its split tree becomes empty. Reuse the
+        // normal empty-Tab placeholder if all its Surfaces are departing.
+        for (sources.items) |*source| {
+            if (source.retained_tree == null and source.desired != null) {
+                const placeholder = try self.ensurePlaceholder(source.source.tab_id);
+                source.retained_tree = try Surface.Tree.init(scratch, placeholder);
+            }
+        }
+        // End the old placement before GTK can synchronously map its replacement.
+        for (moves.items) |move| {
+            const pane = &self.panes.items[move.index];
+            if (pane.isTerminal()) pane.content_state.terminal.focus_listener.willMove();
+        }
+        for (sources.items) |*source| {
+            source.source.tab.getSplitTree().setTree(
+                if (source.retained_tree) |*tree| tree else null,
             );
         }
-
-        if (source_desired) |desired_source| {
-            try self.applyLayout(source_tab_id, desired_source.*);
-        } else {
-            const source = self.findTab(source_tab_id) orelse
-                return error.UnknownTab;
-            source.tab.getSplitTree().setTree(null);
-            source.layout = null;
-            for (self.panes.items) |*pane| {
-                if (pane.tab == source.tab) pane.active = false;
-            }
+        for (moves.items) |move| {
+            const target = self.findTab(move.target_tab_id).?;
+            self.panes.items[move.index].pane_id = move.pane_id;
+            self.panes.items[move.index].tab_id = target.tab_id;
+            self.panes.items[move.index].tab = target.tab;
         }
 
-        const target = self.findTab(target_tab_id) orelse return error.UnknownTab;
-        self.panes.items[index].tab_id = try self.arena.allocator().dupe(
-            u8,
-            target_tab_id,
-        );
-        self.panes.items[index].tab = target.tab;
-        self.panes.items[index].active = true;
-        // Complete the physical move before ensurePane checks destination
-        // membership. The retained Surface is temporarily in neither tree.
-        try self.applyLayout(target_tab_id, target_desired.*);
+        for (sources.items) |source| {
+            if (source.desired) |tab| {
+                try self.applyRetainedLayout(tab.*);
+            } else {
+                source.source.layout = null;
+                for (self.panes.items) |*pane| {
+                    if (pane.tab == source.source.tab) pane.active = false;
+                }
+            }
+        }
+        for (moves.items) |move| {
+            const tab = snapshot.tab(move.target_tab_id).?;
+            if (!self.physicalTreeMatches(tab.*)) try self.applyRetainedLayout(tab.*);
+        }
+    }
+
+    fn transferCandidate(self: *AppliedRenderState, snapshot: renderpkg.Snapshot, desired: renderpkg.Pane) ?usize {
+        if (self.findActivePaneIndex(desired.id)) |index| return index;
+        if (!desired.isTerminal() or !std.mem.eql(u8, self.workspace_id, snapshot.workspace_id)) return null;
+        for (snapshot.tabs) |tab| for (tab.panes) |pane| {
+            if (!std.mem.eql(u8, pane.id, desired.id) and renderpkg.sameTerminal(pane, desired)) return null;
+        };
+        for (self.panes.items, 0..) |pane, index| {
+            if (!pane.active or !pane.isTerminal() or snapshot.pane(pane.pane_id) != null) continue;
+            const terminal = pane.content_state.terminal;
+            if (std.mem.eql(u8, terminal.execution_target_id, desired.execution_target_id) and
+                std.mem.eql(u8, terminal.tmux_session_id, desired.tmux_session_id) and
+                std.mem.eql(u8, pane.attach_fingerprint, desired.attach_fingerprint)) return index;
+        }
+        return null;
+    }
+
+    fn applyRetainedLayout(self: *AppliedRenderState, tab: renderpkg.Tab) !void {
+        var retained: [9]renderpkg.Pane = undefined;
+        var count: usize = 0;
+        for (tab.panes) |pane| {
+            if (self.findPaneIncludingInactive(pane.id) == null) continue;
+            retained[count] = pane;
+            count += 1;
+        }
+        if (count == tab.panes.len) return self.applyLayout(tab.id, tab);
+        var arena = std.heap.ArenaAllocator.init(self.arena.child_allocator);
+        defer arena.deinit();
+        const staged = try renderpkg.tabWithPhysicalPanes(arena.allocator(), tab, retained[0..count]);
+        try self.applyLayout(tab.id, staged);
     }
 
     fn preflightMoveLayout(
         self: *AppliedRenderState,
         tab_id: []const u8,
         desired: ?*const renderpkg.Tab,
-        moved_pane_id: []const u8,
+        moves: []const RetainedMove,
     ) !void {
         const tab = desired orelse return;
         const layout = try desiredNativeLayout(tab.*) orelse return;
         for (layout.visualPaneIds()) |pane_id| {
-            const pane = self.findPaneIncludingInactive(pane_id) orelse
-                return error.UnknownPane;
-            if (!std.mem.eql(u8, pane.tab_id, tab_id) and
-                !std.mem.eql(u8, pane_id, moved_pane_id))
-            {
-                return error.InvalidLayout;
-            }
+            const planned_tab = for (moves) |move| {
+                if (std.mem.eql(u8, move.desired.id, pane_id)) break move.target_tab_id;
+            } else if (self.findPaneIncludingInactive(pane_id)) |pane| pane.tab_id else continue;
+            if (!std.mem.eql(u8, planned_tab, tab_id)) return error.InvalidLayout;
         }
     }
 
@@ -2189,17 +2740,49 @@ const AppliedRenderState = struct {
         try self.createTab(desired, lifecycle);
     }
 
+    fn updateTabStrip(self: *AppliedRenderState, snapshot: renderpkg.Snapshot) !void {
+        const numbers = try @import("workspace_lifecycle.zig").tabNumbers(
+            self.arena.child_allocator, snapshot.tabs, snapshot.showsFoldedTabs(), snapshot.selectedSlot(),
+        );
+        defer numbers.deinit();
+        for (snapshot.tabs, numbers.value) |desired, ordinal| {
+            const number = ordinal orelse 0;
+            const tab = self.findTab(desired.id) orelse return error.UnknownTab;
+            const focused = desired.display_mode == .focus;
+            if (tab.display_number == number and tab.displayed_focus == focused and tab.displayed_folded == desired.folded) continue;
+            const native = self.pageForTab(tab.tab) orelse return error.UnknownTab;
+            const page = native.page;
+            if (tab.display_number != number or tab.displayed_folded != desired.folded) {
+                const allocator = self.arena.child_allocator;
+                const marker: []const u8 = if (desired.folded) "▣  " else "";
+                const caption = if (ordinal) |visible|
+                    try std.fmt.allocPrintSentinel(allocator, "{s}{d}  {s}", .{ marker, visible, desired.title }, 0)
+                else
+                    try std.fmt.allocPrintSentinel(allocator, "{s}{s}", .{ marker, desired.title }, 0);
+                defer allocator.free(caption);
+                page.as(gobject.Object).setData("polar-station-numbered-title", page);
+                page.setTitle(caption);
+                tab.display_number = number;
+                tab.displayed_folded = desired.folded;
+            }
+            if (tab.displayed_focus != focused) {
+                const icon = gio.ThemedIcon.new(if (focused) "view-fullscreen-symbolic" else "view-grid-symbolic");
+                defer icon.unref();
+                page.setIndicatorIcon(icon.as(gio.Icon));
+                page.setIndicatorActivatable(1);
+                page.setIndicatorTooltip(if (focused) "Focus on — switch to Monitor" else "Focus off — switch to Focus");
+                tab.displayed_focus = focused;
+            }
+        }
+    }
+
     fn finishSnapshot(
         self: *AppliedRenderState,
         snapshot: renderpkg.Snapshot,
         selection_policy: SelectionPolicy,
     ) !void {
-        const order = try self.arena.allocator().alloc(
-            []const u8,
-            snapshot.tabs.len,
-        );
-        for (snapshot.tabs, 0..) |tab, index| order[index] = tab.id;
-        try self.reorderTabs(order);
+        try self.projectTabMembership(snapshot);
+        try self.updateTabStrip(snapshot);
         var selected_tab_id = snapshot.selected_tab_id;
         var should_select = selection_policy == .force;
         if (!should_select) {
@@ -2217,7 +2800,9 @@ const AppliedRenderState = struct {
         const selected = snapshot.tab(selected_tab_id) orelse
             return error.UnknownTab;
         _ = selected;
-        try self.synchronizeManagedFontSize(snapshot.font_size_points);
+        self.synchronizeManagedFontSize(snapshot.font_size_points) catch |err| {
+            std.log.warn("Could not apply saved Workspace font: {s}", .{@errorName(err)});
+        };
         self.workspace_id = try self.arena.allocator().dupe(
             u8,
             snapshot.workspace_id,
@@ -2244,18 +2829,15 @@ const AppliedRenderState = struct {
         else
             null;
         errdefer if (display) |value| value.destroy() catch {};
-        var content_launch: ?ContentHostLaunch = if (first_pane) |pane|
-            if (pane.isTerminal()) try self.contentHostLaunch(pane.*, lifecycle) else null
+        const content_launch: ?TerminalLaunch = if (first_pane) |pane|
+            if (pane.isTerminal()) try self.terminalLaunch(pane.*, lifecycle) else null
         else
             null;
         if (content_launch) |launch| @import("ipc_client.zig").trace(17, launch.channel_id, launch.channel_generation);
-        const title = try self.arena.allocator().dupeZ(u8, desired.title);
+        const title = try self.arena.allocator().dupeSentinel(u8, desired.title, 0);
         self.window.newTabForWindow(null, .{
             .station_surface = if(setup) |value| value.surface else if (display) |value| value.surface else null,
-            .command = if (content_launch) |*launch|
-                launch.command.command()
-            else
-                null,
+            .station_terminal_config = if (content_launch) |launch| launch.terminal_config else null,
             .title = title,
         });
         const tab_view = self.window.getTabView();
@@ -2329,7 +2911,7 @@ const AppliedRenderState = struct {
         errdefer if (!references_transferred) tab.as(gobject.Object).unref();
         _ = placeholder.ref();
         errdefer if (!references_transferred) placeholder.unref();
-        const title = try self.arena.allocator().dupeZ(u8, desired.title);
+        const title = try self.arena.allocator().dupeSentinel(u8, desired.title, 0);
         tab.setTitleOverride(title);
         try self.tabs.append(self.arena.allocator(), .{
             .tab_id = try self.arena.allocator().dupe(u8, desired.id),
@@ -2348,14 +2930,14 @@ const AppliedRenderState = struct {
         tab_id: []const u8,
         desired: renderpkg.Pane,
         surface: *Surface,
-        content_launch: ContentHostLaunch,
+        content_launch: TerminalLaunch,
         lifecycle: *content_lifecycle.Lifecycle,
     ) !void {
         if (self.findPane(desired.id)) |existing| existing.active = false;
         const tab = self.findTab(tab_id) orelse return error.UnknownTab;
         _ = surface.ref();
         errdefer surface.unref();
-        const focus_listener = try terminal_focus.Focus.create(self.arena.allocator(), lifecycle, surface, content_launch.control_socket, content_launch.channel_id, content_launch.channel_generation);
+        const focus_listener = try terminal_focus.Focus.create(self.arena.allocator(), lifecycle, surface, "", content_launch.channel_id, content_launch.channel_generation);
         errdefer focus_listener.detach();
         try self.panes.append(self.arena.allocator(), .{
             .pane_id = try self.arena.allocator().dupe(u8, desired.id),
@@ -2386,7 +2968,7 @@ const AppliedRenderState = struct {
                 .content_channel_id = content_launch.channel_id,
                 .content_channel_generation = content_launch.channel_generation,
                 .content_revision = 1,
-                .content_control_socket = content_launch.control_socket,
+                .content_control_socket = "",
 
                 .focus_listener = focus_listener,
             } },
@@ -2550,7 +3132,7 @@ const AppliedRenderState = struct {
             return;
         }
         const tab = self.findTab(tab_id) orelse return error.UnknownTab;
-        var content_launch = try self.contentHostLaunch(desired, lifecycle);
+        const content_launch = try self.terminalLaunch(desired, lifecycle);
         @import("ipc_client.zig").trace(17, content_launch.channel_id, content_launch.channel_generation);
         defer @import("ipc_client.zig").trace(18, content_launch.channel_id, content_launch.channel_generation);
         const anchor = tab.tab.getActiveSurface();
@@ -2562,7 +3144,9 @@ const AppliedRenderState = struct {
         try tab.tab.getSplitTree().newSplit(
             .right,
             anchor,
-            .{ .command = content_launch.command.command() },
+            .{
+                .station_terminal_config = content_launch.terminal_config,
+            },
         );
         const surface = findAddedSurface(tab.tab, prior_surfaces) orelse
             return error.SurfaceCreationFailed;
@@ -2622,68 +3206,15 @@ const AppliedRenderState = struct {
         self.hooks.created(id, self.workspace_id, self.window, saved_content, display);
     }
 
-    fn contentHostLaunch(
+    fn terminalLaunch(
         self: *AppliedRenderState,
         desired: renderpkg.Pane,
         lifecycle: *content_lifecycle.Lifecycle,
-    ) !ContentHostLaunch {
+    ) !TerminalLaunch {
         if (desired.content != null) return error.NotTerminalPane;
         const allocator = self.arena.allocator();
-        const runtime_dir = try std.process.getEnvVarOwned(
-            allocator,
-            "XDG_RUNTIME_DIR",
-        );
-        const channel = try lifecycle.allocateChannel(allocator, runtime_dir);
-        const host_socket = if(self.hooks.host_socket)|get|try allocator.dupe(u8,get(self.hooks.context)) else if (std.process.getEnvVarOwned(
-            allocator,
-            "POLAR_TMUX_IPC_SOCKET",
-        )) |path|
-            path
-        else |error_value| switch (error_value) {
-            error.EnvironmentVariableNotFound => try std.fs.path.join(
-                allocator,
-                &.{ runtime_dir, "polar-tmux", "host.sock" },
-            ),
-            else => return error_value,
-        };
-        const executable = if (std.process.getEnvVarOwned(
-            allocator,
-            "POLAR_TMUX_EXECUTABLE",
-        )) |path|
-            path
-        else |error_value| switch (error_value) {
-            error.EnvironmentVariableNotFound => "polar-tmux",
-            else => return error_value,
-        };
-        const source_json = if (desired.source) |source| try std.json.Stringify.valueAlloc(allocator, source, .{}) else null;
-        const base_args = [_][]const u8{
-            "pane-host",
-            "--channel-id",
-            channel.channel_id,
-            "--channel-generation",
-            "1",
-            "--control-socket",
-            channel.control_socket,
-            "--host-socket",
-            host_socket,
-            "--initial-execution-target",
-            desired.execution_target_id,
-            "--initial-session",
-            desired.tmux_session_id,
-        };
-        var args: std.ArrayList([]const u8) = .empty;
-        try args.appendSlice(allocator, &base_args);
-        if (source_json) |bytes| try args.appendSlice(allocator, &.{ "--initial-source", bytes });
-        return .{
-            .channel_id = channel.channel_id,
-            .channel_generation = channel.channel_generation,
-            .control_socket = channel.control_socket,
-            .command = try DirectCommand.init(
-                allocator,
-                executable,
-                args.items,
-            ),
-        };
+        return makeTerminalLaunch(allocator, lifecycle, self.workspace_name, .{ .execution_target_id = desired.execution_target_id, .tmux_session_id = desired.tmux_session_id }, desired.source);
+
     }
 
     fn cleanupFailedBorrowedRender(
@@ -2713,6 +3244,15 @@ const AppliedRenderState = struct {
         var tree = try Surface.Tree.init(self.arena.child_allocator, placeholder);
         defer tree.deinit();
         tab.tab.getSplitTree().setTree(&tree);
+        const visible = self.window.getTabView();
+        const native = self.pageForTab(tab.tab) orelse return error.UnknownTab;
+        if (native.view != visible) native.view.transferPage(native.page, visible, visible.getNPages());
+        const page = native.page;
+        page.as(gobject.Object).setData("polar-station-numbered-title", null);
+        page.setIndicatorIcon(null);
+        page.setIndicatorActivatable(0);
+        tab.display_number = 0;
+        tab.displayed_focus = null;
         tab.tab.setTitleOverride(null);
         tab.layout = null;
         tab.active = false;
@@ -2829,8 +3369,9 @@ const AppliedRenderState = struct {
     fn selectTab(self: *AppliedRenderState, tab_id: ?[]const u8) !void {
         const id = tab_id orelse return;
         const tab = self.findTab(id) orelse return error.UnknownTab;
-        const page = self.window.getTabView().getPage(tab.tab.as(gtk.Widget));
-        self.window.getTabView().setSelectedPage(page);
+        const native = self.pageForTab(tab.tab) orelse return error.UnknownTab;
+        if (native.view != self.window.getTabView()) return error.TabHidden;
+        native.view.setSelectedPage(native.page);
     }
 
     fn focusTab(self: *AppliedRenderState, tab_id: []const u8, pane_id: ?[]const u8) !void {
@@ -2845,27 +3386,48 @@ const AppliedRenderState = struct {
         if (surface.getFocused()) @import("ipc_client.zig").trace(4, pane_id orelse "", 0);
     }
 
-    fn reorderTabs(self: *AppliedRenderState, order: []const []const u8) !void {
-        if (order.len != self.activeTabCount()) return error.InvalidTabOrder;
-        for (order, 0..) |tab_id, index| {
-            const tab = self.findTab(tab_id) orelse return error.UnknownTab;
-            const tab_view = self.window.getTabView();
-            const page = tab_view.getPage(tab.tab.as(gtk.Widget));
-            const target_position: c_int = @intCast(
-                self.baseline_tab_count + index,
-            );
-            if (tab_view.getPagePosition(page) == target_position) continue;
-            if (tab_view.reorderPage(page, target_position) == 0) {
-                return error.TabReorderFailed;
+    fn projectTabMembership(self: *AppliedRenderState, snapshot: renderpkg.Snapshot) !void {
+        const visible = self.window.getTabView();
+        const expanded = snapshot.showsFoldedTabs();
+        var position: c_int = @intCast(self.baseline_tab_count);
+        // Reattach ordinary and revealed Tab pages before parking anything.
+        // The visible TabView never goes through an empty intermediate state.
+        for ([_]bool{ false, true }) |group| {
+            for (snapshot.tabs) |desired| {
+                if (desired.folded != group) continue;
+                if (group and !expanded and !std.mem.eql(u8, desired.id, snapshot.selected_tab_id)) continue;
+                const binding = self.findTab(desired.id) orelse return error.UnknownTab;
+                const native = self.pageForTab(binding.tab) orelse return error.UnknownTab;
+                if (native.view != visible) {
+                    native.view.transferPage(native.page, visible, position);
+                } else if (visible.getPagePosition(native.page) != position) {
+                    if (visible.reorderPage(native.page, position) == 0) return error.TabReorderFailed;
+                }
+                position += 1;
             }
+        }
+        if (expanded) return;
+        for (snapshot.tabs) |desired| {
+            if (!desired.folded or std.mem.eql(u8, desired.id, snapshot.selected_tab_id)) continue;
+            const binding = self.findTab(desired.id) orelse return error.UnknownTab;
+            const native = self.pageForTab(binding.tab) orelse return error.UnknownTab;
+            if (native.view != visible) continue;
+            const parked = self.parked_tabs orelse blk: {
+                const view = adw.TabView.new();
+                _ = view.as(gobject.Object).refSink();
+                self.parked_tabs = view;
+                break :blk view;
+            };
+            visible.transferPage(native.page, parked, parked.getNPages());
         }
     }
 
     fn renameTab(self: *AppliedRenderState, tab_id: []const u8, title: []const u8) !void {
         const tab = self.findTab(tab_id) orelse return error.UnknownTab;
-        const title_z = try self.arena.allocator().dupeZ(u8, title);
+        const title_z = try self.arena.allocator().dupeSentinel(u8, title, 0);
         tab.tab.setTitleOverride(title_z);
         tab.title = title_z;
+        tab.display_number = 0;
     }
 
     fn synchronizeManagedFontSize(
@@ -2874,20 +3436,24 @@ const AppliedRenderState = struct {
     ) !void {
         var surface_count: usize = 0;
         var pre_realization_count: usize = 0;
+        var failed = false;
         for (self.tabs.items) |tab| {
             if (!tab.active) continue;
             const tree = tab.tab.getSurfaceTree() orelse continue;
             var iterator = tree.iterator();
             while (iterator.next()) |entry| {
                 surface_count += 1;
-                if (try entry.view.synchronizeManagedFontSize(
-                    @floatFromInt(points),
-                ) == .pending_realization) {
+                const result = entry.view.synchronizeManagedFontSize(@floatFromInt(points)) catch |err| {
+                    std.log.warn("Could not synchronize terminal font: {s}", .{@errorName(err)});
+                    failed = true;
+                    continue;
+                };
+                if (result == .pending_realization) {
                     pre_realization_count += 1;
                 }
             }
         }
-        if (surface_count == 0) return error.ManagedSurfaceUnavailable;
+        if (surface_count == 0 or failed) return error.ManagedSurfaceUnavailable;
         std.log.info(
             "Polar Station managed font synchronized: points={d} surfaces={d} pre_realization={d}",
             .{ points, surface_count, pre_realization_count },
@@ -2956,8 +3522,8 @@ const AppliedRenderState = struct {
                 tab.tab.getSplitTree().setTree(null);
                 // Empty-tree notification may synchronously remove the page.
                 if (self.tabExists(tab.tab)) {
-                    const page = self.window.getTabView().getPage(tab.tab.as(gtk.Widget));
-                    self.window.getTabView().closePage(page);
+                    const native = self.pageForTab(tab.tab).?;
+                    native.view.closePage(native.page);
                 }
             }
             self.removePaneBindingsForTab(tab.tab, false, false, lifecycle);
@@ -3018,7 +3584,8 @@ const AppliedRenderState = struct {
     fn verify(self: *AppliedRenderState) !void {
         if (!self.windowExists()) return error.WindowMissing;
         if (self.baseline_tab_count + self.activeTabCount() !=
-            @as(usize, @intCast(self.window.getTabView().getNPages())))
+            @as(usize, @intCast(self.window.getTabView().getNPages())) +
+                @as(usize, @intCast(if (self.parked_tabs) |parked| parked.getNPages() else 0)))
         {
             return error.TabSetMismatch;
         }
@@ -3123,8 +3690,8 @@ const AppliedRenderState = struct {
             if (!tab.active or !std.mem.eql(u8, tab.tab_id, tab_id)) continue;
             tab.tab.getSplitTree().setTree(null);
             if (self.tabExists(tab.tab)) {
-                const page = self.window.getTabView().getPage(tab.tab.as(gtk.Widget));
-                self.window.getTabView().closePage(page);
+                const native = self.pageForTab(tab.tab).?;
+                native.view.closePage(native.page);
             }
             self.removePaneBindingsForTab(tab.tab, true, true, lifecycle);
             if (tab.placeholder_surface) |surface| surface.unref();
@@ -3297,14 +3864,22 @@ const AppliedRenderState = struct {
         return false;
     }
 
-    fn tabExists(self: *AppliedRenderState, expected: *Tab) bool {
-        const tab_view = self.window.getTabView();
-        for (0..@as(usize, @intCast(tab_view.getNPages()))) |index| {
-            const page = tab_view.getNthPage(@intCast(index));
-            const tab = gobject.ext.cast(Tab, page.getChild()) orelse continue;
-            if (tab == expected) return true;
+    const NativePage = struct { view: *adw.TabView, page: *adw.TabPage };
+
+    fn pageForTab(self: *AppliedRenderState, expected: *Tab) ?NativePage {
+        for ([_]?*adw.TabView{ self.window.getTabView(), self.parked_tabs }) |candidate| {
+            const view = candidate orelse continue;
+            const count: usize = @intCast(view.getNPages());
+            for (0..count) |index| {
+                const page = view.getNthPage(@intCast(index));
+                if (page.getChild() == expected.as(gtk.Widget)) return .{ .view = view, .page = page };
+            }
         }
-        return false;
+        return null;
+    }
+
+    fn tabExists(self: *AppliedRenderState, expected: *Tab) bool {
+        return self.pageForTab(expected) != null;
     }
 
     fn findTabByPointer(self: *AppliedRenderState, expected: *Tab) ?*TabBinding {
@@ -3327,30 +3902,10 @@ const AppliedRenderState = struct {
     }
 };
 
-const ContentHostLaunch = struct {
+const TerminalLaunch = struct {
     channel_id: []const u8,
     channel_generation: u64,
-    control_socket: []const u8,
-    command: DirectCommand,
-};
-
-const DirectCommand = struct {
-    argv: []const [:0]const u8,
-
-    fn init(
-        allocator: std.mem.Allocator,
-        program: []const u8,
-        args: []const []const u8,
-    ) !DirectCommand {
-        const argv = try allocator.alloc([:0]const u8, args.len + 1);
-        argv[0] = try allocator.dupeZ(u8, program);
-        for (args, 0..) |arg, index| argv[index + 1] = try allocator.dupeZ(u8, arg);
-        return .{ .argv = argv };
-    }
-
-    fn command(self: *const DirectCommand) configpkg.Command {
-        return .{ .direct = self.argv };
-    }
+    terminal_config: [:0]const u8,
 };
 
 fn physicalId(allocator: std.mem.Allocator, prefix: []const u8, ptr: anytype) ![]u8 {
@@ -3360,6 +3915,20 @@ fn physicalId(allocator: std.mem.Allocator, prefix: []const u8, ptr: anytype) ![
 fn ratioValue(ratio: native_layout.Ratio) f32 {
     return @as(f32, @floatFromInt(ratio.numerator)) /
         @as(f32, @floatFromInt(ratio.denominator));
+}
+
+fn hasHiddenPane(snapshot: renderpkg.Snapshot) bool {
+    for (snapshot.tabs) |tab| for (tab.panes) |pane| {
+        if (pane.hidden) return true;
+    };
+    return false;
+}
+
+fn hasSharedTerminal(snapshot: renderpkg.Snapshot) bool {
+    for (snapshot.tabs) |tab| for (tab.panes) |pane| {
+        if (renderpkg.canShareTerminal(snapshot, pane)) return true;
+    };
+    return false;
 }
 
 fn desiredNativeLayout(tab: renderpkg.Tab) !?native_layout.Layout {
@@ -3425,3 +3994,22 @@ fn nativeLayoutsEqual(
 
 
 
+
+fn makeTerminalLaunch(allocator: std.mem.Allocator, lifecycle: *content_lifecycle.Lifecycle, workspace_name: []const u8, identity: controller_model.SessionIdentity, source: ?@import("portable_content.zig").Source) !TerminalLaunch {
+        const channel = try lifecycle.allocateChannel(allocator);
+        const json = try std.json.Stringify.valueAlloc(allocator, .{
+            .binding = .{
+                .execution_target = identity.execution_target_id,
+                .tmux_session_id = identity.tmux_session_id,
+                .source = source,
+            },
+            .size = .{ .columns = @as(u16, 80), .rows = @as(u16, 24) },
+            .workspace_name = workspace_name,
+            .channel = .{ .id = channel.channel_id, .generation = channel.channel_generation },
+        }, .{});
+        return .{
+            .terminal_config = try allocator.dupeSentinel(u8, json, 0),
+            .channel_id = channel.channel_id,
+            .channel_generation = channel.channel_generation,
+        };
+}

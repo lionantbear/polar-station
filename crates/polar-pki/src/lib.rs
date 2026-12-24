@@ -45,6 +45,8 @@ use rcgen::{
 use rustls_pki_types::CertificateSigningRequestDer;
 use time::{Duration, OffsetDateTime};
 
+mod live_peer;
+pub use live_peer::PeerCertificateRoots;
 pub mod authorization;
 pub mod connection_ca;
 pub use connection_ca::ConnectionCa;

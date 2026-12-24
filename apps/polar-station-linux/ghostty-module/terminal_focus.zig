@@ -1,4 +1,6 @@
 //! Focus belongs to the resident Pane binding, independent of recovery UI.
+
+const global = @import("../../../global.zig");
 const std = @import("std");
 const gtk = @import("gtk");
 const gobject = @import("gobject");
@@ -62,8 +64,13 @@ pub const Focus = struct {
         ipc.trace(72, self.channel, @intFromBool(self.focused));
     }
 
+    pub fn willMove(self: *Focus) void {
+        if (self.focused) self.publish(false, false);
+    }
+
     pub fn sync(self: *Focus, force: bool) void {
         self.startObservation() catch {};
+        if (self.surface.as(gtk.Widget).getMapped() == 0) return;
         const active = self.windowActive() orelse return;
         self.publish(active and self.controller.containsFocus() != 0, force);
     }
@@ -80,9 +87,10 @@ pub const Focus = struct {
 
     fn setNativeControl(self: *Focus, enabled: bool) void {
         const core = self.surface.core() orelse return;
-        core.renderer_state.mutex.lock();
-        defer core.renderer_state.mutex.unlock();
-        core.renderer_state.polar_native_focus_control = enabled;
+        if (!enabled and core.terminal_io.views > 1) return;
+        core.renderer_state.mutex.lockUncancelable(global.io());
+        defer core.renderer_state.mutex.unlock(global.io());
+        core.renderer_state.terminalState().polar_native_focus_control = enabled;
     }
 
     fn startObservation(self: *Focus) !void {
@@ -132,8 +140,9 @@ pub const Focus = struct {
         // authoritative here; settled/window synchronization reads the getter.
         self.publish(false, false);
     }
-    fn mapped(_: *gtk.Widget, self: *Focus) callconv(.c) void {
+    fn mapped(widget: *gtk.Widget, self: *Focus) callconv(.c) void {
         self.sync(false);
+        widget.queueDraw();
     }
     fn clicked(_: *gtk.GestureClick, _: c_int, _: f64, _: f64, self: *Focus) callconv(.c) void {
         if (self.windowActive() orelse false) {

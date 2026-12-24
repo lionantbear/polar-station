@@ -110,17 +110,29 @@ fn validate_common(
 }
 
 fn validate_file_mapping(mapping: &FileMappingSpec) -> Result<(), ResourceError> {
-    validate_path(&mapping.remote_path, "Remote path")?;
-    if !mapping.remote_path.starts_with('/') {
-        return Err(invalid("Remote File Mapping path must be absolute."));
+    mapping_path_problem(mapping).map_or(Ok(()), |(_, error)| Err(error))
+}
+
+pub(crate) fn mapping_path_problem(
+    mapping: &FileMappingSpec,
+) -> Option<(&'static str, ResourceError)> {
+    for (field, path, label) in [
+        ("remote_path", &mapping.remote_path, "Remote path"),
+        ("local_path", &mapping.local_path, "Local path"),
+    ] {
+        if let Err(error) = validate_path(path, label) {
+            return Some((field, error));
+        }
+        if !(path.starts_with('/') || field == "local_path" && path.starts_with("~/")) {
+            let message = if field == "remote_path" {
+                "Use an absolute remote path, such as /srv/design."
+            } else {
+                "Use an absolute local path or one beginning with ~/."
+            };
+            return Some((field, invalid(message)));
+        }
     }
-    validate_path(&mapping.local_path, "Local path")?;
-    if !(mapping.local_path.starts_with('/') || mapping.local_path.starts_with("~/")) {
-        return Err(invalid(
-            "Local File Mapping path must be absolute or explicitly home-relative.",
-        ));
-    }
-    Ok(())
+    None
 }
 
 fn validate_port_forward(forward: &PortForwardSpec) -> Result<(), ResourceError> {

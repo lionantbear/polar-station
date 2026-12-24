@@ -54,6 +54,12 @@ impl BrowsingConfiguration {
             self.info.error = "Choose an absolute browsing configuration path.".into();
             return false;
         }
+        self.select_content(path, text)
+    }
+    pub fn select_memory(&mut self, text: &str) -> bool {
+        self.select_content("", text)
+    }
+    fn select_content(&mut self, path: &str, text: &str) -> bool {
         match crate::perspectives::validate_configuration(text) {
             Ok(config) => {
                 if self.content != text {

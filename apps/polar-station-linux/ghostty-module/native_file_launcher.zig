@@ -1,9 +1,9 @@
 //! GTK system file opening. The shared Resource flow owns request semantics.
 const std = @import("std");
 const gtk = @import("gtk");
-const c = @cImport({ @cInclude("gtk/gtk.h"); });
+const c = @import("gtk_c");
 
-pub const Slot = enum { terminal, resources };
+pub const Slot = enum { terminal, resources, browser };
 pub const Callback = *const fn (?*anyopaque, []const u8, ?[]const u8, bool) void;
 const Operation = struct {
     slot: Slot,
@@ -13,7 +13,13 @@ const Operation = struct {
     cancellable: *c.GCancellable,
     reveal: bool,
 };
-var pending: [2]?*Operation = .{ null, null };
+var pending: [3]?*Operation = .{ null, null, null };
+
+pub fn cancelBrowser(context: *anyopaque) void {
+    if (pending[@intFromEnum(Slot.browser)]) |op| {
+        if (op.context == context) cancel(.browser);
+    }
+}
 
 pub fn cancel(slot: Slot) void {
     const index = @intFromEnum(slot);
@@ -24,18 +30,23 @@ pub fn cancel(slot: Slot) void {
 }
 
 pub fn start(slot: Slot, parent: *gtk.Window, path: []const u8, reveal: bool, id: []const u8, context: ?*anyopaque, callback: Callback) !void {
+    return launch(slot, parent, path, reveal, false, id, context, callback);
+}
+
+pub fn launch(slot: Slot, parent: *gtk.Window, path: []const u8, reveal: bool, ask: bool, id: []const u8, context: ?*anyopaque, callback: Callback) !void {
     cancel(slot);
     const allocator = std.heap.c_allocator;
     const op = try allocator.create(Operation);
     errdefer allocator.destroy(op);
     const copy = try allocator.dupe(u8, id);
     errdefer allocator.free(copy);
-    const path_z = try allocator.dupeZ(u8, path);
+    const path_z = try allocator.dupeSentinel(u8, path, 0);
     defer allocator.free(path_z);
     const file = c.g_file_new_for_path(path_z.ptr) orelse return error.FileCreationFailed;
     defer c.g_object_unref(file);
     const launcher = c.gtk_file_launcher_new(file) orelse return error.LauncherCreationFailed;
     defer c.g_object_unref(launcher);
+    if (ask) c.gtk_file_launcher_set_always_ask(launcher, 1);
     const cancellable = c.g_cancellable_new() orelse return error.CancellableCreationFailed;
     op.* = .{ .slot = slot, .id = copy, .context = context, .callback = callback, .cancellable = cancellable, .reveal = reveal };
     pending[@intFromEnum(slot)] = op;

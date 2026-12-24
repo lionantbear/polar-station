@@ -1,8 +1,13 @@
 //! Pure readiness composition. Inputs are observations from existing owners;
 //! this module does not perform checks, setup, authentication or I/O.
-use polar_station_protocol::{ConnectionsProjectionV1, SessionTargetToolsV1};
-use polar_station_resources::ResourcesControlProjection;
+use polar_station_protocol::{
+    ConnectionsProjectionV1, SessionTargetToolsV1,
+    SetupAuthenticationV1 as Auth,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use super::settings_navigation::HostService;
+use crate::dictate::ShortcutStatus;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,13 +24,15 @@ pub struct DiagnosticsFacts {
     pub connections: Option<ConnectionsProjectionV1>,
     #[serde(default)]
     pub tools: Vec<SessionTargetToolsV1>,
-    pub resources: Option<ResourcesControlProjection>,
     #[serde(default)]
     pub requested: Vec<RequestedCapability>,
     #[serde(default)]
     pub codex_settings: Option<polar_station_settings::CodexControlSettingsV1>,
     #[serde(default)]
     pub inspection_supported: Option<bool>,
+    /// None keeps the legacy all-host view. An empty set means no visible diagnostics.
+    #[serde(default)]
+    pub inspection_targets: Option<BTreeSet<String>>,
     #[serde(default)]
     pub voice: Option<VoiceDiagnosticsFacts>,
 }
@@ -48,14 +55,20 @@ pub enum DiagnosticPermission {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VoiceDiagnosticsFacts {
+    pub setup_trial_verified: bool,
     pub enabled: bool,
     pub microphone: DiagnosticPermission,
+    pub account_error: Option<String>,
+    pub account_checking: bool,
+    pub input_name: Option<String>,
     pub input_device: Option<polar_station_protocol::SessionToolStateV1>,
     pub account_signed_in: Option<bool>,
+    pub direct_asr: bool,
     pub service_available: Option<bool>,
-    pub storage_writable: Option<bool>,
     pub external_input_requested: bool,
     pub external_input_permission: DiagnosticPermission,
+    /// Present when the desktop combines global capture with external insertion.
+    pub global_shortcut: Option<ShortcutStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,7 +76,6 @@ pub struct VoiceDiagnosticsFacts {
 pub enum VoiceSetupSection {
     Account,
     Microphone,
-    Storage,
     Service,
     ExternalInput,
 }
@@ -95,9 +107,12 @@ pub enum DiagnosticAction {
         section: VoiceSetupSection,
     },
     RequestMicrophoneAccess,
+    TryDictate,
+    RetryDictateTrial { operation_id: String },
     OpenMicrophoneSettings,
     RequestExternalInputAccess,
     OpenExternalInputSettings,
+    OpenDictationKeyboardSettings,
     FocusSetup { setup_id:String },
     PrepareTools {
         target_id: String,
@@ -105,6 +120,8 @@ pub enum DiagnosticAction {
         codex: bool,
         codex_service: bool,
         claude: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        claude_login: bool,
     },
     EditConnection {
         target_id: String,
@@ -117,9 +134,7 @@ pub enum DiagnosticAction {
         target_id: String,
         endpoint_id: String,
     },
-    EditResource {
-        resource_id: String,
-    },
+    ManageServices { target_id: String, section: HostService },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +145,9 @@ pub struct DiagnosticRow {
     pub detail: String,
     pub action: Option<DiagnosticAction>,
     pub action_label: Option<String>,
+    /// Secondary line for a long explanation, never squeezed beside the title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,7 +158,20 @@ pub struct RemoteDiagnostics {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DictateSetupCard {
+    #[serde(default)]
+    pub verified: bool,
+    pub saved_trial_id: Option<String>,
+    pub account_checking: bool,
+    pub status: String,
+    pub hidden_rows: Vec<String>,
+    pub primary_row: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticsProjection {
+    #[serde(default)]
+    pub dictate_card: DictateSetupCard,
     pub local_title: String,
     pub remote_title: String,
     pub refresh_label: String,
@@ -148,6 +179,16 @@ pub struct DiagnosticsProjection {
     pub local: Vec<DiagnosticRow>,
     pub remote_setup: Vec<DiagnosticRow>,
     pub remote: Vec<RemoteDiagnostics>,
+    #[serde(default)]
+    pub remote_settings_hidden_rows: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub capability_sections: BTreeMap<String, String>,
+}
+
+impl DictateSetupCard {
+    pub(super) fn has_valid_receipt(&self, facts: &DiagnosticsFacts) -> bool {
+        self.status == "Ready to try" && facts.voice.as_ref().is_some_and(|voice| voice.setup_trial_verified)
+    }
 }
 
 pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
@@ -173,30 +214,17 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
         detail: host_detail.into(),
         action: host_action,
         action_label: None,
+        explanation: online.then(|| "Running on this computer".into()),
     }];
-    local.extend(tool_rows(facts, "local", online));
+    local.extend(tool_rows(facts, "local", "This computer", online));
     local.extend(voice_rows(facts, online));
-    local.push(DiagnosticRow {
-        id: "resource_settings".into(),
-        title: "Resources".into(),
-        state: if online {
-            DiagnosticState::Ready
-        } else {
-            DiagnosticState::Unknown
-        },
-        detail: "Manage the existing resource catalog and its local prerequisites.".into(),
-        action: online.then_some(DiagnosticAction::EditResource {
-            resource_id: String::new(),
-        }),
-        action_label: None,
-    });
     let mut remote_setup = vec![DiagnosticRow {
         id: "add_machine".into(),
         title: "Remote connections".into(),
         state: DiagnosticState::NotEnabled,
         detail: "Add a machine using the existing SSH connection settings.".into(),
         action: online.then_some(DiagnosticAction::AddMachineConnection),
-        action_label: None,
+        action_label: None, explanation: None,
     }];
     let mut remote = Vec::new();
     if let Some(connections) = &facts.connections {
@@ -237,54 +265,16 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
                 action: Some(DiagnosticAction::EditConnection {
                     target_id: machine.id.clone(),
                 }),
-                action_label: None,
+                action_label: None, explanation: None,
             }];
-            rows.extend(tool_rows(facts, &machine.id, reachable));
-            if let Some(resources) = &facts.resources {
-                for entry in resources
-                    .entries
-                    .iter()
-                    .filter(|e| e.enabled && e.execution_target_id == machine.id)
-                {
-                    use polar_station_resources::ResourceRuntimeState as State;
-                    let state = if !reachable {
-                        DiagnosticState::Unknown
-                    } else {
-                        match entry.status.state {
-                            State::Running => DiagnosticState::Ready,
-                            State::Disabled => DiagnosticState::NotEnabled,
-                            State::Starting | State::Recovering | State::Stopping => {
-                                DiagnosticState::Busy
-                            }
-                            State::WaitingForSsh => DiagnosticState::Offline,
-                            State::NeedsAttention => DiagnosticState::NeedsAttention,
-                            State::Stopped => DiagnosticState::Unknown,
-                        }
-                    };
-                    let detail = if reachable {
-                        entry.status.message.clone()
-                    } else {
-                        "Connection unavailable; current mapping state is unknown.".into()
-                    };
-                    rows.push(DiagnosticRow {
-                        id: format!("resource:{}", entry.id),
-                        title: entry.name.clone(),
-                        state,
-                        detail,
-                        action: Some(DiagnosticAction::EditResource {
-                            resource_id: entry.id.to_string(),
-                        }),
-                        action_label: None,
-                    });
-                }
-            }
+            rows.extend(tool_rows(facts, &machine.id, &machine.display_name, reachable));
             remote.push(RemoteDiagnostics {
                 id: machine.id.clone(),
                 name: machine.display_name.clone(),
                 rows,
             });
         }
-        for polar in &connections.polar_instances {
+        for polar in connections.polar_instances.iter().filter(|_| facts.inspection_targets.is_none()) {
             let row = DiagnosticRow {
                 id: format!("polar:{}", polar.id),
                 title: format!("Polar connection: {}", polar.display_name),
@@ -294,7 +284,7 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
                     target_id: polar.execution_target_id.clone(),
                     connection_id: polar.id.clone(),
                 }),
-                action_label: None,
+                action_label: None, explanation: None,
             };
             if polar.execution_target_id == "local" {
                 local.push(row)
@@ -314,7 +304,7 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
             }
         }
     }
-    if let Some(settings) = &facts.codex_settings {
+    if let Some(settings) = facts.codex_settings.as_ref().filter(|_| facts.inspection_targets.is_none()) {
         use polar_station_settings::CodexControlModeV1 as Mode;
         for endpoint in &settings.endpoints {
             let (id, name, detail) = match endpoint.control_mode {
@@ -347,7 +337,7 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
                     target_id: endpoint.execution_target_id.clone(),
                     endpoint_id: endpoint.id.clone(),
                 }),
-                action_label: None,
+                action_label: None, explanation: None,
             };
             if id == "local" {
                 local.push(row)
@@ -367,6 +357,7 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
         .chain(remote_setup.iter_mut())
         .chain(remote.iter_mut().flat_map(|host| host.rows.iter_mut()))
     {
+        if row.action_label.is_some() { continue; }
         row.action_label = row.action.as_ref().map(|action| {
             match action {
                 DiagnosticAction::ReconnectHost => "Retry connection",
@@ -378,32 +369,91 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
                     section: VoiceSetupSection::Microphone,
                 } => "Input device settings",
                 DiagnosticAction::EditVoiceSetup {
-                    section: VoiceSetupSection::Storage,
-                } => "Recording storage",
-                DiagnosticAction::EditVoiceSetup {
                     section: VoiceSetupSection::Service,
                 } => "Voice service settings",
                 DiagnosticAction::EditVoiceSetup {
                     section: VoiceSetupSection::ExternalInput,
                 } => "External input settings",
+                DiagnosticAction::TryDictate => "Try Dictate",
+                DiagnosticAction::RetryDictateTrial { .. } => "Retry transcription",
                 DiagnosticAction::RequestMicrophoneAccess => "Request microphone access",
                 DiagnosticAction::OpenMicrophoneSettings => "Open microphone settings",
                 DiagnosticAction::RequestExternalInputAccess => "Allow external input",
                 DiagnosticAction::OpenExternalInputSettings => "Open external input permissions",
+                DiagnosticAction::OpenDictationKeyboardSettings => "Open Keyboard Settings…",
                 DiagnosticAction::FocusSetup { .. } => "Show setup Pane",
-                DiagnosticAction::PrepareTools { tmux: true, .. } => "Install tmux",
+                DiagnosticAction::PrepareTools { tmux: true, .. } => "Setup",
                 DiagnosticAction::PrepareTools { codex: true, .. } => "Install Codex",
                 DiagnosticAction::PrepareTools { claude: true, .. } => "Install Claude",
                 DiagnosticAction::PrepareTools { .. } => "Set up tools",
                 DiagnosticAction::EditConnection { .. }
                 | DiagnosticAction::EditPolarConnection { .. } => "Connection settings",
                 DiagnosticAction::EditCodexEndpoint { .. } => "Codex settings",
-                DiagnosticAction::EditResource { .. } => "Resource settings",
+                DiagnosticAction::ManageServices { section, .. } => section.label(),
             }
             .into()
         });
     }
+    let mut capability_sections = BTreeMap::new();
+    for rows in std::iter::once(&mut local).chain(remote.iter_mut().map(|host| &mut host.rows)) {
+        project_capability_sections(rows, &mut capability_sections, facts.voice.as_ref().is_some_and(|v| v.global_shortcut.is_some()));
+    }
+    let mut card = DictateSetupCard { status: "Ready to try".into(), ..Default::default() };
+    for row in &mut local {
+        let blocked = matches!(row.state, DiagnosticState::NeedsAttention | DiagnosticState::NotEnabled | DiagnosticState::Missing | DiagnosticState::Offline);
+        let status = match row.id.as_str() {
+            "voice_microphone" => "Microphone access needed",
+            "voice_input_device" => "Microphone unavailable",
+            "voice_account" => "Account needed",
+            "voice_service" => "Voice service unavailable",
+            _ => continue,
+        };
+        if blocked && card.primary_row.is_none() {
+            card.status = status.into();
+            card.primary_row = Some(row.id.clone());
+        }
+        match row.id.as_str() {
+            "voice_microphone" | "voice_service" if row.state == DiagnosticState::Ready => card.hidden_rows.push(row.id.clone()),
+            "voice_input_device" => {
+                row.title = "Microphone".into();
+                if let Some(name) = facts.voice.as_ref().and_then(|facts| facts.input_name.as_ref()) { row.detail.clone_from(name); }
+                row.action_label = Some(if blocked { "Change input" } else { "Change" }.into());
+            }
+            "voice_account" => {
+                row.title = "Account".into();
+                if row.state == DiagnosticState::Ready { row.detail = "Account connected".into(); }
+                if let Some(voice) = &facts.voice {
+                    card.account_checking = voice.account_checking;
+                    if let Some(error) = &voice.account_error { row.detail.push('\n'); row.detail.push_str(error); }
+                }
+                row.action_label = (row.state != DiagnosticState::Ready).then(|| "Account settings".into());
+            }
+            _ => {}
+        }
+    }
+    if card.primary_row.is_none() && local.iter().any(|row|
+        matches!(row.id.as_str(), "voice_microphone" | "voice_input_device" | "voice_account" | "voice_service")
+        && row.state == DiagnosticState::Unknown)
+    { card.status = "Not tested".into(); }
+    if !online && card.primary_row.is_none() {
+        card.status = "Station Host unavailable".into();
+    } else if let Some(trial) = local.iter_mut().find(|row| row.id == "voice_trial") {
+        if card.primary_row.is_some() {
+            trial.action = None;
+            trial.action_label = None;
+            card.hidden_rows.push(trial.id.clone());
+        } else {
+            card.primary_row = Some(trial.id.clone());
+            trial.detail.clear();
+        }
+    }
+    let remote_settings_hidden_rows = remote.iter().flat_map(|host| &host.rows)
+        .filter(|row| matches!(row.action, Some(DiagnosticAction::EditConnection { .. }
+            | DiagnosticAction::EditCodexEndpoint { .. } | DiagnosticAction::EditPolarConnection { .. })))
+        .map(|row| row.id.clone())
+        .collect();
     DiagnosticsProjection {
+        dictate_card: card,
         local_title: "Local Diagnostics".into(),
         remote_title: "Remote Hosts".into(),
         refresh_label: "Refresh".into(),
@@ -411,6 +461,64 @@ pub fn project_diagnostics(facts: &DiagnosticsFacts) -> DiagnosticsProjection {
         local,
         remote_setup,
         remote,
+        remote_settings_hidden_rows,
+        capability_sections,
+    }
+}
+
+/// A service list is scoped to the inspected machine, including this computer.
+/// The standalone legacy directory still exposes individual endpoint editors.
+fn append_service_links(rows: &mut Vec<DiagnosticRow>, facts: &DiagnosticsFacts, target: &str) {
+    let instances = facts.connections.iter().flat_map(|c| &c.polar_instances)
+        .filter(|instance| instance.execution_target_id == target).count();
+    for (section, id, detail) in [
+        (HostService::Codex, "manage_endpoints", String::new()),
+        (HostService::Polar, "manage_instances", match instances {
+            0 => String::new(), 1 => "1 instance".into(), n => format!("{n} instances"),
+        })
+    ] {
+        rows.push(DiagnosticRow { id:id.into(), title:String::new(), state:DiagnosticState::Unknown, detail,
+            action:Some(DiagnosticAction::ManageServices {target_id:target.into(), section}), action_label:None, explanation:None });
+    }
+}
+
+fn project_capability_sections(
+    rows: &mut [DiagnosticRow],
+    sections: &mut BTreeMap<String, String>,
+    global_dictation: bool,
+) {
+    const CODEX: u8 = 4;
+    const CLAUDE: u8 = 5;
+    const DICTATE: u8 = 8;
+    let order = |id: &str| match id {
+        "station_host" => 0,
+        "connection" => 1,
+        "tmux" => 3,
+        "codex" | "codex_auth" | "codex_server" | "manage_endpoints" => CODEX,
+        "manage_instances" => 7,
+        "claude" | "claude_auth" => CLAUDE,
+        "voice_external_input" if !global_dictation => 7,
+        id if id.starts_with("voice_") => DICTATE,
+        _ => 7,
+    };
+    rows.sort_by_key(|row| order(&row.id));
+    for row in rows {
+        let section = match order(&row.id) {
+            CODEX => "Codex",
+            CLAUDE => "Claude Code",
+            DICTATE => "Dictate",
+            7 if row.id == "manage_instances" => "Polar",
+            3 => "Terminal",
+            _ => continue,
+        };
+        sections.entry(row.id.clone()).or_insert_with(|| section.into());
+        match row.id.as_str() {
+            "codex" | "claude" => row.title = "CLI".into(),
+            "codex_auth" | "claude_auth" => row.title = "Account".into(),
+            "codex_server" => row.title = "App Server".into(),
+            "voice_trial" => row.title = "Recording test".into(),
+            _ => {}
+        }
     }
 }
 
@@ -423,15 +531,22 @@ fn voice_rows(facts: &DiagnosticsFacts, host_online: bool) -> Vec<DiagnosticRow>
             .requested
             .iter()
             .any(|r| r.target_id == "local" && r.capability == "dictate");
-    let mut rows = vec![permission_row(
+    let mut microphone = permission_row(
         "voice_microphone",
         "Microphone permission",
         voice.microphone,
         required,
         false,
-    )];
+    );
+    if voice.global_shortcut.is_some() && microphone.action == Some(DiagnosticAction::RequestMicrophoneAccess) {
+        microphone.action_label = Some("Allow Microphone".into());
+    }
+    let mut rows = vec![microphone];
+    if let Some(shortcut) = voice.global_shortcut {
+        rows.push(global_dictation_row(voice, shortcut));
+    }
     let (state, detail) = match voice.input_device {
-        Some(Tool::Available) => (DiagnosticState::Ready, "The selected audio input is available; capture has not been tested."),
+        Some(Tool::Available) => (DiagnosticState::Ready, "The selected microphone is available."),
         Some(Tool::Missing) => (missing_state(required), "The selected audio input is unavailable. Select a connected microphone or the system default."),
         Some(Tool::Unavailable) => (DiagnosticState::Unknown, "Audio input devices could not be inspected."),
         None => (DiagnosticState::Unknown, "Audio input devices have not been checked."),
@@ -444,27 +559,39 @@ fn voice_rows(facts: &DiagnosticsFacts, host_online: bool) -> Vec<DiagnosticRow>
         action: Some(DiagnosticAction::EditVoiceSetup {
             section: VoiceSetupSection::Microphone,
         }),
-        action_label: None,
+        action_label: None, explanation: None,
     });
     for (id,title,observation,section,ready,missing) in [
         ("voice_account","Dictate account",voice.account_signed_in,VoiceSetupSection::Account,
          "An account is connected. Transcription has not been tested.",
          "Connect an account to transcribe recordings. No Codex command-line installation is required."),
         ("voice_service","Voice service",voice.service_available,VoiceSetupSection::Service,
-         "The local Voice service is available. This does not verify the remote transcription provider.",
+         "The local Voice service is available.",
          "The local Voice service is unavailable. Check its setup before recording."),
-        ("voice_storage","Recording storage",voice.storage_writable,VoiceSetupSection::Storage,
-         "The recording store is available for saving audio.",
-         "Recordings cannot be saved to the configured store. Check its access and available space."),
     ] {
+        if id == "voice_account" && voice.direct_asr && host_online {
+            rows.push(DiagnosticRow {
+                id:id.into(), title:"Transcription API".into(), state:DiagnosticState::Ready,
+                detail:"Direct API selected. Run a recording to test transcription. Account editing still requires sign-in.".into(),
+                action:None, action_label:None, explanation:None,
+            });
+            continue;
+        }
         let (state,detail) = match observation.filter(|_|host_online) {
             Some(true)=>(DiagnosticState::Ready,ready),
             Some(false)=>(missing_state(required),missing),
             None=>(DiagnosticState::Unknown,if host_online {"Not checked on this computer."}else{"Station Host is unreachable; current service status is unknown."}),
         };
-        rows.push(DiagnosticRow {id:id.into(),title:title.into(),state,detail:detail.into(),action:Some(DiagnosticAction::EditVoiceSetup {section}),action_label:None});
+        rows.push(DiagnosticRow {id:id.into(),title:title.into(),state,detail:detail.into(),action:Some(DiagnosticAction::EditVoiceSetup {section}),action_label:None, explanation:None});
     }
-    if voice.external_input_requested {
+    if host_online {
+        rows.push(DiagnosticRow {
+            id: "voice_trial".into(), title: "Dictate".into(), state: DiagnosticState::Unknown,
+            detail: "Not tested. Say a short sentence to check recording and transcription.".into(),
+            action: Some(DiagnosticAction::TryDictate), action_label: None, explanation: None,
+        });
+    }
+    if voice.external_input_requested && voice.global_shortcut.is_none() {
         rows.push(permission_row(
             "voice_external_input",
             "External input permission",
@@ -474,6 +601,49 @@ fn voice_rows(facts: &DiagnosticsFacts, host_online: bool) -> Vec<DiagnosticRow>
         ));
     }
     rows
+}
+
+/// Optional: this row never participates in the local recording prerequisites.
+fn global_dictation_row(voice: &VoiceDiagnosticsFacts, shortcut: ShortcutStatus) -> DiagnosticRow {
+    use DiagnosticAction as Action;
+    use DiagnosticPermission as Permission;
+    const HELP: &str = "Use a shortcut to start dictation in another app and insert the transcript into the active text field.";
+    let mut row = DiagnosticRow {
+        id: "voice_external_input".into(),
+        title: "Global dictation · Optional".into(),
+        state: DiagnosticState::NotEnabled,
+        detail: HELP.into(),
+        action: None,
+        action_label: None,
+        explanation: None,
+    };
+    let (action, label) = match (voice.microphone, voice.external_input_permission, shortcut) {
+        (Permission::Restricted, _, _) | (_, Permission::Restricted, _) => {
+            row.explanation = Some("Access is restricted by macOS.".into());
+            return row;
+        }
+        (Permission::Denied, _, _) => (Action::OpenMicrophoneSettings, "Open microphone settings"),
+        (Permission::Granted, Permission::Denied, _) => {
+            (Action::OpenExternalInputSettings, "Open Accessibility Settings…")
+        }
+        (Permission::Granted, Permission::Granted, ShortcutStatus::Ready) => {
+            row.state = DiagnosticState::Ready;
+            row.detail.clear();
+            return row;
+        }
+        (Permission::Granted, Permission::Granted, ShortcutStatus::FnSetupRequired) => {
+            row.explanation = Some(shortcut.label().into());
+            (Action::OpenDictationKeyboardSettings, "Open Keyboard Settings…")
+        }
+        (Permission::Granted, Permission::Granted, _) => {
+            row.explanation = Some(shortcut.label().into());
+            (Action::RequestExternalInputAccess, "Retry shortcut")
+        }
+        _ => (Action::RequestExternalInputAccess, "Enable Global Dictation…"),
+    };
+    row.action = Some(action);
+    row.action_label = Some(label.into());
+    row
 }
 
 fn missing_state(required: bool) -> DiagnosticState {
@@ -547,11 +717,11 @@ fn permission_row(
         state,
         detail: detail.into(),
         action,
-        action_label: None,
+        action_label: None, explanation: None,
     }
 }
 
-fn tool_rows(facts: &DiagnosticsFacts, target: &str, reachable: bool) -> Vec<DiagnosticRow> {
+fn tool_rows(facts: &DiagnosticsFacts, target: &str, name: &str, reachable: bool) -> Vec<DiagnosticRow> {
     use polar_station_protocol::SessionToolStateV1 as Tool;
     let tools = if reachable {
         facts.tools.iter().find(|t| t.execution_target_id == target)
@@ -564,41 +734,35 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, reachable: bool) -> Vec<Dia
         ("codex", "Codex", tools.map(|t| t.codex), true),
         ("claude", "Claude Code", tools.and_then(|t| t.claude), true),
     ] {
-        let required = facts
-            .requested
-            .iter()
-            .any(|r| r.target_id == target && r.capability == id)
-            || (id == "codex"
-                && facts.codex_settings.as_ref().is_some_and(|settings| {
-                    settings.enabled
-                        && settings.endpoints.iter().any(|e| {
-                            e.execution_target_id == target
-                                && e.control_mode
-                                    != polar_station_settings::CodexControlModeV1::RemoteHost
-                        })
-                }));
+        // A configured endpoint or an enabled controller is not an install request.
+        let required = !optional || facts.requested.iter()
+            .any(|r| r.target_id == target && r.capability == id);
         let (state, detail, action) = match state {
-            Some(Tool::Available) => (
-                DiagnosticState::Ready,
-                if id == "tmux" {
-                    "Executable available."
-                } else {
-                    "Executable available. Authentication is checked separately."
-                },
-                None,
-            ),
+            Some(Tool::Available) if id == "tmux" => {
+                use polar_station_protocol::TmuxSetupV1;
+                let setup = || tools.filter(|t| t.native_setup).map(|_| DiagnosticAction::PrepareTools {
+                    target_id: target.into(), tmux: true, codex: false, codex_service: false,
+                    claude: false, claude_login: false,
+                });
+                match tools.and_then(|t| t.tmux_setup) {
+                    Some(TmuxSetupV1::NeedsSetup) => (DiagnosticState::NeedsAttention, "Needs setup", setup()),
+                    Some(TmuxSetupV1::PendingSwitch) => (DiagnosticState::Ready, "Pending switch", setup()),
+                    _ => (DiagnosticState::Ready, "Ready", None),
+                }
+            }
+            Some(Tool::Available) => (DiagnosticState::Ready, "Installed", None),
             Some(Tool::Missing) => (
-                if optional && !required {
+                if !required {
                     DiagnosticState::NotEnabled
                 } else {
                     DiagnosticState::Missing
                 },
-                if tools.is_some_and(|tool|!tool.native_setup) {
-                    "Not installed. Update this Station Host to install in an interactive Shell Pane."
-                } else if optional && !required {
-                    "Not installed; available to set up."
+                if id == "tmux" {
+                    "Missing"
+                } else if tools.is_some_and(|tool|tool.native_setup) && !required {
+                    "Optional"
                 } else {
-                    "Required on this machine for the requested capability."
+                    "Not installed"
                 },
                 tools.filter(|tool|tool.native_setup).map(|_|DiagnosticAction::PrepareTools {
                     target_id: target.into(),
@@ -606,6 +770,7 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, reachable: bool) -> Vec<Dia
                     codex: id == "codex",
                     codex_service: false,
                     claude: id == "claude",
+                    claude_login: false,
                 }),
             ),
             Some(Tool::Unavailable) => (
@@ -625,7 +790,7 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, reachable: bool) -> Vec<Dia
             }
             None => (
                 DiagnosticState::Unknown,
-                "Not checked on this machine.",
+                "Not checked",
                 None,
             ),
         };
@@ -635,24 +800,102 @@ fn tool_rows(facts: &DiagnosticsFacts, target: &str, reachable: bool) -> Vec<Dia
             state,
             detail: detail.into(),
             action,
-            action_label: None,
+            action_label: None, explanation: None,
         });
     }
-    for (id, title) in [
-        ("codex_auth", "Codex authentication"),
-        ("codex_server", "Codex App Server"),
-        ("claude_auth", "Claude authentication"),
-    ] {
+    if let Some(tools) = tools.filter(|_| reachable) {
+        let checks = tools.setup_checks.as_ref();
+        let codex_auth = checks.and_then(|checks| checks.codex_auth);
+        let codex_server = checks.and_then(|checks| checks.codex_server_ready);
+        let claude_auth = checks.and_then(|checks| checks.claude_auth);
+        let repair_codex = (tools.native_setup && tools.codex_control_enabled && tools.codex == Tool::Available)
+            .then(|| DiagnosticAction::PrepareTools {
+                target_id: target.into(), tmux: false, codex: true, codex_service: true,
+                claude: false, claude_login: false,
+            });
+        // Signing in also prepares the daemon. Offer that request only once in Codex.
+        let (sign_in, start_server) = if codex_auth == Some(Auth::SignInRequired) {
+            (repair_codex, None)
+        } else if codex_server == Some(false) {
+            (None, repair_codex)
+        } else {
+            (None, None)
+        };
+        rows.push(authentication_row("codex_auth", "Codex account", codex_auth, sign_in));
+        let (state, detail) = match codex_server {
+            Some(true) => (DiagnosticState::Ready, "Connected"),
+            Some(false) => (DiagnosticState::NeedsAttention, "Could not connect to the default App Server."),
+            None => (DiagnosticState::Unknown, "Not checked"),
+        };
         rows.push(DiagnosticRow {
-            id: id.into(),
-            title: title.into(),
-            state: DiagnosticState::Unknown,
-            detail: "Not verified.".into(),
-            action: None,
-            action_label: None,
+            id: "codex_server".into(), title: "Codex App Server".into(), state, detail: detail.into(),
+            action_label: start_server.as_ref().map(|_| "Set up App Server".into()),
+            action: start_server, explanation: None,
         });
+        let claude_login = (tools.native_setup && claude_auth == Some(Auth::SignInRequired))
+            .then(|| DiagnosticAction::PrepareTools {
+                target_id: target.into(), tmux: false, codex: false, codex_service: false,
+                claude: true, claude_login: true,
+            });
+        rows.push(authentication_row("claude_auth", "Claude authentication", claude_auth, claude_login));
+        if tools.codex == Tool::Missing {
+            rows.retain(|row| !matches!(row.id.as_str(), "codex_auth" | "codex_server"));
+        }
+        if tools.claude == Some(Tool::Missing) {
+            rows.retain(|row| row.id != "claude_auth");
+        }
+    } else {
+        for id in ["codex_auth", "codex_server", "claude_auth"] {
+            rows.push(DiagnosticRow {
+                id: id.into(), title: String::new(), state: DiagnosticState::Unknown,
+                detail: "Not checked".into(), explanation: None, action: None, action_label: None,
+            });
+        }
+    }
+    for row in &mut rows {
+        if row.state == DiagnosticState::Unknown && row.detail != "Not checked" {
+            row.explanation = Some(std::mem::replace(&mut row.detail, "Not checked".into()));
+        } else if row.id == "codex_server" && row.state == DiagnosticState::NeedsAttention {
+            let reason = std::mem::replace(&mut row.detail, "Unavailable".into());
+            row.explanation.get_or_insert(reason);
+        } else if matches!(row.state, DiagnosticState::Missing | DiagnosticState::NotEnabled) {
+            if tools.is_some_and(|tool| !tool.native_setup) {
+                row.explanation = Some("Update this Station Host to install in an interactive Shell Pane.".into());
+            } else if row.id == "tmux" && tools.is_some_and(|t|t.tmux_setup.is_none()) {
+                let size = tools.and_then(|tool| tool.setup_checks.as_ref())
+                    .and_then(|checks| checks.tmux_archive_bytes)
+                    .map(|bytes| format!(" · {:.1} MiB", bytes as f64 / 1_048_576.0))
+                    .unwrap_or_default();
+                let machine = if target == "local" { "this computer" } else { name };
+                row.explanation = Some(format!("Required for Shell on {machine}{size}."));
+            }
+        }
+    }
+    if facts.inspection_targets.is_some() {
+        append_service_links(&mut rows, facts, target);
     }
     rows
+}
+
+fn authentication_row(
+    id: &str,
+    title: &str,
+    observation: Option<Auth>,
+    action: Option<DiagnosticAction>,
+) -> DiagnosticRow {
+    let (state, detail) = match observation {
+        Some(Auth::Ready) => (DiagnosticState::Ready, "Signed in"),
+        Some(Auth::SignInRequired) => (DiagnosticState::NeedsAttention, "Sign in required"),
+        Some(Auth::Unsupported) => (DiagnosticState::Unknown, "This CLI does not support the account check."),
+        Some(Auth::CheckFailed) => (DiagnosticState::Unknown, "Could not check account status on this machine."),
+        None => (DiagnosticState::Unknown, "Not checked"),
+    };
+    let action_label = action.as_ref().map(|_| {
+        if id == "claude_auth" { "Sign in to Claude" } else { "Sign in to Codex" }.into()
+    });
+    DiagnosticRow {
+        id: id.into(), title: title.into(), state, detail: detail.into(), action, action_label, explanation: None,
+    }
 }
 
 

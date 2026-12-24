@@ -5,21 +5,69 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[features]
+tunnel-rtc = ["tunnel-io", "polar-tunnel/rtc", "rendezvous"]
+rendezvous = ["pairing-frames", "dep:webrtc", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:webpki-roots", "dep:uuid"]
+tunnel-wss = ["tunnel-io", "polar-tunnel/wss"]
+tunnel-io = ["dep:polar-tunnel"]
+default = ["desktop"]
+desktop = ["dep:polar-station-workspace", "dep:polar-dictate", "dep:polar-local-access-contract", "dep:polar-local-access-runtime", "dep:polar-runtime-paths", "dep:polar-tmux-types", "dep:tempfile", "dep:tracing", "dep:async-trait"]
+desktop-pairing = ["desktop", "dep:qrcode", "polar-station-protocol/mobile-pairing"]
+pairing-frames = ["polar-station-protocol/mobile-pairing"]
+keyboard = ["dep:toml", "dep:sha2", "dep:tempfile", "polar-station-protocol/mobile-terminal"]
+station-mobile = [
+    "dep:polar-tunnel", "dep:russh-sftp",
+    "keyboard",
+    "pairing-frames",
+    "dep:polar-connect-recovery", "dep:polar-system-events", "dep:polar-connect-race",
+    "dep:polar-edge-presentation",
+    "dep:polar-pki",
+    "dep:rand_core",
+    "dep:rustls-pki-types",
+    "dep:rusqlite",
+    "dep:tokio-rustls",
+    "dep:tokio-tungstenite",
+    "dep:uuid",
+    "dep:zeroize",
+    "polar-station-protocol/mobile-terminal",
+]
+
 [dependencies]
+webpki-roots = { version = "1", optional = true }
+webrtc = { version = "=0.17.2", optional = true }
+polar-tunnel = { workspace = true, features = ["wss"], optional = true }
+russh-sftp = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+toml = { workspace = true, optional = true }
+polar-edge-presentation = { workspace = true, optional = true }
+polar-connect-recovery = { workspace = true, optional = true }
+polar-system-events = { workspace = true, optional = true }
+polar-connect-race = { workspace = true, optional = true }
 anyhow.workspace = true
-async-trait.workspace = true
+async-trait = { workspace = true, optional = true }
 futures-util = "0.3"
-polar-local-access-runtime.workspace = true
-polar-local-access-contract.workspace = true
-polar-runtime-paths.workspace = true
+polar-local-access-runtime = { workspace = true, optional = true }
+polar-local-access-contract = { workspace = true, optional = true }
+polar-runtime-paths = { workspace = true, optional = true }
 polar-station-protocol.workspace = true
-polar-tmux-types.workspace = true
+polar-tmux-types = { workspace = true, optional = true }
 polar-station-session.workspace = true
-polar-dictate.workspace = true
-serde.workspace = true
+polar-station-workspace = { workspace = true, optional = true }
+polar-dictate = { workspace = true, optional = true }
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 tokio.workspace = true
-tracing.workspace = true
-tempfile = "3"
+tracing = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
 polar-identity.workspace = true
 libc = "0.2"
+polar-pki = { workspace = true, optional = true }
+rand_core = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, features = ["std"], optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, features = ["ring"], optional = true }
+tokio-tungstenite = { version = "0.24", optional = true }
+uuid = { workspace = true, optional = true }
+zeroize = { version = "1.8", optional = true }
+qrcode = { version = "0.14", default-features = false, optional = true }
+

@@ -4,8 +4,6 @@ use std::io::{self, BufRead, Write};
 use serde::{Deserialize, Serialize};
 use serde_json::{from_str as json_from_str, to_string as json_to_string};
 
-pub mod endpoint_hint_policy;
-pub use endpoint_hint_policy::*;
 pub mod listener;
 pub use listener::ListenerBindPolicy;
 

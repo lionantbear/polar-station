@@ -3,6 +3,10 @@ use crate::{HostDatabase, StoreError};
 use polar_station_inbox::{CodexCompletion, CodexCompletionCursor};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
+mod thread_binding;
+mod run_profile;
+pub use thread_binding::ThreadBinding;
+
 const COMPLETION_SELECT: &str =
     "SELECT payload_json FROM station_inbox_message WHERE record_kind='codex_completion'
                 AND (created_at_ms<?1 OR (created_at_ms=?1 AND (?2 IS NULL OR id<?2)))
@@ -111,6 +115,8 @@ pub struct ImessageReceiptRow {
 #[derive(Clone)]
 pub struct SqliteCodexStore {
     pub(super) database: HostDatabase,
+    // Explicit bindings to unmanaged $IDs are valid only in this running Host.
+    transient: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
 }
 
 /// Join an existing settings transaction; never leave revisions partly advanced.
@@ -130,59 +136,148 @@ pub fn advance_codex_binding_revisions(tx: &rusqlite::Transaction<'_>) -> rusqli
 impl SqliteCodexStore {
     pub fn from_database(database: HostDatabase) -> Result<Self, StoreError> {
         database.runtime()?;
-        Ok(Self { database })
+        Ok(Self {
+            database,
+            transient: Default::default(),
+        })
     }
 
-    /// Uses a revision condition, including revision zero for first insertion.
+    /// Channel revisions change independently of terminal identity.
     pub fn save_binding(
         &self,
         expected_revision: i64,
         row: CodexBindingRow,
     ) -> Result<bool, StoreError> {
-        Ok(self.database.runtime()?.write_blocking(move |db| {
-            db.execute("INSERT INTO station_codex_binding(id,owner_host_id,revision,session_key,endpoint_id,thread_id,enabled,telegram_destination_ref,imessage_enabled,bound_at_ms)
-                SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10 WHERE ?3=?11+1 AND (?11=0 OR EXISTS(SELECT 1 FROM station_codex_binding WHERE id=?1 AND revision=?11))
-                ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,session_key=excluded.session_key,endpoint_id=excluded.endpoint_id,thread_id=excluded.thread_id,enabled=excluded.enabled,telegram_destination_ref=excluded.telegram_destination_ref,imessage_enabled=excluded.imessage_enabled,bound_at_ms=excluded.bound_at_ms
-                WHERE station_codex_binding.revision=?11 AND station_codex_binding.owner_host_id=excluded.owner_host_id",
-                params![row.id,row.owner_host_id,row.revision,row.session_key,row.endpoint_id,row.thread_id,row.enabled,row.telegram_destination_ref,row.imessage_enabled,row.bound_at_ms,expected_revision])
-        })? == 1)
+        let id = row.id.clone();
+        let key = row.session_key.clone();
+        let saved = self.database.runtime()?.write_blocking(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("INSERT INTO station_agent_session(kind,owner_host_id,endpoint_id,thread_id)
+              VALUES('codex',?1,?2,?3) ON CONFLICT DO NOTHING",params![row.owner_host_id,row.endpoint_id,row.thread_id])?;
+            let updated = tx.execute("INSERT INTO station_codex_binding(id,agent_session_id,revision,enabled,telegram_destination_ref,imessage_enabled,bound_at_ms)
+              SELECT ?1,a.id,?2,?3,?4,?5,?6 FROM station_agent_session a
+              WHERE a.kind='codex' AND a.owner_host_id=?7 AND a.endpoint_id=?8 AND a.thread_id=?9
+                AND ?2=?10+1 AND (?10=0 OR EXISTS(SELECT 1 FROM station_codex_binding WHERE id=?1 AND revision=?10))
+              ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,
+              telegram_destination_ref=excluded.telegram_destination_ref,imessage_enabled=excluded.imessage_enabled,bound_at_ms=excluded.bound_at_ms
+              WHERE station_codex_binding.revision=?10 AND station_codex_binding.agent_session_id=excluded.agent_session_id",
+              params![row.id,row.revision,row.enabled,row.telegram_destination_ref,row.imessage_enabled,row.bound_at_ms,
+                      row.owner_host_id,row.endpoint_id,row.thread_id,expected_revision])?;
+            if updated != 1 || (row.enabled && !Self::link(&tx, &row.id, &row.session_key)?) {
+                return Ok(false);
+            }
+            tx.commit()?;
+            Ok(true)
+        })?;
+        if saved {
+            self.note_transient(id, key)?;
+        }
+        Ok(saved)
     }
 
-    /// Terminal presentation association cannot revoke original-thread channel receipts.
+    fn managed(key: &str) -> Option<(String, String)> {
+        let parsed = serde_json::from_str::<serde_json::Value>(key).ok()?;
+        let id = parsed["tmux_session_id"]
+            .as_str()?
+            .strip_prefix("station-session-")?;
+        Some((
+            parsed["execution_target"].as_str()?.to_owned(),
+            id.to_owned(),
+        ))
+    }
+
+    fn link(tx: &rusqlite::Transaction<'_>, binding: &str, key: &str) -> rusqlite::Result<bool> {
+        let Some((target, id)) = Self::managed(key) else {
+            return Ok(true);
+        };
+        // Do not promote a candidate to a runnable recipe or move another
+        // conversation's terminal. SessionLifecycle verifies it on the target.
+        tx.execute(
+            "INSERT INTO station_terminal(id,target_id,agent_session_id)
+            SELECT ?1,?2,agent_session_id FROM station_codex_binding WHERE id=?3
+            ON CONFLICT(id) DO NOTHING",
+            params![id, target, binding],
+        )?;
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM station_terminal t JOIN station_codex_binding b
+            ON b.agent_session_id=t.agent_session_id WHERE t.id=?1 AND t.target_id=?2 AND b.id=?3)",
+            params![id, target, binding],
+            |r| r.get(0),
+        )
+    }
+
+    fn note_transient(&self, id: String, key: String) -> Result<(), StoreError> {
+        let mut live = self.transient.lock().map_err(|_| StoreError::Poisoned)?;
+        live.remove(&id);
+        if key != "null" && Self::managed(&key).is_none() {
+            live.retain(|_, v| *v != key);
+            live.insert(id, key);
+        }
+        Ok(())
+    }
+
+    fn presentation(&self, mut row: CodexBindingRow) -> Result<CodexBindingRow, StoreError> {
+        if row.session_key == "null" {
+            if let Some(key) = self
+                .transient
+                .lock()
+                .map_err(|_| StoreError::Poisoned)?
+                .get(&row.id)
+            {
+                row.session_key.clone_from(key);
+            }
+        }
+        Ok(row)
+    }
+
+    /// A successful placement link must survive reopening the database.
     pub fn associate_session(
         &self,
         id: String,
         expected_revision: i64,
         session_key: String,
     ) -> Result<bool, StoreError> {
-        self.database.runtime()?.write_blocking(move |db| {
+        if session_key != "null" && Self::managed(&session_key).is_none() {
+            return Ok(false);
+        }
+        self.observe_session(id, expected_revision, session_key)
+    }
+
+    /// Monitor-only discovery may track an external terminal for this process.
+    pub fn observe_session(
+        &self,
+        id: String,
+        expected_revision: i64,
+        session_key: String,
+    ) -> Result<bool, StoreError> {
+        let binding = id.clone();
+        let key = session_key.clone();
+        let saved = self.database.runtime()?.write_blocking(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM station_codex_binding WHERE id=?1 AND revision=?2 AND enabled=1)", params![id, expected_revision], |r| r.get(0))?;
-            if !current { return Ok(false); }
-            if session_key != "null" {
-                tx.execute("UPDATE station_codex_binding SET session_key='null' WHERE session_key=?1 AND enabled=1", [&session_key])?;
+            let current: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM station_codex_binding WHERE id=?1 AND revision=?2 AND enabled=1)", params![binding, expected_revision], |r| r.get(0))?;
+            if !current || !Self::link(&tx, &binding, &key)? {
+                return Ok(false);
             }
-            tx.execute("UPDATE station_codex_binding SET session_key=?1 WHERE id=?2", params![session_key,id])?;
             tx.commit()?;
             Ok(true)
-        }).map_err(Into::into)
+        })?;
+        if saved {
+            self.note_transient(id, session_key)?;
+        }
+        Ok(saved)
     }
 
-    /// Exact primary-key lookup; policy checks remain with the Host.
     pub fn binding(&self, id: &str) -> Result<Option<CodexBindingRow>, StoreError> {
         let id = id.to_owned();
-        Ok(self.database.runtime()?.read_blocking(move |db| {
-            db.prepare_cached("SELECT id,owner_host_id,revision,session_key,endpoint_id,thread_id,enabled,telegram_destination_ref,imessage_enabled,bound_at_ms FROM station_codex_binding WHERE id=?1")?
-                .query_row([id], decode_binding).optional()
-        })?)
-    }
-
-    pub fn bindings(&self) -> Result<Vec<CodexBindingRow>, StoreError> {
-        Ok(self.database.runtime()?.read_blocking(|db| {
-            let mut q=db.prepare("SELECT id,owner_host_id,revision,session_key,endpoint_id,thread_id,enabled,telegram_destination_ref,imessage_enabled,bound_at_ms FROM station_codex_binding ORDER BY id")?;
-            let rows = q.query_map([], decode_binding)?;
-            rows.collect()
-        })?)
+        self.database
+            .runtime()?
+            .read_blocking(move |db| {
+                db.prepare_cached("SELECT * FROM station_binding_read WHERE id=?1")?
+                    .query_row([id], decode_binding)
+                    .optional()
+            })?
+            .map(|r| self.presentation(r))
+            .transpose()
     }
 
     pub fn insert_submission(&self, row: CodexSubmissionRow) -> Result<bool, StoreError> {
@@ -202,7 +297,7 @@ impl SqliteCodexStore {
         rows: Vec<CodexSubmissionRow>,
     ) -> Result<(), StoreError> {
         self.database.runtime()?.write_blocking(move |db| {
-            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             for row in rows { insert_submission(&tx, &row)?; }
             tx.execute("INSERT INTO station_telegram_cursor(bot_id,next_offset,updated_at_ms) VALUES (?1,?2,?3)
                 ON CONFLICT(bot_id) DO UPDATE SET next_offset=max(next_offset,excluded.next_offset),updated_at_ms=excluded.updated_at_ms", params![bot_id,next_offset,now_ms])?;
@@ -318,7 +413,7 @@ impl SqliteCodexStore {
         checkpoint: CodexCheckpointRow,
         notifications: Vec<CodexNotificationRow>,
     ) -> Result<(), StoreError> {
-        self.record_completion_with_inbox(checkpoint, notifications, None)
+        self.record_completion_with_inbox(checkpoint, notifications, None).map(|_| ())
     }
 
     pub fn record_completion_with_inbox(
@@ -326,7 +421,7 @@ impl SqliteCodexStore {
         checkpoint: CodexCheckpointRow,
         notifications: Vec<CodexNotificationRow>,
         completion: Option<CodexCompletion>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let inbox = completion
             .map(|record| {
                 record.validate()?;
@@ -337,23 +432,60 @@ impl SqliteCodexStore {
                 ))
             })
             .transpose()?;
-        self.database.runtime()?.write_blocking(move |db| {
-            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let accepted=self.database.runtime()?.write_blocking(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             if let Some((id, created, payload)) = inbox {
-                tx.execute("INSERT INTO station_inbox_message(id,created_at_ms,payload_json,record_kind) VALUES (?1,?2,?3,'codex_completion') ON CONFLICT(id) DO NOTHING", params![id, created, payload])?;
+                let current:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM station_codex_binding WHERE id=?1 AND enabled=1 AND revision=?2)",
+                    params![checkpoint.binding_id, checkpoint.binding_revision],|r|r.get(0))?;
+                if !current {return Err(rusqlite::Error::QueryReturnedNoRows);}
+                let inserted=tx.execute("INSERT INTO station_inbox_message(id,created_at_ms,payload_json,record_kind) VALUES (?1,?2,?3,'codex_completion') ON CONFLICT(id) DO NOTHING", params![id, created, payload])?;
+                // Duplicate facts cannot replace a checkpoint or acquire a new
+                // destination after a routing change.
+                if inserted == 0 {return Ok(false);}
             }
             for row in notifications { insert_notification(&tx,&row)?; }
             tx.execute("INSERT INTO station_codex_checkpoint(binding_id,binding_revision,last_reconciled_turn,bound_at_ms,reconcile_status) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(binding_id) DO UPDATE SET binding_revision=excluded.binding_revision,last_reconciled_turn=excluded.last_reconciled_turn,bound_at_ms=excluded.bound_at_ms,reconcile_status=excluded.reconcile_status",
                 params![checkpoint.binding_id,checkpoint.binding_revision,checkpoint.last_reconciled_turn,checkpoint.bound_at_ms,checkpoint.reconcile_status])?;
-            tx.commit()
+            tx.commit()?;
+            Ok(true)
         })?;
-        Ok(())
+        Ok(accepted)
+    }
+
+    pub fn completion(&self, owner: &str, id: &str) -> Result<Option<CodexCompletion>, StoreError> {
+        let owner = owner.to_owned();
+        let id = id.to_owned();
+        let payload = self.database.runtime()?.read_blocking(move |db| {
+            db.query_row(
+                "SELECT payload_json FROM station_inbox_message WHERE record_kind='codex_completion'
+                 AND id=?1 AND json_extract(payload_json,'$.origin.owner_host_id')=?2",
+                params![id, owner],
+                |row| row.get::<_, String>(0),
+            ).optional()
+        })?;
+        payload
+            .map(|payload| {
+                let completion: CodexCompletion = serde_json::from_str(&payload)?;
+                completion.validate()?;
+                Ok(completion)
+            })
+            .transpose()
     }
 
     pub fn completions(
         &self,
         before: Option<CodexCompletionCursor>,
         limit: usize,
+        owner: &str,
+        endpoint: Option<&str>,
+    ) -> Result<Vec<CodexCompletion>, StoreError> {
+        self.completion_records(before, limit.clamp(1, 33) as i64, owner, endpoint)
+    }
+
+    fn completion_records(
+        &self,
+        before: Option<CodexCompletionCursor>,
+        limit: i64,
         owner: &str,
         endpoint: Option<&str>,
     ) -> Result<Vec<CodexCompletion>, StoreError> {
@@ -364,7 +496,6 @@ impl SqliteCodexStore {
         let before_id = before.map(|c| c.id.as_str().to_owned());
         let owner = owner.to_owned();
         let endpoint = endpoint.map(str::to_owned);
-        let limit = limit.clamp(1, 33) as i64;
         let payloads = self.database.runtime()?.read_blocking(move |db| {
             let mut q = db.prepare(COMPLETION_SELECT)?;
             let rows = q.query_map(
@@ -381,6 +512,29 @@ impl SqliteCodexStore {
                 Ok(record)
             })
             .collect()
+    }
+
+    pub fn latest_success_by_thread(
+        &self,
+        owner: &str,
+    ) -> Result<std::collections::BTreeMap<(String, String), u64>, StoreError> {
+        let owner = owner.to_owned();
+        let completed = self.database.runtime()?.read_blocking(move |db| {
+            let mut query = db.prepare(
+                "SELECT json_extract(payload_json,'$.origin.execution_target_id'),
+                        json_extract(payload_json,'$.origin.thread_id'), MAX(created_at_ms)
+                 FROM station_inbox_message
+                 WHERE record_kind='codex_completion'
+                   AND json_extract(payload_json,'$.origin.owner_host_id')=?1
+                   AND json_extract(payload_json,'$.status')='completed'
+                 GROUP BY 1, 2",
+            )?;
+            let rows = query.query_map([owner], |row| {
+                Ok(((row.get(0)?, row.get(1)?), row.get::<_, i64>(2)?.max(0) as u64))
+            })?;
+            rows.collect::<rusqlite::Result<_>>()
+        })?;
+        Ok(completed)
     }
 
     /// Two SELECTs in one read transaction, independent of page length.
@@ -573,7 +727,7 @@ impl SqliteCodexStore {
     /// Erase transient text and resolved history; retain uncertain write identities.
     pub fn expire_transient_text(&self, now_ms: i64) -> Result<(), StoreError> {
         self.database.runtime()?.write_blocking(move |db| {
-            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("UPDATE station_codex_submission SET input_text=NULL,status=CASE WHEN status='received' THEN 'rejected' ELSE status END,error_code=CASE WHEN status='received' THEN 'expired' ELSE error_code END,updated_at_ms=?1 WHERE expires_at_ms<=?1 AND input_text IS NOT NULL",[now_ms])?;
             tx.execute("UPDATE station_codex_submission SET ack_status='expired' WHERE ack_status='pending' AND expires_at_ms<=?1", [now_ms])?;
             tx.execute("UPDATE station_codex_notification SET bounded_body=NULL,status=CASE WHEN status='pending' THEN 'expired' WHEN status='awaiting_receipt' THEN 'unknown' ELSE status END WHERE expires_at_ms<=?1 AND bounded_body IS NOT NULL",[now_ms])?;
@@ -590,7 +744,7 @@ impl SqliteCodexStore {
     /// Recovery records uncertainty instead of replaying writes whose replies were lost.
     pub fn recover_after_restart(&self, now_ms: i64) -> Result<(), StoreError> {
         self.database.runtime()?.write_blocking(move |db| {
-            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             tx.execute("UPDATE station_codex_submission SET status='unknown',input_text=NULL,error_code='owner_restarted',updated_at_ms=?1 WHERE status='submitting'", [now_ms])?;
             tx.execute("UPDATE station_codex_submission SET status='rejected',input_text=NULL,error_code='expired',updated_at_ms=?1 WHERE status='received' AND expires_at_ms<=?1", [now_ms])?;
             tx.execute("UPDATE station_codex_notification SET status=CASE WHEN channel='imessage' THEN 'awaiting_receipt' ELSE 'unknown' END,bounded_body=CASE WHEN channel='imessage' THEN bounded_body ELSE NULL END WHERE status='sending'", [])?;

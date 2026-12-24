@@ -81,10 +81,10 @@ fn hosts(config: &TargetRegistryFile) -> Vec<PortableHostV1> {
                 .display_name()
                 .cloned()
                 .unwrap_or_else(|| target.id().into()),
-            connection: PortableHostConnectionV1::Ssh {
-                destination: target.destination().into(),
-                route_profile: target.route_profile().map(route_profile_to_protocol),
-            },
+            connection: target.destination().map_or(PortableHostConnectionV1::Named, |destination| PortableHostConnectionV1::Ssh {
+                identity:target.identity().cloned(),
+                destination: destination.into(), route_profile: target.route_profile().map(route_profile_to_protocol),
+            }),
             observation: config
                 .portability
                 .observations
@@ -103,13 +103,10 @@ fn addresses(connection: &PortableHostConnectionV1) -> BTreeSet<(String, u16)> {
         value.parse::<std::net::IpAddr>().map_or_else(|_| value.to_ascii_lowercase(), |ip| ip.to_string())
     }
     match connection {
-        PortableHostConnectionV1::Local => BTreeSet::new(),
-        PortableHostConnectionV1::Ssh { route_profile: Some(route), .. } => BTreeSet::from([
-            (address(&route.lan_address), route.lan_port),
-            (address(&route.wan_host), route.wan_port),
-        ]),
-        PortableHostConnectionV1::Ssh { destination, route_profile: None } =>
-            BTreeSet::from([(address(destination.rsplit('@').next().unwrap_or(destination)), 22)]),
+        PortableHostConnectionV1::Named | PortableHostConnectionV1::Local => BTreeSet::new(),
+        PortableHostConnectionV1::Ssh { route_profile: Some(route), .. } => route.0.addresses().into_iter().map(|entry|(address(&entry.host),entry.port)).collect(),
+        PortableHostConnectionV1::Ssh { destination, route_profile: None, .. } =>
+            { let (_, host, port) = polar_ssh::destination_parts(destination); BTreeSet::from([(address(host), port.unwrap_or(22))]) },
     }
 }
 
@@ -121,15 +118,19 @@ fn duplicate_access_address(a: &PortableHostV1, b: &PortableHostV1) -> bool {
     fn login_username(connection: &PortableHostConnectionV1) -> Option<&str> {
         match connection {
             PortableHostConnectionV1::Ssh { destination, .. } => {
-                destination.rsplit_once('@').map(|(username, _)| username)
+                let (user, _, _) = polar_ssh::destination_parts(destination);
+                (!user.is_empty()).then_some(user)
             }
-            PortableHostConnectionV1::Local => None,
+            PortableHostConnectionV1::Named | PortableHostConnectionV1::Local => None,
         }
     }
 
     let different_execution_users = a.observation.user.as_ref()
         .zip(b.observation.user.as_ref())
         .is_some_and(|(a, b)| a.name != b.name);
+    if let (PortableHostConnectionV1::Ssh { identity: left, .. }, PortableHostConnectionV1::Ssh { identity: right, .. }) = (&a.connection, &b.connection) {
+        if left != right { return false; }
+    }
     login_username(&a.connection) == login_username(&b.connection)
         && !different_execution_users
         && overlaps(&a.connection, &b.connection)
@@ -179,13 +180,14 @@ fn validate_bundle(bundle: &HostExportBundleV1) -> Result<()> {
         );
         if let PortableHostConnectionV1::Ssh {
             destination,
-            route_profile,
+            route_profile, identity,
         } = &host.connection
         {
             anyhow::ensure!(
                 is_canonical_ssh_destination(destination),
                 "Invalid SSH destination in import"
             );
+            anyhow::ensure!(identity.as_ref().is_none_or(|key| key.validate()),"Invalid SSH key fingerprint in import");
             if let Some(profile) = route_profile {
                 route_profile_from_protocol(profile)?;
             }
@@ -237,18 +239,26 @@ fn field(
 fn config_fields(host: &PortableHostV1) -> BTreeMap<&'static str, Option<String>> {
     let mut fields = BTreeMap::from([("display_name", Some(host.display_name.clone()))]);
     let (destination, route) = match &host.connection {
-        PortableHostConnectionV1::Local => (None, None),
+        PortableHostConnectionV1::Named | PortableHostConnectionV1::Local => (None, None),
         PortableHostConnectionV1::Ssh {
             destination,
-            route_profile,
+            route_profile, ..
         } => (Some(destination.clone()), route_profile.as_ref()),
     };
     fields.insert("destination", destination);
-    fields.insert("lan_address", route.map(|r| r.lan_address.clone()));
-    fields.insert("lan_port", route.map(|r| r.lan_port.to_string()));
-    fields.insert("wan_host", route.map(|r| r.wan_host.clone()));
-    fields.insert("wan_port", route.map(|r| r.wan_port.to_string()));
-    fields.insert("doh_providers", route.map(|r| r.doh_providers.join(", ")));
+    let profile = route.map(|r|&r.0);
+    let legacy = match profile {
+        Some(SshRouteProfile::Legacy {lan_address,lan_port,wan_host,wan_port,..}) => Some((lan_address,lan_port,wan_host,wan_port)),
+        _ => None,
+    };
+    fields.insert("lan_address",legacy.map(|r|r.0.clone()));
+    fields.insert("lan_port",legacy.map(|r|r.1.to_string()));
+    fields.insert("wan_host",legacy.map(|r|r.2.clone()));
+    fields.insert("wan_port",legacy.map(|r|r.3.to_string()));
+    let list = profile.filter(|p|matches!(p,SshRouteProfile::Addresses{..}));
+    fields.insert("addresses",list.map(|p|p.addresses().iter().map(|a| format!("{}:{} ({})",a.host,a.port,if a.lan_only {"LAN only"} else {"any network"})).collect::<Vec<_>>().join("\n")));
+    fields.insert("selection",list.map(|p|match p.selection() {polar_ssh::RouteSelection::FirstReady => "Fastest ready".into(), polar_ssh::RouteSelection::PreferRank => "Prefer address order".into()}));
+    fields.insert("doh_providers",profile.map(|p|p.providers().join(", ")));
     fields
 }
 
@@ -321,6 +331,8 @@ fn compare(
             match key {
                 "display_name" => "Display name",
                 "destination" => "SSH destination",
+                "addresses" => "Addresses",
+                "selection" => "Connection strategy",
                 "lan_address" => "LAN address",
                 "lan_port" => "LAN port",
                 "wan_host" => "WAN host",
@@ -641,17 +653,18 @@ impl TargetRegistry {
             .targets
             .iter()
             .filter(|target| result.changed.iter().any(|id| id == target.id()))
-            .map(|target| ConnectionChangeV1::SaveMachine {
+            .filter_map(|target| Some(ConnectionChangeV1::SaveMachine {
                 machine: MachineConnectionV1 {
+                    identity: target.identity().cloned(), clear_identity: false, clear_address_list: false, auto_connect: None,
                     id: target.id().into(),
                     display_name: target
                         .display_name()
                         .cloned()
                         .unwrap_or_else(|| target.id().into()),
-                    destination: target.destination().into(),
+                    destination: target.destination()?.into(),
                     route_profile: target.route_profile().map(route_profile_to_protocol),
                 },
-            })
+            }))
             .collect())
     }
 
@@ -734,19 +747,17 @@ fn prepare_import(
                     !restoring_original || !hosts(&config).iter().any(|h| h.source == *source),
                     "This is already a Host in the current catalog"
                 );
-                let PortableHostConnectionV1::Ssh {
-                    destination,
-                    route_profile,
-                } = &row.host.connection
-                else {
-                    bail!("Configure an SSH Host for the original machine and user, then associate this source-local Host")
-                };
                 let id = if restoring_original {
                     source.target_id.clone()
                 } else {
                     format!("machine-{}", polar_identity::generation::new_uuid_v4())
                 };
-                config.targets.push(ConfiguredTarget::Ssh {
+                config.targets.push(match &row.host.connection {
+                    PortableHostConnectionV1::Local => bail!("Configure an SSH Host for the original machine and user, then associate this source-local Host"),
+                    PortableHostConnectionV1::Named => ConfiguredTarget::Named { id:id.clone(), display_name:row.host.display_name.clone() },
+                    PortableHostConnectionV1::Ssh { destination, route_profile, identity } => ConfiguredTarget::Ssh {
+                    auto_connect: None,
+                    identity:identity.clone(),
                     id: id.clone(),
                     display_name: Some(row.host.display_name.clone()),
                     destination: destination.clone(),
@@ -756,7 +767,7 @@ fn prepare_import(
                         .transpose()?,
                     socket_name: None,
                     workspace_id: None,
-                });
+                }});
                 config.portability.imported_hosts.insert(id.clone(), row.host.clone());
                 result.created.push(id.clone());
                 id

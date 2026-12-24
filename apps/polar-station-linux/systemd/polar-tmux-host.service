@@ -1,12 +1,13 @@
 [Unit]
 Description=Polar Station per-user Rust Host
-Documentation=https://github.com/polarealm/polarinfra
+Documentation=https://whitepolarpanda.github.io/polar-station-release/
 After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
+Environment=POLAR_STATION_MANAGED_HOST=1
 Type=simple
-ExecStart=/usr/bin/polar-tmux host --listen 127.0.0.1:47820
+ExecStart=/usr/bin/polar-station-host host --listen 127.0.0.1:47820
 Environment=POLAR_TMUX_IPC_SOCKET=%t/polar-tmux/host.sock
 RuntimeDirectory=polar-tmux
 RuntimeDirectoryMode=0700

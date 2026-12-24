@@ -53,7 +53,7 @@ impl ControlCenterService {
                 // the normal guarded attach at destination, never trusted as live.
                 let session = self
                     .lifecycle
-                    .previous_attachment_binding(
+                    .export_binding(
                         binding.execution_target.as_str(),
                         &binding.tmux_session_id,
                     )

@@ -5,7 +5,6 @@ mod connection;
 mod migration;
 mod readers;
 pub mod row;
-pub mod snapshot;
 mod writer;
 
 pub use config::{SqliteDurability, SqliteRuntimeConfig};

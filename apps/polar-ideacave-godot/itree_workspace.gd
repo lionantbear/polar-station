@@ -22,6 +22,7 @@ var _instruction_open:=false
 var _instruction_classic_rect:=Rect2()
 var instruction_request_id := 0
 var theme_id := "default"
+var applied_theme_id := ""
 var depth_browser
 static var _window_presenters:Dictionary={} # Weak workspace owners; scene lifetime stays in SceneTree.
 var _content_column:VBoxContainer
@@ -47,7 +48,15 @@ var _pending_browse_path:Array=[]
 var _focus_headers:Dictionary={}
 var prepared_model
 var prepared_layout: Dictionary = {}
+var columbus_filter = null
 var source_paths := PackedStringArray()
+var _memory_sources: Dictionary = {}
+var _memory_entry := ""
+var _displayed_result_digest := ""
+var _pending_result_page
+var _staged_result_ref: Dictionary = {}
+var _page_event:=0
+var _memory_configuration: Dictionary = {}
 var source_entry_paths := PackedStringArray()
 var source_loader
 
@@ -60,7 +69,6 @@ var _semantic_event:int
 var source_refresh_count := 0
 var _source_reload_failed := false
 var file_dialog: FileDialog
-const SOURCE_STATE := "user://idea-tree-sources.cfg"
 var navigation = Navigation.new()
 var saved_view_state := ConfigFile.new()
 
@@ -68,7 +76,7 @@ func _view_state_path() -> String:
 	return "user://idea-tree-view-" + str(get_meta("view_id", "standalone")).sha256_text() + ".cfg"
 
 func _save_view_state() -> void:
-	if not initialized: return
+	if not initialized or not _memory_sources.is_empty() or str(model.records.get(model.root_key,{}).get("source","")).begins_with("memory://"): return
 	_remember_tree()
 	if depth_browser!=null:browser_views[_active_package_browser]=depth_browser.snapshot()
 	saved_view_state.set_value("view","browser_views",browser_views)
@@ -240,6 +248,7 @@ func host_state() -> Dictionary:
 		"instruction_request_id": instruction_request_id, "instruction_anchor": _instruction_anchor(),
 		"instruction_editor_rect": _instruction_editor_rect(), "instruction_style": _instruction_style(),
 		"status": status.text if status != null else "Loading…", "relationship_focus":not focus_anchor.is_empty()}
+	result["displayed_result_digest"]=_displayed_result_digest
 	result["related_sources"]=[]
 	result["loading_paused"]=false
 	if source_loader!=null:
@@ -316,12 +325,36 @@ func _publish_host_state() -> void:
 	call_deferred("_trace_view_state")
 
 func _browsing_configuration_changed()->void:
+	var path:String=str(browsing_configuration.current().requested_path)
+	if _memory_sources.is_empty() and path!=str(saved_view_state.get_value("view","browsing_configuration","")):
+		saved_view_state.set_value("view","browsing_configuration",path)
+		var error:=saved_view_state.save(_view_state_path())
+		if error!=OK:browsing_configuration.backend.watch_failed("Cannot save configuration selection (%d)."%error)
 	if not initialized:return
 	if _host_visible and depth_browser!=null and depth_browser.has_method("refresh_configuration"):
 		depth_browser.refresh_configuration()
 	_publish_host_state()
 
 func host_command(action: String, query: String = "") -> void:
+	if action=="finish_result_preparation":
+		if not _staged_result_ref.is_empty():
+			var ref := _staged_result_ref
+			_apply_result_page(ref)
+			if _displayed_result_digest == ref.digest and query != "host_step":
+				get_viewport().render_target_update_mode = SubViewport.UPDATE_ONCE
+				RenderingServer.force_draw(false)
+		return
+	if action=="open_result_page" or action=="prepare_result_page":
+		_open_result_page(query, action=="prepare_result_page")
+		return
+	if action=="open_columbus":
+		_cancel_result_page()
+		_open_columbus(query)
+		return
+	if action=="clear_columbus_filter":
+		columbus_filter=null
+		if depth_browser!=null and depth_browser.has_method("refresh_session_filter"):depth_browser.refresh_session_filter()
+		return
 	if action=="load_browsing_configuration":browsing_configuration.select_file(query);return
 	if action=="use_default_browsing_configuration":browsing_configuration.use_default();return
 	if action=="open_browsing_configuration_source":
@@ -430,7 +463,16 @@ func host_command(action: String, query: String = "") -> void:
 	_publish_host_state()
 
 func _ready() -> void:
-	browsing_configuration=preload("res://browsing_configuration.gd").shared(get_tree())
+	saved_view_state.load(_view_state_path())
+	var requested:String=str(saved_view_state.get_value("view","browsing_configuration",""))
+	if saved_view_state.has_section("view") and not saved_view_state.has_section_key("view","browsing_configuration"):
+		var previous:=ConfigFile.new()
+		if previous.load("user://idea-tree-presentation.cfg")==OK:
+			requested=str(previous.get_value("browsing","path",""))
+	browsing_configuration=preload("res://browsing_configuration.gd").new()
+	add_child(browsing_configuration)
+	browsing_configuration.initialize(requested)
+	saved_view_state.set_value("view","browsing_configuration",requested)
 	browsing_configuration.changed.connect(_browsing_configuration_changed)
 	view_registry.refresh()
 	view_registry.changed.connect(_view_catalog_changed)
@@ -453,17 +495,17 @@ func _ready() -> void:
 	resized.connect(_responsive)
 	toolbar.resized.connect(_responsive)
 	_responsive()
-	saved_view_state.load(_view_state_path())
 	_restore_preferences()
 	var saved_sizes = saved_view_state.get_value("view", "map_sizes", map_sizes)
 	if saved_sizes is Array and saved_sizes.size() == 2:
 		for i in 2:
 			if saved_sizes[i] is Vector2 and saved_sizes[i].is_finite(): map_sizes[i] = saved_sizes[i].clamp(Vector2(120,80),Vector2(480,320))
+	var host_supplies_source := str(get_meta("view_id", "")).begins_with("columbus-")
 	var loaded := false
 	if prepared_model != null:
 		model = prepared_model
 		loaded = true
-	else:
+	elif not host_supplies_source:
 		for arg in OS.get_cmdline_user_args():
 			if arg.begins_with("--itree="): source_paths.append(arg.substr(8))
 		if source_paths.is_empty():
@@ -471,15 +513,11 @@ func _ready() -> void:
 			source_entry_paths=source_paths.duplicate()
 			for loaded_path in saved_view_state.get_value("view", "loaded_paths", []):
 				if loaded_path not in source_paths:source_paths.append(loaded_path)
-		if source_paths.is_empty():
-			var saved := ConfigFile.new()
-			if saved.load(SOURCE_STATE) == OK:
-				source_paths = PackedStringArray(saved.get_value("preview", "paths", []))
 		if not source_paths.is_empty(): loaded = model.load_files(source_paths)
-		elif not OS.get_environment("POLAR_LAB_GRAPH").is_empty(): loaded = model.load_input()
 	if not loaded:
 		error = str(model.error)
 		status.text = error if not error.is_empty() else "Open files to browse one or more Idea Trees."
+		if host_supplies_source: status.text = "Loading search results…"
 		back_button.disabled = true
 		forward_button.disabled = true
 		locate_button.disabled = true
@@ -535,38 +573,211 @@ func _choose_files() -> void:
 		status.text = "Native file chooser is unavailable in this host."
 		_publish_host_state()
 		return
+	if file_dialog == null:
+		file_dialog = FileDialog.new()
+		file_dialog.access = FileDialog.ACCESS_FILESYSTEM
+		file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
+		file_dialog.use_native_dialog = true
+		file_dialog.filters = PackedStringArray(["*.itree.json ; Idea Tree", "*.json ; JSON"])
+		file_dialog.title = "Open Idea Tree"
+		file_dialog.files_selected.connect(_open_files)
+		add_child(file_dialog)
 	if not source_paths.is_empty(): file_dialog.current_dir = source_paths[0].get_base_dir()
 	file_dialog.popup_centered_ratio(0.8)
 
+func _cancel_result_page()->void:
+	if _page_event:_events.unsubscribe(_page_event)
+	_page_event=0
+	_staged_result_ref={}
+	_pending_result_page=null
+
+func _open_result_page(request:String, prepare:bool=false)->void:
+	_displayed_result_digest=""
+	_cancel_result_page()
+	var ref=JSON.parse_string(request)
+	if not ref is Dictionary or not ref.get("socket") is String or not ref.get("ticket") is String or not ref.get("digest") is String:
+		status.text="Invalid search result reference.";return
+	_pending_result_page=ClassDB.instantiate("PolarResultPage")
+	_page_event=_events.subscribe(_result_page_ready.bind(ref, prepare))
+	_pending_result_page.start(ref.socket,ref.ticket,int(ref.get("size",0)),ref.digest,_page_event)
+
+func _result_page_ready(ref:Dictionary, prepare:bool)->void:
+	if prepare:
+		_staged_result_ref=ref
+		host_state_changed.emit({"prepare_result_digest":ref.digest})
+	else:
+		_apply_result_page(ref)
+
+func _apply_result_page(ref:Dictionary)->void:
+	var page=_pending_result_page
+	_cancel_result_page()
+	var problem:String=page.finish()
+	if not problem.is_empty():status.text=problem;_publish_host_state();return
+	var candidate=ViewModel.new()
+	if not candidate.load_result_page(page,ref.digest,int(ref.size)):
+		status.text=candidate.error;return
+	var prepared:=_prepare_candidate(candidate, browser_id=="depth_forest")
+	if prepared.is_empty():return
+	var config:String=page.configuration()
+	if not browsing_configuration.select_memory(config):
+		status.text="Invalid Idea Explorer configuration.";return
+	_stop_source_events()
+	if source_loader!=null:
+		remove_child(source_loader);source_loader.queue_free();source_loader=null
+	source_paths.clear();source_entry_paths.clear()
+	columbus_filter=_match_set(page.matches())
+	_memory_sources={"results":ref.digest};_memory_entry="results";_memory_configuration={}
+	_apply_source_candidate(candidate,prepared[0],prepared[1],prepared[2])
+	browsing_configuration.changed.emit()
+	if _host_visible and model==candidate:
+		_displayed_result_digest=ref.digest
+		_publish_host_state()
+
+func _open_columbus(payload:String)->void:
+	_displayed_result_digest=""
+	var bundle=JSON.parse_string(payload)
+	if not bundle is Dictionary or not bundle.get("files") is Dictionary or not bundle.get("configuration") is Dictionary or not bundle.get("matches") is Array:
+		status.text="Invalid Columbus projection.";return
+	if bundle.has("sources"):
+		if not bundle.sources is Dictionary or not open_memory_tree("topics.itree.json",bundle.files,bundle.sources,bundle.configuration):return
+		_apply_columbus_filter(bundle)
+		return
+	var base:=ProjectSettings.globalize_path("user://columbus/"+str(get_meta("view_id","standalone")).sha256_text())
+	if DirAccess.make_dir_recursive_absolute(base)!=OK:
+		status.text="Cannot open Columbus cache.";return
+	var names:Array=bundle.files.keys()
+	names.sort()
+	if not names.has("topics.itree.json"):return
+	names.erase("topics.itree.json");names.push_front("topics.itree.json")
+	var paths:=PackedStringArray()
+	var changed:=false
+	for name in names:
+		if not name is String or name!=name.get_file() or not name.ends_with(".itree.json"):return
+		var path:=base.path_join(str(name))
+		paths.append(path)
+		var result:=_store_columbus_file(path,bundle.files[name])
+		if result<0:status.text="Cannot save Columbus tree.";return
+		changed=changed or result>0
+	var config:=base.path_join("browsing.itree.json")
+	if _store_columbus_file(config,bundle.configuration)<0:status.text="Cannot save Columbus configuration.";return
+	var same_tree:=source_paths==paths
+	if changed or not same_tree:_open_files(paths)
+	if source_paths!=paths:return
+	if not same_tree:browsing_configuration.select_file(config)
+	_apply_columbus_filter(bundle)
+
+## Same-process producers can call directly with Godot reference-counted dictionaries.
+## The first document supplies the content root. Snapshots are immutable after delivery.
+func open_memory_tree(entry:String,documents:Dictionary,metadata:Dictionary,configuration:Dictionary)->bool:
+	if not metadata.has(entry) or metadata.size()!=documents.size():
+		status.text="Invalid Idea Tree sources.";return false
+	var names:Array=metadata.keys()
+	names.sort()
+	names.erase(entry);names.push_front(entry)
+	var paths:=PackedStringArray()
+	var snapshots:Dictionary={}
+	var identities:Dictionary={}
+	for name in names:
+		if not name is String or name!=name.get_file() or not documents.get(name) is Dictionary:
+			status.text="Invalid Idea Tree document.";return false
+		var info=metadata[name]
+		if not info is Dictionary or not info.get("sha256") is String or info.sha256.length()!=64 or not info.sha256.is_valid_hex_number() or int(info.get("size_bytes",-1))<0:
+			status.text="Invalid Idea Tree identity.";return false
+		var path:="memory://explorer/"+str(name)
+		paths.append(path)
+		identities[name]=[info.sha256,int(info.size_bytes)]
+		snapshots[path]={"document":documents[name],"sha256":info.sha256,"size_bytes":int(info.size_bytes)}
+	var content_changed:bool=_memory_sources!=identities or _memory_entry!=entry
+	var candidate
+	var prepared:Array=[]
+	if content_changed:
+		candidate=ViewModel.new()
+		if not candidate.load_memory_documents(paths,snapshots):
+			status.text=str(candidate.error);return false
+		prepared=_prepare_candidate(candidate)
+		if prepared.is_empty():return false
+	var config_changed:bool=_memory_configuration!=configuration
+	if config_changed and not browsing_configuration.select_memory(JSON.stringify(configuration)):
+		status.text="Invalid Idea Explorer configuration.";return false
+	if content_changed:
+		_stop_source_events()
+		if source_loader!=null:
+			remove_child(source_loader);source_loader.queue_free();source_loader=null
+		source_paths.clear();source_entry_paths.clear()
+		_memory_sources=identities
+		_memory_entry=entry
+		_apply_source_candidate(candidate,prepared[0],prepared[1],prepared[2])
+	if config_changed:
+		ViewModel._freeze(configuration)
+		_memory_configuration=configuration
+	columbus_filter=null
+	if config_changed:browsing_configuration.changed.emit()
+	return true
+
+func _match_set(uuids:PackedStringArray)->Dictionary:
+	var selected:Dictionary={}
+	for uuid in uuids: selected[uuid]=true
+	return selected
+
+func _apply_columbus_filter(bundle:Dictionary)->void:
+	columbus_filter=_match_set(bundle.matches) if bool(bundle.get("filtered",false)) else null
+	if depth_browser!=null and depth_browser.has_method("refresh_session_filter"):depth_browser.refresh_session_filter()
+	_publish_host_state()
+
+func _store_columbus_file(path:String,value:Dictionary)->int:
+	var content:=JSON.stringify(value)
+	if FileAccess.file_exists(path) and FileAccess.get_file_as_string(path)==content:return 0
+	var file:=FileAccess.open(path+".tmp",FileAccess.WRITE)
+	if file==null:return -1
+	file.store_string(content)
+	file.flush()
+	var error:=file.get_error()
+	file.close()
+	if error!=OK or DirAccess.rename_absolute(path+".tmp",path)!=OK:return -1
+	return 1
+
 func _open_files(paths: PackedStringArray) -> void:
+	_cancel_result_page()
 	if paths.is_empty(): return
 	var candidate = ViewModel.new()
 	if not candidate.load_files(paths):
 		status.text = "Could not open files; current view retained: " + str(candidate.error)
 		_publish_host_state()
 		return
+	var prepared:=_prepare_candidate(candidate)
+	if prepared.is_empty():return
+	_stop_source_events()
+	if not _memory_sources.is_empty():
+		_memory_sources={}
+		_memory_configuration={}
+		browsing_configuration.restore_binding(str(saved_view_state.get_value("view","browsing_configuration","")))
+	columbus_filter=null
+	source_paths = paths
+	source_entry_paths=paths.duplicate()
+	_apply_source_candidate(candidate, prepared[0], prepared[1], prepared[2])
+	_start_source_events()
+	_start_related_loading()
+
+func _prepare_candidate(candidate, defer_classic_geometry:bool=false)->Array:
 	var candidate_navigation = Navigation.new()
 	candidate_navigation.initialize(candidate)
 	var migrated_ids: Dictionary = candidate_navigation.migrate_from(navigation) if navigation.model != null else {}
-	var candidate_layout := TreeProjection.build(candidate, candidate_navigation.roots, candidate_navigation.expanded,
-		candidate_navigation.budget, "balanced", candidate_navigation.selected_occurrence)
+	var candidate_layout:Dictionary
+	if defer_classic_geometry:
+		candidate_layout=TreeProjection.occurrences(candidate,candidate_navigation.roots,candidate_navigation.expanded,candidate_navigation.budget,candidate_navigation.selected_occurrence)
+	else:
+		candidate_layout=TreeProjection.build(candidate,candidate_navigation.roots,candidate_navigation.expanded,candidate_navigation.budget,"balanced",candidate_navigation.selected_occurrence)
 	if not str(candidate_layout.get("error", "")).is_empty():
 		status.text = "Layout failed; current view retained: " + str(candidate_layout.error)
 		_publish_host_state()
-		return
+		return []
+	return [candidate_navigation,candidate_layout,migrated_ids]
+
+func _stop_source_events()->void:
 	if _source_quiet != null:
 		_source_quiet.stop();_source_quiet = null
 	if _source_events != null:
 		remove_child(_source_events);_source_events.queue_free();_source_events = null
-	source_paths = paths
-	source_entry_paths=paths.duplicate()
-	_apply_source_candidate(candidate, candidate_navigation, candidate_layout, migrated_ids)
-	_start_source_events()
-	_start_related_loading()
-	var saved := ConfigFile.new()
-	saved.set_value("preview", "paths", paths)
-	var save_result := saved.save(SOURCE_STATE)
-	if save_result != OK: push_warning("Cannot remember Idea Tree paths: %d" % save_result)
 
 func _theme() -> Theme:
 	var value:=PresentationTheme.controls()
@@ -615,14 +826,6 @@ func _build_ui() -> void:
 	brand = _label("IDEA TREE", 20, Color("8be0ca"))
 	toolbar.add_child(brand)
 	_button(toolbar, "Open files", _choose_files, "Select multiple Idea Trees; failed loads preserve the current view")
-	file_dialog = FileDialog.new()
-	file_dialog.access = FileDialog.ACCESS_FILESYSTEM
-	file_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILES
-	file_dialog.use_native_dialog = true
-	file_dialog.filters = PackedStringArray(["*.itree.json ; Idea Tree", "*.json ; JSON"])
-	file_dialog.title = "Open Idea Tree"
-	file_dialog.files_selected.connect(_open_files)
-	add_child(file_dialog)
 	back_button = _button(toolbar, "←", func(): navigation.travel(false), "Back · Alt+Left")
 	forward_button = _button(toolbar, "→", func(): navigation.travel(true), "Forward · Alt+Right")
 	search = LineEdit.new()
@@ -1110,13 +1313,13 @@ func _advance_semantic_routes()->void:
 
 func _refresh_reader() -> void:
 	if _reader_target_open and not model.records.has(navigation.selected_id):_close_reader()
-	var record: Dictionary = model.records.get(navigation.selected_id, {})
+	var record: Dictionary = model.detail_record(navigation.selected_id) if _reader_target_open else model.records.get(navigation.selected_id, {})
 	reader_title.text = str(record.get("title", ""))
 	reader_title.tooltip_text = reader_title.text
 	reader_meta.text = str(record.get("type", "")) + " · " + str(record.get("source", "")).get_file()
 	reader_source.text = str(record.get("source", ""))
 	_reader_source_path=reader_source.text
-	_reader_source_button.disabled=_reader_source_path.is_empty()
+	_reader_source_button.disabled=_reader_source_path.is_empty() or _reader_source_path.begins_with("memory://")
 	var original := str(record.get("description", ""))
 	_reader_prose = original if not original.is_empty() else "No content provided for this node."
 	_reader_raw = JSON.stringify({"identity": model.reference_descriptor(navigation.selected_id), "properties": record.get("properties", {}), "relations": record.get("relations", {})}, "  ")
@@ -1357,7 +1560,7 @@ func _toggle_relations() -> void:
 
 func _open_source(force_selection:bool=false)->void:
 	var path:=_reader_source_path if reader_panel.visible and not force_selection else str(model.records.get(navigation.selected_id,{}).get("source",""))
-	if path.is_empty():return
+	if path.is_empty() or path.begins_with("memory://"):return
 	path=ProjectSettings.globalize_path(path)
 	if bool(get_meta("native_controls",false)):host_open_source.emit(path)
 	else:OS.shell_open(path)
@@ -1672,7 +1875,7 @@ func _input(event: InputEvent) -> void:
 		search.select_all()
 		accept_event()
 		return
-	if reader_panel.visible or file_dialog.visible or search_popup.visible or get_viewport().gui_get_focus_owner() != canvas:
+	if reader_panel.visible or (file_dialog != null and file_dialog.visible) or search_popup.visible or get_viewport().gui_get_focus_owner() != canvas:
 		return
 	if event.echo and event.keycode not in [KEY_UP,KEY_DOWN,KEY_LEFT,KEY_RIGHT]:return
 	# Pinyin/fullwidth punctuation is delivered as Unicode even while this
@@ -1714,6 +1917,7 @@ func _input(event: InputEvent) -> void:
 	accept_event()
 
 func _exit_tree() -> void:
+	_cancel_result_page()
 	var window_id:String=str(get_meta("window_id",""))
 	if _window_presenters.has(window_id) and _window_presenters[window_id].get_ref()==self:_window_presenters.erase(window_id)
 	if _semantic_event:_events.unsubscribe(_semantic_event)
@@ -1738,7 +1942,7 @@ func _trace_view_state() -> void:
 	if directory.is_empty(): return
 	DirAccess.make_dir_recursive_absolute(directory)
 	var identity := str(get_meta("view_id", "standalone"))
-	var data := {"engine_debug_build":OS.is_debug_build(),"tree_navigation":{"active":active_tree,"order":tree_order,"entries":tree_entries,"width":tree_strip.size.x if tree_strip!=null else 0,"anchor":focus_anchor,"role_counts":_focus_layout.get("groups",{}),"all_neighbor_count":canvas_layout.get("distinct_count",0)},"view_id":identity,"size":[size.x,size.y],"views":{},"maps":[],"grips":[],"event_position":get_meta("trace_event_position", []),"host":host_state(),"native_controls":get_meta("native_controls", false),"file_dialog_visible":file_dialog.visible,"search_visible":search_popup.visible}
+	var data := {"engine_debug_build":OS.is_debug_build(),"tree_navigation":{"active":active_tree,"order":tree_order,"entries":tree_entries,"width":tree_strip.size.x if tree_strip!=null else 0,"anchor":focus_anchor,"role_counts":_focus_layout.get("groups",{}),"all_neighbor_count":canvas_layout.get("distinct_count",0)},"view_id":identity,"size":[size.x,size.y],"views":{},"maps":[],"grips":[],"event_position":get_meta("trace_event_position", []),"host":host_state(),"native_controls":get_meta("native_controls", false),"file_dialog_visible":file_dialog != null and file_dialog.visible,"search_visible":search_popup.visible}
 	data["presentation"]={"window_id":str(get_meta("window_id","")),"browser_instance":depth_browser.get_instance_id() if depth_browser!=null else 0,"visible":_host_visible}
 	if depth_browser!=null:data["browser"]=depth_browser.debug_state()
 	if canvas==null:
@@ -2093,7 +2297,8 @@ func _apply_visual_theme(value: String) -> void:
 	if not view_registry.activate_entry(view_registry.themes[value]):return
 	if ResourceLoader.exists("res://itree_theme_adapter.gd"):
 		var adapter=load("res://itree_theme_adapter.gd")
-		if adapter.apply(self,value,str(view_registry.themes[value].entry)):theme_id=value
+		if adapter.apply(self,value,str(view_registry.themes[value].entry)):
+			theme_id=value;applied_theme_id=value
 		else:status.text="Theme unavailable; current appearance retained."
 
 
@@ -2194,7 +2399,7 @@ func _apply_source_candidate(candidate, next_navigation, next_layout: Dictionary
 		if view!=null:view.set_render_active(_host_visible and browser_id=="mind_map")
 	_source_reload_failed = false
 	source_refresh_count += 1
-	status.text = "Updated from file."
+	status.text = "Updated search results." if not _memory_sources.is_empty() else "Updated from file."
 	_save_view_state();_publish_host_state();_trace_view_state()
 
 func _start_related_loading()->void:
@@ -2248,7 +2453,7 @@ func _sync_global_presentation()->void:
 		_publish_host_state()
 		return
 	if initialized:_switch_browser(str(current.browser))
-	_apply_visual_theme(str(current.theme))
+	if applied_theme_id != str(current.theme):_apply_visual_theme(str(current.theme))
 	_publish_host_state()
 
 func _release_classic_ui()->void:

@@ -35,6 +35,7 @@ public struct SettingsTextEditor: View {
             VStack(alignment:.leading,spacing:12) {
                 HStack {
                     Text(state.title).font(.headline)
+                    if let source = state.instruction_source { Text(source).foregroundStyle(.secondary) }
                     Spacer(minLength:0)
                     if state.dirty { Text(state.actions.unsaved).foregroundStyle(.secondary) }
                 }
@@ -45,11 +46,14 @@ public struct SettingsTextEditor: View {
                     SettingsTextBufferView(buffer:buffer,expanded:expanded)
                         .frame(minHeight:expanded ? 0 : 120,maxHeight:expanded ? .infinity : 180)
                         .accessibilityLabel(state.title)
+                    if let schema = state.output_schema {
+                        DisclosureGroup("Output format") { ScrollView { Text(schema).textSelection(.enabled) }.frame(maxHeight:160) }
+                    }
                     HStack {
                         Button(state.actions.restore) { interaction.action("restore_default") }.disabled(!state.can_edit)
                         Spacer(minLength:0)
-                        Button(expanded ? state.actions.collapse : state.actions.expand) { interaction.action(expanded ? "collapse" : "expand") }
-                            .disabled(!state.can_edit && !state.expanded)
+                        if state.field != "columbus_review" { Button(expanded ? state.actions.collapse : state.actions.expand) { interaction.action(expanded ? "collapse" : "expand") }
+                            .disabled(!state.can_edit && !state.expanded) }
                     }
                     if let error=state.error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
                     if state.error != nil || state.can_rebase {

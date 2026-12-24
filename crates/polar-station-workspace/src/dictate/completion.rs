@@ -33,7 +33,9 @@ impl Engine {
             && !self
                 .entries
                 .iter()
-                .any(|e| e.operation_id != entry.operation_id && e.phase.active())
+                .any(|e| e.operation_id != entry.operation_id
+                    && e.phase.active()
+                    && (!super::realtime_recording(e) || e.phase.capturing()))
     }
     pub(super) fn select_completion(
         &mut self,
@@ -157,12 +159,17 @@ impl Engine {
         effects
     }
     pub fn observe_recording(&mut self, record: &polar_dictate::Recording) -> Vec<Effect> {
+        let effects = self.observe_recording_inner(record);
+        self.order_insertions(effects)
+    }
+
+    fn observe_recording_inner(&mut self, record: &polar_dictate::Recording) -> Vec<Effect> {
         let mut effects = Vec::new();
         if !self.host_events {
             return effects;
         }
-        let timeout = if record.capture != polar_dictate::CaptureState::Recording {
-            record.failure().filter(|code| super::preview::timeout_copy(code).is_some())
+        let failure = if record.capture != polar_dictate::CaptureState::Recording {
+            record.failure().filter(|code| super::preview::failure_copy(code).is_some())
         } else {
             None
         };
@@ -170,12 +177,13 @@ impl Engine {
             e.operation_id == record.id
                 && e.host_recording
                 && (matches!(e.phase, Phase::Transcribing | Phase::Rewriting)
-                    || (timeout.is_some() && matches!(e.phase, Phase::Starting | Phase::Recording | Phase::Failed)))
+                    || (failure.is_some() && matches!(e.phase, Phase::Starting | Phase::Recording | Phase::Failed)))
         }) else {
             return effects;
         };
         entry.saved_samples = entry.saved_samples.max(record.saved_samples);
         entry.transcription_mode = Some(record.transcription_mode);
+        entry.editing_profile=record.editing_profile();
         entry.output_mode = Some(record.output_mode());
         if record.capture == polar_dictate::CaptureState::Recording {
             return effects;
@@ -189,7 +197,7 @@ impl Engine {
             return effects;
         }
         let Some(original) = record.original() else {
-            if let Some(code) = timeout {
+            if let Some(code) = failure {
                 if matches!(entry.phase, Phase::Starting | Phase::Recording) {
                     effects.push(Effect::FinishCapture { operation_id: record.id.clone() });
                 }
@@ -278,7 +286,8 @@ impl Engine {
         effects: &mut Vec<Effect>,
     ) {
         entry.phase = Phase::Delivering;
-        if intent.is_some() || entry.host_recording || entry.target.is_none() {
+        let setup_trial = entry.target.as_ref().is_some_and(|target| target.kind == super::TargetKind::SetupTrial);
+        if !setup_trial && (intent.is_some() || entry.host_recording || entry.target.is_none()) {
             effects.push(Effect::InsertCurrent {
                 operation_id: entry.operation_id.clone(),
                 text: entry.delivery_text(),

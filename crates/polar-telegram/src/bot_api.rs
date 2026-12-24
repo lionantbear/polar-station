@@ -3,13 +3,7 @@
 // Keep provider-specific HTTP transport details here. Do not add shared
 // chat bridge/business semantics to this file; adapter and chat bridge layers are
 // responsible for cross-channel meaning.
-//
-// Current repo/testing note:
-// - `telegramtest` runs with `provider = "grammers"`, not `bot_api`
-// - this provider remains supported, but it is not the primary dev
-//   validation path right now
-// - do not treat Bot API-only success as proof that Telegram behavior is
-//   correct on `telegramtest`
+
 
 use std::collections::HashMap;
 

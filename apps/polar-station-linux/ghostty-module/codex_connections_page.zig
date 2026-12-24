@@ -17,7 +17,6 @@ pub const Page = struct {
     mode: *gtk.DropDown,
     host: *gtk.DropDown,
     advanced: *gtk.Expander,
-    enabled: *gtk.CheckButton,
     add: *gtk.Button,
     edit: *gtk.Button,
     remove: *gtk.Button,
@@ -30,6 +29,8 @@ pub const Page = struct {
     building: bool = false,
     editing: bool = false,
     pending: bool = false,
+    check: *gtk.Button,
+    single_endpoint: bool = false,
     pub fn create(a: std.mem.Allocator, context: ?*anyopaque, dispatch: Dispatch) !*Page {
         const self = try a.create(Page);
         errdefer a.destroy(self);
@@ -43,8 +44,6 @@ pub const Page = struct {
         root.append(detail.as(gtk.Widget));
         const form = gtk.Box.new(.vertical, 8);
         root.append(form.as(gtk.Widget));
-        const enabled = gtk.CheckButton.newWithLabel("Enable Codex control and monitoring");
-        form.append(enabled.as(gtk.Widget));
         var fields: [5]*gtk.Entry = undefined;
         fields[0] = field(form, "Endpoint ID");
         const modes = gtk.StringList.new(null);
@@ -67,6 +66,7 @@ pub const Page = struct {
         const footer = gtk.Box.new(.horizontal, 8);
         const add = gtk.Button.newWithLabel("Add endpoint");
         footer.append(add.as(gtk.Widget));
+        const check = gtk.Button.newWithLabel("Check connection"); root.append(check.as(gtk.Widget));
         const edit = gtk.Button.newWithLabel("Edit…");
         footer.append(edit.as(gtk.Widget));
         const remove = gtk.Button.newWithLabel("Remove…");
@@ -78,7 +78,8 @@ pub const Page = struct {
         footer.append(cancel.as(gtk.Widget));
         const save = gtk.Button.newWithLabel("Save");
         footer.append(save.as(gtk.Widget));
-        self.* = .{ .allocator = a, .context = context, .dispatch = dispatch, .root = root, .footer = footer, .selector = selector, .form = form, .detail = detail, .fields = fields, .mode = mode, .host = host, .advanced = advanced, .enabled = enabled, .add = add, .edit = edit, .remove = remove, .cancel = cancel, .save = save, .machine = machine };
+        self.* = .{ .allocator = a, .context = context, .dispatch = dispatch, .check = check, .root = root, .footer = footer, .selector = selector, .form = form, .detail = detail, .fields = fields, .mode = mode, .host = host, .advanced = advanced, .add = add, .edit = edit, .remove = remove, .cancel = cancel, .save = save, .machine = machine };
+        _ = gtk.Button.signals.clicked.connect(check, *Page, checkClicked, self, .{});
         _ = gtk.Button.signals.clicked.connect(add, *Page, addClicked, self, .{});
         _ = gtk.Button.signals.clicked.connect(edit, *Page, editClicked, self, .{});
         _ = gtk.Button.signals.clicked.connect(remove, *Page, removeClicked, self, .{});
@@ -87,7 +88,6 @@ pub const Page = struct {
         _ = gobject.Object.signals.notify.connect(selector.as(gobject.Object), *Page, selectionChanged, self, .{ .detail = "selected" });
         _ = gobject.Object.signals.notify.connect(mode.as(gobject.Object), *Page, modeChanged, self, .{ .detail = "selected" });
         _ = gobject.Object.signals.notify.connect(host.as(gobject.Object), *Page, modeChanged, self, .{ .detail = "selected" });
-        _ = gtk.CheckButton.signals.toggled.connect(enabled, *Page, toggled, self, .{});
         for (fields) |input| _ = gtk.Editable.signals.changed.connect(input.as(gtk.Editable), *Page, fieldChanged, self, .{});
         self.visibility();
         return self;
@@ -115,7 +115,7 @@ pub const Page = struct {
         self.selected = owned;
         if (self.settings != null) self.rebuild();
     }
-    pub fn update(self: *Page, settings: ?wire.Settings, draft: ?wire.Endpoint, enabled: bool, pending: bool) void {
+    pub fn update(self: *Page, settings: ?wire.Settings, draft: ?wire.Endpoint, pending: bool) void {
         const was_editing = self.editing;
         self.editing = draft != null;
         self.pending = pending;
@@ -140,13 +140,12 @@ pub const Page = struct {
             for ([_][]const u8{ e.id, e.socket_path, e.remote_endpoint_id orelse "", e.remote_target_id orelse "", e.owner_host_id }, 0..) |value, i| self.entry(self.fields[i], value);
             self.fields[0].as(gtk.Editable).setEditable(@intFromBool(e.id.len == 0));
             self.mode.setSelected(if (std.mem.eql(u8, e.control_mode, "remote_host")) 2 else if (std.mem.eql(u8, e.control_mode, "ssh_direct")) 1 else 0);
-            self.enabled.setActive(@intFromBool(enabled));
             const hosts = gtk.StringList.new(null);
             defer hosts.unref();
             hosts.append("Select authorized Station Host");
             var selected: u32 = 0;
             if (self.settings) |s| for (s.value.host_connections, 0..) |h, i| {
-                const z = self.allocator.dupeZ(u8, h.host_id) catch continue;
+                const z = self.allocator.dupeSentinel(u8, h.host_id, 0) catch continue;
                 defer self.allocator.free(z);
                 hosts.append(z);
                 if (std.mem.eql(u8, h.id, e.peer_connection_ref orelse "")) selected = @intCast(i + 1);
@@ -171,7 +170,7 @@ pub const Page = struct {
                 if (std.mem.eql(u8, id, e.id)) index = @intCast(self.ids.items.len);
             }
             self.ids.append(self.allocator, e.id) catch continue;
-            const z = self.allocator.dupeZ(u8, e.id) catch continue;
+            const z = self.allocator.dupeSentinel(u8, e.id, 0) catch continue;
             defer self.allocator.free(z);
             choices.append(z);
         };
@@ -187,9 +186,9 @@ pub const Page = struct {
         if (self.selected) |id| {
             if (self.settings) |s| for (s.value.endpoints) |e| {
                 if (!std.mem.eql(u8, id, e.id)) continue;
-                const text = std.fmt.allocPrint(self.allocator, "{s}\nConnection: {s}\nSocket: {s}\nConnection is checked when a session uses this app-server.", .{ e.id, e.control_mode, e.socket_path }) catch return;
+                const text = std.fmt.allocPrint(self.allocator, "{s}\nConnection: {s}\nSocket: {s}", .{ e.id, e.control_mode, e.socket_path }) catch return;
                 defer self.allocator.free(text);
-                const z = self.allocator.dupeZ(u8, text) catch return;
+                const z = self.allocator.dupeSentinel(u8, text, 0) catch return;
                 defer self.allocator.free(z);
                 self.detail.setText(z);
                 break;
@@ -203,7 +202,9 @@ pub const Page = struct {
         self.form.as(gtk.Widget).setVisible(@intFromBool(self.editing));
         self.detail.as(gtk.Widget).setVisible(@intFromBool(!self.editing));
         self.selector.as(gtk.Widget).setSensitive(@intFromBool(!self.editing));
-        self.add.as(gtk.Widget).setVisible(@intFromBool(!self.editing));
+        self.check.as(gtk.Widget).setVisible(@intFromBool(!self.editing and self.selected != null));
+        self.selector.as(gtk.Widget).setVisible(@intFromBool(!self.single_endpoint));
+        self.add.as(gtk.Widget).setVisible(@intFromBool(!self.editing and !self.single_endpoint));
         self.add.as(gtk.Widget).setSensitive(@intFromBool(self.settings != null));
         self.edit.as(gtk.Widget).setVisible(@intFromBool(!self.editing and self.selected != null));
         self.remove.as(gtk.Widget).setVisible(@intFromBool(!self.editing and self.selected != null));
@@ -229,7 +230,10 @@ pub const Page = struct {
             if (i > 0 and i <= s.value.host_connections.len) peer = s.value.host_connections[i - 1].id;
         }
         const endpoint: wire.Endpoint = .{ .id = get(self.fields[0]), .execution_target_id = self.machine, .control_mode = if (remote) "remote_host" else if (self.mode.getSelected() == 1) "ssh_direct" else "local", .socket_path = get(self.fields[1]), .owner_host_id = get(self.fields[4]), .peer_connection_ref = peer, .remote_endpoint_id = get(self.fields[2]), .remote_target_id = get(self.fields[3]) };
-        self.send(.{ .type = "draft_codex", .endpoint = endpoint, .enabled = self.enabled.getActive() != 0 });
+        self.send(.{ .type = "draft_codex", .endpoint = endpoint });
+    }
+    fn checkClicked(_: *gtk.Button, self:*Page) callconv(.c) void {
+        if (self.selected) |id| self.send(.{.type="check_endpoint",.id=id});
     }
     fn addClicked(_: *gtk.Button, self: *Page) callconv(.c) void {
         self.send(.{ .type = "edit_codex", .machine = self.machine, .id = @as(?[]const u8, null) });
@@ -250,9 +254,6 @@ pub const Page = struct {
     fn fieldChanged(_: *gtk.Editable, self: *Page) callconv(.c) void {
         self.sendDraft();
     }
-    fn toggled(_: *gtk.CheckButton, self: *Page) callconv(.c) void {
-        self.sendDraft();
-    }
     fn modeChanged(_: *gobject.Object, _: *gobject.ParamSpec, self: *Page) callconv(.c) void {
         self.visibility();
         self.sendDraft();
@@ -270,7 +271,7 @@ pub const Page = struct {
         return std.mem.span(e.as(gtk.Editable).getText());
     }
     fn entry(self: *Page, e: *gtk.Entry, value: []const u8) void {
-        const z = self.allocator.dupeZ(u8, value) catch return;
+        const z = self.allocator.dupeSentinel(u8, value, 0) catch return;
         defer self.allocator.free(z);
         e.as(gtk.Editable).setText(z);
     }

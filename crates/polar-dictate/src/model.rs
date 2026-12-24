@@ -10,6 +10,30 @@ pub const MAX_BLOCK_SAMPLES: u64 = SAMPLE_RATE;
 pub const RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 
+/// Native input ended unexpectedly. Keep this separate from transcription and user cancellation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureInterruption {
+    Disconnected,
+    RecoveryFailed,
+    CaptureFailed,
+}
+
+impl CaptureInterruption {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Disconnected => "voice.input_disconnected",
+            Self::RecoveryFailed => "voice.input_recovery_failed",
+            Self::CaptureFailed => "voice.input_capture_failed",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<Self> {
+        [Self::Disconnected, Self::RecoveryFailed, Self::CaptureFailed]
+            .into_iter()
+            .find(|reason| reason.code() == code)
+    }
+}
+
 /// Compose a visible quote without passing it through transcript cleanup.
 pub fn quoted_transcript(reference: &str, body: &str) -> String {
     if reference.is_empty() {
@@ -76,6 +100,8 @@ pub struct Recording {
     pub cleaned_prefix: String,
     #[serde(default = "crate::TranscriptionMode::legacy_recording")]
     pub transcription_mode: crate::TranscriptionMode,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub profile_selection: Option<Box<polar_voice_profile::Selection>>,
     #[serde(default)]
     pub glossary: String,
     pub id: String,
@@ -260,6 +286,9 @@ impl Recording {
             .reference_context(context,&self.reference)
     }
 
+    pub fn editing_profile(&self)->Option<(String,u64)> {
+        self.profile_selection.as_ref()?.editing.as_ref().map(|b|(b.id.clone(),b.revision))
+    }
     pub fn new(id: String, created_at_ms: u64, is_test: bool) -> Result<Self> {
         ensure!(identifier(&id), "dictate.invalid_id");
         Ok(Self {
@@ -269,6 +298,7 @@ impl Recording {
             cleaned_prefix_parts: 0,
             cleaned_prefix: String::new(),
             transcription_mode: crate::TranscriptionMode::Segmented,
+            profile_selection: None,
             glossary: String::new(),
             id,
             created_at_ms,
@@ -312,6 +342,7 @@ impl Recording {
     }
     pub fn original(&self) -> Option<String> {
         if self.capture == CaptureState::Recording
+            || (self.is_test && self.delivery == DeliveryState::Delivered)
             || self.segments.is_empty()
             || self
                 .segments
@@ -880,6 +911,18 @@ impl Recording {
                 };
                 if applied == Some(true) {
                     self.completed_at_ms = Some(now_ms);
+                    if self.is_test {
+                        for segment in &mut self.segments {
+                            segment.original = None;
+                        }
+                        self.confirmed_transcript.clear();
+                        self.cleaned_prefix.clear();
+                        self.cleaned_prefix_parts = 0;
+                        self.live_preview = None;
+                        self.cleaned = None;
+                        self.draft_text = None;
+                        self.delivery_text = None;
+                    }
                 }
                 if applied == Some(false) {
                     self.delivery_token = None;

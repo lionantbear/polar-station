@@ -22,6 +22,7 @@ var reference_relations:Array=[]
 var references:Dictionary={}
 var _reference_ids:Dictionary={}
 func canonical(id:String)->String:return str(references[id].node) if references.has(id) else id
+func detail_record(id:String)->Dictionary:return original.detail_record(canonical(id))
 func group_reference_for(id:String)->Dictionary:return references.get(id,{})
 func configure(source,projection:Dictionary)->void:
 	original=source;records=source.records.duplicate();neighbors=source.neighbors;relation_edges=source.relation_edges
@@ -35,7 +36,8 @@ func configure(source,projection:Dictionary)->void:
 	for ref:Dictionary in projection.get("references",[]):
 		var id:String=str(ref.id);references[id]=ref
 		var record:Dictionary=source.records[str(ref.node)].duplicate()
-		record["key"]=id;record["group_reference"]=ref
+		record["key"]=id
+		if not ref.get("member",false):record["group_reference"]=ref
 		record["canonical_id"]=str(ref.node)
 		records[id]=record;display_groups[str(ref.group)].append(id);display_membership[id]=str(ref.group)
 		if not _reference_ids.has(str(ref.group)):_reference_ids[str(ref.group)]={}
@@ -44,6 +46,7 @@ func configure(source,projection:Dictionary)->void:
 	var tree_edges:Dictionary={}
 	for child:String in projection.parents:
 		var parent:Dictionary=projection.parents[child]
+		if not display_membership.has(child) or not display_membership.has(parent.from):continue
 		tree_edges[int(parent.edge)]=true
 		var edge:Dictionary=relation_edges[int(parent.edge)].duplicate()
 		edge["slot"]=str(parent.slot)

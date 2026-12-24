@@ -32,9 +32,11 @@ struct AgentCatalogIndex {
             ranks[agent.id] = row.rank ?? Int.max
             if row.matches { visible.insert(agent.id) }
             if let parent = row.parent { children[agents[parent].id, default: []].append(agent) }
-            if row.parent == nil && row.matches { roots[row.group, default: []].append(agent) }
+            if row.matches {
+                if row.parent == nil { roots[row.group, default: []].append(agent) }
+                counts[row.group, default: 0] += 1
+            }
         }
-        for row in projected where roots[row.group] != nil { counts[row.group, default: 0] += 1 }
         self.groups = roots.keys.sorted()
     }
 }

@@ -6,6 +6,24 @@ pub struct FileReference {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<FileLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<MarkdownAnchor>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownAnchor {
+    pub section: String,
+    pub literal_first: bool,
+}
+impl MarkdownAnchor {
+    pub fn valid_for(&self, path: &str) -> bool {
+        path.rsplit_once('.').is_some_and(|(_, ext)| {
+            ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+        }) && !self.section.is_empty()
+            && self
+                .section
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileLocation {
@@ -33,6 +51,7 @@ pub fn parse_file_reference(value: &str) -> Option<FileReference> {
 pub(crate) fn parse_file_reference_for_flavor(
     value: &str,
     flavor: crate::PathFlavor,
+    markdown_target: bool,
 ) -> Option<FileReference> {
     if value.len() > 16384 || value.chars().any(char::is_control) {
         return None;
@@ -49,19 +68,26 @@ pub(crate) fn parse_file_reference_for_flavor(
     if value.is_empty() {
         return None;
     }
+    let mut anchor = None;
     let (path, location) = if value.starts_with("file:") {
         let uri = url::Url::parse(value).ok()?;
         if uri.scheme() != "file" || uri.query().is_some() {
             return None;
         }
-        let location = match uri.fragment() {
-            Some(value) => Some(parse_anchor(value)?),
-            None => None,
-        };
         let path = percent_encoding::percent_decode_str(uri.path())
             .decode_utf8()
             .ok()?
             .into_owned();
+        let location = if let Some(fragment) = uri.fragment() {
+            let fragment = percent_encoding::percent_decode_str(fragment)
+                .decode_utf8()
+                .ok()?;
+            let (position, section) = fragment_location(&path, &fragment, false)?;
+            anchor = section;
+            position
+        } else {
+            None
+        };
         (path, location)
     } else {
         if value.contains("://") {
@@ -74,10 +100,56 @@ pub(crate) fn parse_file_reference_for_flavor(
                 .first()
                 .is_some_and(u8::is_ascii_alphabetic)
             && !value[2..].contains(':');
-        let (path, location) = if literal || drive_only_colon {
+        let (value, fragment) = if markdown_target {
+            value
+                .split_once('#')
+                .map_or((value, None), |(p, f)| (p, Some(f)))
+        } else {
+            (value, None)
+        };
+        let decoded;
+        let value = if markdown_target {
+            decoded = percent_encoding::percent_decode_str(value)
+                .decode_utf8()
+                .ok()?;
+            decoded.as_ref()
+        } else {
+            value
+        };
+        let (path, location) = if let Some(fragment) = fragment {
+            let frag = percent_encoding::percent_decode_str(fragment)
+                .decode_utf8()
+                .ok()?;
+            let (location, section) = fragment_location(value, &frag, false)?;
+            anchor = section;
+            (value, location)
+        } else if literal {
             (value, None)
         } else {
-            split_location(value)?
+            let (path, location) = if drive_only_colon && !value.contains('#') {
+                (value, None)
+            } else {
+                split_location(value, !markdown_target)?
+            };
+            if location.is_none() && !markdown_target {
+                if let Some((base, section)) = path.rsplit_once('#') {
+                    let candidate = MarkdownAnchor {
+                        section: section.into(),
+                        literal_first: true,
+                    };
+                    if candidate.valid_for(base) {
+                        anchor = Some(candidate);
+                    }
+                }
+            }
+            (
+                if anchor.is_some() {
+                    path.rsplit_once('#')?.0
+                } else {
+                    path
+                },
+                location,
+            )
         };
         let path = path.to_owned();
         (path, location)
@@ -101,7 +173,11 @@ pub(crate) fn parse_file_reference_for_flavor(
     // Text boundaries belong to the shared matcher. An explicitly selected
     // filename may be extensionless or contain spaces; representation parsing
     // does not use a file-type whitelist.
-    Some(FileReference { path, location })
+    Some(FileReference {
+        anchor,
+        path,
+        location,
+    })
 }
 
 fn positive(value: &str) -> Option<u32> {
@@ -122,8 +198,23 @@ fn parse_anchor(value: &str) -> Option<FileLocation> {
         })
     }
 }
-fn split_location(value: &str) -> Option<(&str, Option<FileLocation>)> {
-    if let Some((path, anchor)) = value.rsplit_once('#') {
+fn fragment_location(
+    path: &str,
+    value: &str,
+    literal_first: bool,
+) -> Option<(Option<FileLocation>, Option<MarkdownAnchor>)> {
+    if value.starts_with('L') && value.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+        return Some((Some(parse_anchor(value)?), None));
+    }
+    let anchor = MarkdownAnchor {
+        section: value.into(),
+        literal_first,
+    };
+    anchor.valid_for(path).then_some((None, Some(anchor)))
+}
+
+fn split_location(value: &str, allow_hash: bool) -> Option<(&str, Option<FileLocation>)> {
+    if let Some((path, anchor)) = value.rsplit_once('#').filter(|_| allow_hash) {
         if anchor.starts_with('L') && anchor.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
             return Some((path, Some(parse_anchor(anchor)?)));
         }

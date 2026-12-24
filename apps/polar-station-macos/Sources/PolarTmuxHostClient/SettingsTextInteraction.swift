@@ -23,6 +23,8 @@ import CPolarStationDesktopClient
             public let refresh:String
             public let rebase:String
         }
+        public let instruction_source: String?
+        public let output_schema: String?
         public let fields:[Field]
         public let actions:Actions
         public let field: String?
@@ -59,11 +61,12 @@ import CPolarStationDesktopClient
         let completion=closeCompletion;closeCompletion=nil;completion?.resume(returning:accepted)
     }
     @Published public private(set) var state: ViewState?
+    public var columbusPrompt: ((ColumbusPromptSettings?) async throws -> ColumbusPromptProjection)?
     public var expand: (@MainActor (String) -> Void)?
     public var collapse: (@MainActor () -> Void)?
     public var close: (@MainActor () -> Void)?
     public init() {dispatch(["type":"keep_editing"])}
-    public func edit(_ field:String) { dispatch(["type":"edit","field":field]) }
+    public func edit(_ field:String) { dispatch(["type":"edit_in_pane","field":field]) }
     public func change(_ text:String) { dispatch(["type":"change","text":text]) }
     public func action(_ type:String) { dispatch(["type":type]) }
     private func dispatch(_ input:[String:Any]) {
@@ -77,6 +80,8 @@ import CPolarStationDesktopClient
             state=next
             for effect in output["effects"] as? [[String:Any]] ?? [] {
                 switch effect["type"] as? String {
+                case "read_columbus_prompt": Task { await columbus(nil) }
+                case "save_columbus_prompt": if let settings=effect["settings"] { Task { await columbus(settings) } }
                 case "read_settings": Task { await readSettings() }
                 case "save": if let settings=effect["settings"] { Task { await save(settings) } }
                 case "expand": if let field=effect["field"] as? String { expand?(field) }
@@ -93,6 +98,18 @@ import CPolarStationDesktopClient
         guard let bytes=try? JSONSerialization.data(withJSONObject:input) else { return nil }
         let bytesOut=await voice.request(bytes)
         return try? JSONSerialization.jsonObject(with:bytesOut) as? [String:Any]
+    }
+    private func columbus(_ value: Any?) async {
+        do {
+            guard let columbusPrompt else { throw CocoaError(.fileReadUnknown) }
+            let candidate = try value.map { try JSONDecoder().decode(ColumbusPromptSettings.self, from: JSONSerialization.data(withJSONObject:$0)) }
+            let result = try await columbusPrompt(candidate)
+            guard var input = try JSONSerialization.jsonObject(with: JSONEncoder().encode(result)) as? [String:Any] else {throw CocoaError(.coderReadCorrupt)}
+            input["type"] = candidate == nil ? "columbus_snapshot" : "columbus_complete"
+            dispatch(input)
+        } catch {
+            dispatch(["type":value == nil ? "columbus_load_failed" : "columbus_complete", "error":error.localizedDescription])
+        }
     }
     private func readSettings() async {
         if let response=await request(["op":"voice_settings"]),response["ok"] as? Bool == true,let settings=response["payload"] as? [String:Any] {

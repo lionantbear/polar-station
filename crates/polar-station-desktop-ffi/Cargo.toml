@@ -9,8 +9,9 @@ publish = false
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-polar-station-client.workspace = true
+polar-station-client = { workspace = true, features = ["desktop-pairing"] }
 polar-local-access-runtime.workspace = true
+polar-station-settings.workspace = true
 polar-station-workspace.workspace = true
 polar-station-protocol.workspace = true
 polar-tmux-types.workspace = true
@@ -21,6 +22,7 @@ polar-dictate.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+tokio.workspace = true
 
 [build-dependencies]
 cc = "1"

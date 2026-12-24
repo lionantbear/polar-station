@@ -15,6 +15,24 @@ pub(super) struct RemoteConnection {
 }
 
 impl CodexControlService {
+    pub async fn watch_original_endpoint(&self, owner: &str, endpoint: &str)
+        -> ControlResult<(String, tokio::sync::broadcast::Receiver<(String, String)>)>
+    {
+        if owner == self.owner { return Ok((endpoint.into(), self.subscribe_conversation_changes())); }
+        let (remote_endpoint, connection) = {
+            let config = self.config.read().await;
+            let route = config.endpoints.iter().find(|r| r.control_mode == CodexControlModeV1::RemoteHost
+                && r.owner_host_id == owner && r.id == endpoint).ok_or("endpoint_not_mapped")?;
+            let remote = route.remote_endpoint_id.clone().ok_or("endpoint_mapping_missing")?;
+            let connection = config.host_connections.iter().find(|c| c.host_id == owner
+                && Some(c.id.as_str()) == route.peer_connection_ref.as_deref() && c.execution_credential_ref.is_some())
+                .ok_or("owner_route_unavailable")?;
+            (remote, connection.clone())
+        };
+        let peer = self.peer_connection(&connection).await?;
+        Ok((remote_endpoint, peer.conversation_changes()))
+    }
+
     pub(super) async fn remote_command(
         &self,
         request: &CodexRequestEnvelopeV1,
@@ -22,9 +40,6 @@ impl CodexControlService {
         // Freeze the authorized route for this request. Network waits on one
         // owner never occupy the local binding/notification transaction gate.
         let config = self.config.read().await.clone();
-        if !config.enabled {
-            return Err("control_disabled");
-        }
         let routes: Vec<_> = config
             .endpoints
             .iter()
@@ -59,6 +74,24 @@ impl CodexControlService {
         }
         let mut outgoing = request.clone();
         match &mut outgoing.command {
+            CodexCommandV1::ReadCompletionReply {
+                endpoint_id,
+                execution_target_id,
+                ..
+            } => {
+                let route = route_by_alias(&routes, endpoint_id)?;
+                if execution_target_id != &route.execution_target_id {
+                    return Err("target_mapping_mismatch");
+                }
+                *endpoint_id = route
+                    .remote_endpoint_id
+                    .clone()
+                    .ok_or("endpoint_mapping_missing")?;
+                *execution_target_id = route
+                    .remote_target_id
+                    .clone()
+                    .ok_or("target_mapping_missing")?;
+            }
             CodexCommandV1::Bind {
                 session,
                 endpoint_id,
@@ -86,8 +119,13 @@ impl CodexControlService {
             | CodexCommandV1::GetThreadBinding { endpoint_id, .. }
             | CodexCommandV1::RenameThread { endpoint_id, .. }
             | CodexCommandV1::ReadThread { endpoint_id, .. }
+            | CodexCommandV1::ReadThreadPage { endpoint_id, .. }
+            | CodexCommandV1::UpgradeHistory { endpoint_id, .. }
             | CodexCommandV1::ReadHistoryDetail { endpoint_id, .. }
             | CodexCommandV1::ListHistory { endpoint_id, .. }
+            | CodexCommandV1::ReadRunProfiles { endpoint_id, .. }
+            | CodexCommandV1::ReadRunCatalog { endpoint_id, .. }
+            | CodexCommandV1::CheckEndpoint { endpoint_id }
             | CodexCommandV1::ListLoaded { endpoint_id }
             | CodexCommandV1::ReadDirectory { endpoint_id, .. } => {
                 *endpoint_id = route_by_alias(&routes, endpoint_id)?
@@ -109,7 +147,7 @@ impl CodexControlService {
         let peer = self.peer_connection(connection).await?;
         {
             let current=self.config.read().await;
-            if !current.enabled || !current.host_connections.contains(connection)
+            if !current.host_connections.contains(connection)
                 || routes.iter().any(|route|!current.endpoints.contains(route)) {
                 return Err("settings_conflict");
             }
@@ -143,7 +181,11 @@ impl CodexControlService {
         }
         let result = request_peer(&peer, outgoing).await?;
         let mut result=project(result, &routes)?;
-        self.project_terminal_associations(&mut result).await;
+        // Navigation resolves live terminals separately. An exact owner lookup must
+        // keep the ledger binding (including a closed terminal) after alias translation.
+        if !matches!(request.command, CodexCommandV1::GetCompletion { .. } | CodexCommandV1::GetThreadBinding { .. }) {
+            self.project_terminal_associations(&mut result).await;
+        }
         Ok(result)
     }
 

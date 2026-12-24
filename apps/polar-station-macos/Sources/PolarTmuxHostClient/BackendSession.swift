@@ -89,6 +89,10 @@ public actor PolarStationBackendSession {
         await client.setSessionFeedHandler(handler)
     }
 
+    public func workspaceTabsChanged(id: String, revision: UInt64) async {
+        await client.workspaceTabsChanged(id: id, revision: revision)
+    }
+
     public func setWorkspaceRelayHandler(
         _ handler: @escaping PolarTmuxHostClient.WorkspaceRelayHandler
     ) async {
@@ -199,6 +203,9 @@ public actor PolarStationBackendSession {
         try await client.requestCodex(request)
     }
 
+    public func requestColumbus(_ request: ColumbusRequest) async throws -> ColumbusResponse {
+        try await client.requestColumbus(request)
+    }
     public func requestInbox(
         _ request: InboxRequestEnvelopeV1
     ) async throws -> InboxResponseEnvelopeV1 {
@@ -275,8 +282,8 @@ public actor PolarStationBackendSession {
         if error is PolarTmuxDesktopSendError || error is CancellationError {
             return .rejected(error.localizedDescription)
         }
-        if let failure = error as? DesktopRequestFailure, !failure.outcome_unknown {
-            return .rejected(failure.message)
+        if let failure = error as? DesktopRequestFailure {
+            return failure.outcome_unknown ? .outcomeUnknown(failure.message) : .rejected(failure.message)
         }
         return .outcomeUnknown("The Host did not confirm this action. Its outcome is unknown; refresh before retrying. \(error.localizedDescription)")
     }

@@ -59,6 +59,15 @@ public:
 };
 
 #include "native_rd.h"
+#include "engine_thread.h"
+#include <string>
+
+// The legacy OpenGL API still uses its caller's current context.
+static std::atomic<EngineThread *> engine_thread{nullptr};
+static EngineThread *remote_owner() {
+    auto *owner = engine_thread.load(std::memory_order_acquire);
+    return owner && !owner->is_owner() ? owner : nullptr;
+}
 
 float GtkSurfaceDisplay::surface_scale_value = 1;
 static bool native_mobile = false;
@@ -128,13 +137,25 @@ extern "C" LIBGODOT_API int polar_godot_start(int argc, char **argv, int width, 
     glad_glGetTexImage = count_get_tex_image;
     return 1;
 }
+// Called from the native adapter's background loader. Publish only a ready
+// owner; querying pre-start statistics must never wait for engine startup.
+extern "C" LIBGODOT_API int polar_godot_start_owned(int argc, char **argv) {
+    static EngineThread owner;
+    int ok = owner.call([&] { return polar_godot_start(argc, argv, 2, 2, 0); });
+    if (ok) engine_thread.store(&owner, std::memory_order_release);
+    return ok;
+}
 extern "C" LIBGODOT_API void polar_godot_surface_scale(float scale) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_surface_scale(scale); });
+
     surface_scale = scale;
     GtkSurfaceDisplay::surface_scale_value = scale;
     if (instance && SceneTree::get_singleton() && SceneTree::get_singleton()->get_root() && SceneTree::get_singleton()->get_root()->get_content_scale_factor() != scale)
         SceneTree::get_singleton()->get_root()->set_content_scale_factor(scale);
 }
 extern "C" LIBGODOT_API int polar_godot_needs_frame() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_needs_frame(); });
+
     if (!instance) return 1;
     Node *scene = SceneTree::get_singleton()->get_current_scene();
     return !scene || !scene->has_method("needs_continuous_frames") || bool(scene->call("needs_continuous_frames"));
@@ -149,6 +170,8 @@ extern "C" LIBGODOT_API int polar_godot_frame(int width, int height, unsigned in
     return done ? (OS::get_singleton()->get_exit_code() ? -1 : 1) : 0;
 }
 extern "C" LIBGODOT_API void polar_godot_stop() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_stop(); });
+
     if (!instance) return;
     views.clear();
     input_view = nullptr;
@@ -160,20 +183,28 @@ extern "C" LIBGODOT_API void polar_godot_stop() {
 }
 // Event processing is independent of drawing. GTK holds the engine context.
 extern "C" LIBGODOT_API int polar_godot_events_fd() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_events_fd(); });
+
     if (!instance) return -1;
     if (event_bridge.is_null() && ClassDB::class_exists("PolarGraphicsEvents"))
         event_bridge = Ref<RefCounted>(Object::cast_to<RefCounted>(ClassDB::instantiate("PolarGraphicsEvents")));
     return event_bridge.is_valid() ? int(event_bridge->call("wake_fd")) : -1;
 }
 extern "C" LIBGODOT_API int64_t polar_godot_dispatch_events() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_dispatch_events(); });
+
     if (event_bridge.is_null()) return -1;
     event_bridge->call("dispatch");
     MessageQueue::get_singleton()->flush();
     return int64_t(event_bridge->call("next_delay"));
 }
-extern "C" LIBGODOT_API uint64_t polar_godot_readbacks() { return readback_calls; }
+extern "C" LIBGODOT_API uint64_t polar_godot_readbacks() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_readbacks(); });
+ return readback_calls; }
 
 extern "C" LIBGODOT_API void polar_godot_pointer_event(int kind, double x, double y, double dx, double dy, int button, int pressed, unsigned int mask, unsigned int modifiers, int double_click) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_pointer_event(kind, x, y, dx, dy, button, pressed, mask, modifiers, double_click); });
+
     if (!instance) return;
     if (kind == 0) {
         Ref<InputEventMouseMotion> event;
@@ -206,6 +237,8 @@ extern "C" LIBGODOT_API void polar_godot_pointer(int kind, double x, double y, d
     polar_godot_pointer_event(kind,x,y,dx,dy,button,pressed,pressed ? 1u : 0u,0,0);
 }
 extern "C" LIBGODOT_API void polar_godot_magnify(double x, double y, double factor, unsigned int modifiers) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_magnify(x, y, factor, modifiers); });
+
     if (!instance || !Math::is_finite(factor) || factor <= 0) return;
     Ref<InputEventMagnifyGesture> event;
     event.instantiate(); event->set_position(Vector2(x,y)); event->set_factor(factor);
@@ -213,6 +246,8 @@ extern "C" LIBGODOT_API void polar_godot_magnify(double x, double y, double fact
     deliver_input(event);
 }
 extern "C" LIBGODOT_API void polar_godot_pan_event(double x, double y, double dx, double dy, unsigned int modifiers, unsigned int phase) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_pan_event(x, y, dx, dy, modifiers, phase); });
+
     if (!instance || !Math::is_finite(dx) || !Math::is_finite(dy)) return;
     Ref<InputEventPanGesture> event;
     event.instantiate(); event->set_position(Vector2(x,y)); event->set_delta(Vector2(dx,dy));
@@ -226,6 +261,8 @@ extern "C" LIBGODOT_API void polar_godot_pan(double x, double y, double dx, doub
     polar_godot_pan_event(x, y, dx, dy, modifiers, 0);
 }
 extern "C" LIBGODOT_API void polar_godot_key(unsigned int unicode, unsigned int keyval, int pressed, unsigned int modifiers) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_key(unicode, keyval, pressed, modifiers); });
+
     if (!instance) return;
     Key key = static_cast<Key>(keyval >= 'a' && keyval <= 'z' ? keyval - 32 : keyval);
     switch (keyval) {
@@ -250,6 +287,8 @@ extern "C" LIBGODOT_API void polar_godot_key(unsigned int unicode, unsigned int 
     deliver_input(event);
 }
 extern "C" LIBGODOT_API int polar_godot_check_state() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_check_state(); });
+
     if (!instance) return 0;
     Node *scene = SceneTree::get_singleton()->get_current_scene();
     if (!scene) return 0;
@@ -261,11 +300,23 @@ void initialize_gtk_surface_module(ModuleInitializationLevel level) {}
 void uninitialize_gtk_surface_module(ModuleInitializationLevel level) {}
 
 extern "C" LIBGODOT_API void polar_godot_camera(double *yaw, double *distance) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_camera(yaw, distance); });
+
     if (!instance) return;
     Node *scene = SceneTree::get_singleton()->get_current_scene();
     if (!scene) return;
     *yaw = double(scene->get("orbit_yaw"));
     *distance = double(scene->get("wanted_distance"));
+}
+
+static void notify_host(EmbeddedView &view, const char *json) {
+    if (!engine_thread.load(std::memory_order_relaxed)) {
+        view.callback(json, view.context);
+        return;
+    }
+    EngineThread::notify([fn = view.callback, context = view.context, text = std::string(json)] {
+        fn(text.c_str(), context);
+    });
 }
 
 // Pushed scene state; callback strings are borrowed only for the duration of the call.
@@ -276,18 +327,18 @@ static void host_state_changed(Dictionary state, uint64_t id) {
     if (!view->callback) return;
     Dictionary event; event["kind"] = "state"; event["state"] = state;
     CharString json = JSON::stringify(event).utf8();
-    view->callback(json.get_data(), view->context);
+    notify_host(*view, json.get_data());
 }
 static void host_focus_search(uint64_t id) {
     EmbeddedView *view = views.getptr(id);
-    if (view && view->callback) view->callback("{\"kind\":\"focus_search\"}", view->context);
+    if (view && view->callback) notify_host(*view, "{\"kind\":\"focus_search\"}");
 }
 static void host_open_source(String path, uint64_t id) {
     EmbeddedView *view = views.getptr(id);
     if (!view || !view->callback) return;
     Dictionary event; event["kind"] = "open_source"; event["path"] = path;
     CharString json = JSON::stringify(event).utf8();
-    view->callback(json.get_data(), view->context);
+    notify_host(*view, json.get_data());
 }
 static void host_child_entered(Node *content, uint64_t id) {
     if (content->has_signal("host_open_source"))
@@ -298,13 +349,23 @@ static void host_child_entered(Node *content, uint64_t id) {
         content->connect("host_focus_search", callable_mp_static(host_focus_search).bind(id));
 }
 extern "C" LIBGODOT_API void polar_godot_view_subscribe(uint64_t id, HostEvent callback, void *context) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_subscribe(id, callback, context); });
+
     EmbeddedView *view = views.getptr(id);
     if (!view) return;
     view->callback = callback; view->context = context;
     Node *content = view->viewport->get_child_count() ? view->viewport->get_child(0) : nullptr;
     if (callback && content && content->has_method("host_state")) host_state_changed(content->call("host_state"), id);
 }
+extern "C" LIBGODOT_API void polar_godot_prepare_search_pipelines() {
+    if (auto *owner = remote_owner()) return owner->call([] { polar_godot_prepare_search_pipelines(); });
+    if (!instance || !views.is_empty()) return;
+    Node *scene = SceneTree::get_singleton()->get_current_scene();
+    if (scene && scene->has_method("prepare_search_pipelines")) scene->call("prepare_search_pipelines");
+}
 extern "C" LIBGODOT_API void polar_godot_view_command(uint64_t id, const char *action, const char *query) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_command(id, action, query); });
+
     EmbeddedView *view = views.getptr(id);
     if (!view || !action || !query) return;
     Node *content = view->viewport->get_child_count() ? view->viewport->get_child(0) : nullptr;
@@ -313,8 +374,10 @@ extern "C" LIBGODOT_API void polar_godot_view_command(uint64_t id, const char *a
     content->call("host_command", String::utf8(action), String::utf8(query));
 }
 
-// Stable view identity belongs to the caller; all calls run on the GTK GL thread.
+// Stable view identity belongs to the caller; native RD scenes live on the engine owner.
 extern "C" LIBGODOT_API uint64_t polar_godot_view_create(const char *identity, const char *scene) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_create(identity, scene); });
+
     if (!instance) return 0;
     Ref<PackedScene> packed = ResourceLoader::load(String::utf8(scene));
     if (packed.is_null()) return 0;
@@ -335,6 +398,8 @@ extern "C" LIBGODOT_API uint64_t polar_godot_view_create(const char *identity, c
     return id;
 }
 extern "C" LIBGODOT_API void polar_godot_view_configure(uint64_t id, int width, int height, float scale, int visible) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_configure(id, width, height, scale, visible); });
+
     EmbeddedView *view = views.getptr(id);
     if (!view || width < 1 || height < 1 || scale <= 0) return;
     Size2i size(width, height), logical(MAX(1, int(width / scale)), MAX(1, int(height / scale)));
@@ -366,17 +431,23 @@ extern "C" LIBGODOT_API void polar_godot_view_configure(uint64_t id, int width, 
     }
 }
 extern "C" LIBGODOT_API int polar_godot_view_needs_frame(uint64_t id) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_needs_frame(id); });
+
     EmbeddedView *view = views.getptr(id);
     if (!view || !view->visible) return 0;
     Node *content = view->viewport->get_child_count() ? view->viewport->get_child(0) : nullptr;
     return view->dirty || (content && content->has_method("needs_continuous_frames") && bool(content->call("needs_continuous_frames")));
 }
 extern "C" LIBGODOT_API void polar_godot_view_input(uint64_t id) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_input(id); });
+
     EmbeddedView *view = views.getptr(id);
     input_view = view ? view->viewport : nullptr;
     if (view) view->dirty = true;
 }
 extern "C" LIBGODOT_API int polar_godot_step(unsigned int fbo) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_step(fbo); });
+
     if (!instance || (!native_mobile && !fbo)) return 1;
     if (!native_mobile) GLES3::TextureStorage::system_fbo = fbo;
     for (KeyValue<uint64_t, EmbeddedView> &entry : views) {
@@ -425,6 +496,8 @@ extern "C" LIBGODOT_API int polar_godot_view_present(uint64_t id, int width, int
     return polar_godot_view_present_context(id, width, height, destination, present_fbo);
 }
 extern "C" LIBGODOT_API void polar_godot_view_destroy(uint64_t id) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_destroy(id); });
+
     EmbeddedView *view = views.getptr(id);
     if (!view) return;
     if (input_view == view->viewport) input_view = nullptr;
@@ -440,20 +513,34 @@ static RID native_view_texture(uint64_t id) {
     auto *server=RenderingServer::get_singleton();
     return server->texture_get_rd_texture(server->viewport_get_texture(view->viewport->get_viewport_rid()));
 }
-extern "C" LIBGODOT_API uint64_t polar_godot_native_device() {return rd_resource(RenderingDevice::DRIVER_RESOURCE_LOGICAL_DEVICE);}
-extern "C" LIBGODOT_API uint64_t polar_godot_native_queue() {return rd_resource(RenderingDevice::DRIVER_RESOURCE_COMMAND_QUEUE);}
+extern "C" LIBGODOT_API uint64_t polar_godot_native_device() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_native_device(); });
+return rd_resource(RenderingDevice::DRIVER_RESOURCE_LOGICAL_DEVICE);}
+extern "C" LIBGODOT_API uint64_t polar_godot_native_queue() {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_native_queue(); });
+return rd_resource(RenderingDevice::DRIVER_RESOURCE_COMMAND_QUEUE);}
 extern "C" LIBGODOT_API uint64_t polar_godot_view_native_texture(uint64_t id) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_view_native_texture(id); });
+
     RID texture=native_view_texture(id);
     return texture.is_valid() ? rd->get_driver_resource(RenderingDevice::DRIVER_RESOURCE_TEXTURE,texture,0) : 0;
 }
 #ifdef VULKAN_ENABLED
 extern "C" LIBGODOT_API void *polar_godot_export_create(uint64_t id,int width,int height,int *fd,uint64_t *size) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_export_create(id, width, height, fd, size); });
+
     RID source=native_view_texture(id);if(!source.is_valid())return nullptr;
     auto *image=new NativeExport;
     *fd=image->create(source,width,height,size);
     if(*fd<0){delete image;return nullptr;}return image;
 }
-extern "C" LIBGODOT_API int polar_godot_export_semaphore(void *image,int ready) {return image ? static_cast<NativeExport*>(image)->semaphore_fd(ready) : -1;}
-extern "C" LIBGODOT_API int polar_godot_export_copy(void *image,uint64_t id) {RID source=native_view_texture(id);return image && source.is_valid() && static_cast<NativeExport*>(image)->copy(source);}
-extern "C" LIBGODOT_API void polar_godot_export_destroy(void *image) {delete static_cast<NativeExport*>(image);}
+extern "C" LIBGODOT_API int polar_godot_export_semaphore(void *image,int ready) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_export_semaphore(image, ready); });
+return image ? static_cast<NativeExport*>(image)->semaphore_fd(ready) : -1;}
+extern "C" LIBGODOT_API int polar_godot_export_copy(void *image,uint64_t id) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_export_copy(image, id); });
+RID source=native_view_texture(id);return image && source.is_valid() && static_cast<NativeExport*>(image)->copy(source);}
+extern "C" LIBGODOT_API void polar_godot_export_destroy(void *image) {
+    if (auto *owner = remote_owner()) return owner->call([&] { return polar_godot_export_destroy(image); });
+delete static_cast<NativeExport*>(image);}
 #endif

@@ -151,7 +151,10 @@ pub enum InboxApiV1 {
 pub enum InboxCommandV1 {
     /// Native-origin metadata is opaque to the Host. Attention facts are
     /// looked up by Session identity, never supplied by the renderer.
+    /// The v1 response contains only this observation's change, never a history page.
     ObserveAttention { origin: TerminalOriginHandleV1 },
+    /// Explicit desktop notification activation, scoped to the original message.
+    GetMessage { message_id: InboxMessageIdV1 },
     GetPage {
         before_created_at_ms: Option<u64>,
         limit: u16,
@@ -191,6 +194,7 @@ impl InboxCommandV1 {
     fn validate(&self) -> Result<(), ProtocolValidationError> {
         match self {
             Self::ObserveAttention { origin } => origin.validate(),
+            Self::GetMessage { message_id } => validate_message_id(message_id),
             Self::GetPage { limit, .. } if !(1..=200).contains(limit) => Err(
                 ProtocolValidationError::InvalidIdentifier("Inbox page limit"),
             ),

@@ -12,16 +12,21 @@ const voice_settings = @import("voice_settings.zig");
 pub const Action = union(enum) {
     reload,
     appearance: settings.Appearance,
+    theme_selection: settings.Theme,
+    chat_send_mode: []const u8,
     attention: settings.Attention,
+    tmux_status_bar: []const []const u8,
+    preview_tmux_status_bar,
     monitoring: settings.Monitoring,
     session_summary: settings.SessionSummary,
     test_summary: settings.SessionSummary,
     inspect_codex_notify,
-    configure_codex_notify,
     open_workspace_font,
     open_connections,
     open_resources,
-    open_diagnostics,
+    open_voice_input,
+    open_voice_account,
+    open_voice_test,
     open_codex,
     open_connectors,
     voice_changed,
@@ -38,13 +43,24 @@ pub const Panel = struct {
     voice: ?*voice_settings.Panel = null,
     prompt_editor: ?*@import("settings_text_editor.zig").Panel = null,
     pages: ?*gtk.Stack = null,
-    workspace_font_box:?*gtk.Box=null,
     theme_projection: ?settings.ThemeProjection = null,
+    tmux_fields: ?std.json.Parsed(settings.TmuxStatusView) = null,
+    tmux_toggles: std.ArrayListUnmanaged(*gtk.ToggleButton) = .empty,
+    tmux_preview: ?*gtk.Label = null,
+    tmux_purpose: ?*gtk.Entry = null,
+    tmux_purpose_dirty: bool = false,
+    tmux_save: ?*gtk.Button = null,
+    tmux_warning: ?*gtk.Label = null,
+    tmux_supported: bool = false,
+    tmux_preview_binding: ?[]u8 = null,
+    tmux_preview_revision: u64 = 0,
+    tmux_preview_request: ?[]u8 = null,
+    tmux_preview_reply: ?std.json.Parsed(settings.TmuxPreviewReply) = null,
     appearance_value: settings.Appearance = .{},
     rendering: bool = false,
     theme_follow: ?*gtk.CheckButton = null,
-    theme_preview_css: [6]?*gtk.CssProvider = .{null} ** 6,
-    theme_buttons: [6]?*gtk.Button = .{null} ** 6,
+    theme_preview_css: [6]?*gtk.CssProvider = @splat(null),
+    theme_buttons: [6]?*gtk.Button = @splat(null),
     theme_contexts: [6]ThemeChoice = undefined,
     theme_list: std.ArrayListUnmanaged([:0]u8) = .empty,
     theme_dropdown: ?*gtk.DropDown = null,
@@ -71,15 +87,14 @@ pub const Panel = struct {
     monitoring_quiet_period: ?*gtk.SpinButton = null,
     save_monitoring: ?*gtk.Button = null,
     summary_enabled: ?*gtk.ToggleButton = null,
-    summary_command: ?*gtk.Entry = null,
     summary_model: ?*gtk.Entry = null,
     summary_timeout: ?*gtk.SpinButton = null,
     summary_quiet_period: ?*gtk.SpinButton = null,
     save_summary: ?*gtk.Button = null,
     test_summary: ?*gtk.Button = null,
+    provider_result: ?*gtk.Label = null,
     codex_notify_status: ?*gtk.Label = null,
     inspect_codex_notify: ?*gtk.Button = null,
-    configure_codex_notify: ?*gtk.Button = null,
     notifications_enabled: ?*gtk.ToggleButton = null,
     save_notifications: ?*gtk.Button = null,
     backend_available: bool = false,
@@ -88,23 +103,14 @@ pub const Panel = struct {
         const self: *Panel = @ptrCast(@alignCast(context orelse return));
         self.action_fn(self.action_context, if (shortcut) .voice_shortcuts else .voice_changed);
     }
-    fn terminologyClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
-        if (self.pages) |pages| pages.setVisibleChildName("terminology");
-    }
-    fn recordingDeleted(context: ?*anyopaque, id: []const u8) void {
-        const self: *Panel = @ptrCast(@alignCast(context orelse return));
-        self.action_fn(self.action_context, .{ .dictate_deleted = id });
-    }
-    fn recoverRecording(context: ?*anyopaque, id: []const u8) void {
-        const self: *Panel = @ptrCast(@alignCast(context orelse return));
-        if (self.voice) |panel| panel.cancelTests();
-        self.action_fn(self.action_context, .{ .dictate_recover = id });
-    }
     pub fn init(allocator: std.mem.Allocator, app: *Application, action_fn: ActionFn, context: ?*anyopaque) Panel {
         return .{ .allocator = allocator, .app = app, .action_fn = action_fn, .action_context = context,.edit_lease=.init(allocator) };
     }
     pub fn deinit(self: *Panel) void {
         self.edit_lease.deinit();
+        self.releaseTmuxPreview();
+        if (self.tmux_fields) |fields| fields.deinit();
+        self.tmux_toggles.deinit(self.allocator);
         const voice=self.voice;self.voice=null;
         if(voice) |panel| panel.destroy();
         if (self.content) |content| content.as(gobject.Object).unref();
@@ -113,17 +119,13 @@ pub const Panel = struct {
         self.theme_list.deinit(self.allocator);
         self.* = undefined;
     }
-    pub fn setupWidget(self: *Panel) ?*gtk.Widget {
+    pub fn voicePanel(self: *Panel) ?*voice_settings.Panel {
         self.ensureContent();
-        return if (self.voice) |panel| panel.setup.as(gtk.Widget) else null;
+        return self.voice;
     }
     fn voiceObserved(context: ?*anyopaque) void {
         const self: *Panel = @ptrCast(@alignCast(context orelse return));
         self.action_fn(self.action_context, .voice_observed);
-    }
-    fn openDiagnostics(context: ?*anyopaque) void {
-        const self: *Panel = @ptrCast(@alignCast(context orelse return));
-        self.action_fn(self.action_context, .open_diagnostics);
     }
     pub fn embed(self:*Panel, projection:?*const settings.Projection, page:[:0]const u8) ?auxiliary.ContentLease {
         self.ensureContent();
@@ -131,15 +133,10 @@ pub const Panel = struct {
         self.pages.?.setVisibleChildName(page);
         return auxiliary.ContentLease.borrow(self.content.?.as(gtk.Widget));
     }
-    pub fn setWorkspaceFontContent(self:*Panel,widget:*gtk.Widget) void {
-        const box=self.workspace_font_box orelse return;
-        if(widget.getParent()==box.as(gtk.Widget)) return;
-        while(box.as(gtk.Widget).getFirstChild()) |child| box.remove(child);
-        box.append(widget);
-    }
     pub fn setBackendAvailable(self: *Panel, available: bool) void {
         self.backend_available = available;
         if(!available) self.edit_lease.disconnected();
+        if (!available) self.clearTmuxPreview();
         if (self.content != null) self.applyBackendAvailability();
     }
     pub fn render(self: *Panel, projection: *const settings.Projection) void {
@@ -173,7 +170,7 @@ pub const Panel = struct {
         self.theme_dropdown.?.setSelected(selected);
         self.edit_lease.observe(projection.revision);
         self.rebase.?.as(gtk.Widget).setVisible(@intFromBool(self.edit_lease.canRebase()));
-        const rebase_label=self.allocator.dupeZ(u8,self.edit_lease.rebaseLabel()) catch return;
+        const rebase_label=self.allocator.dupeSentinel(u8,self.edit_lease.rebaseLabel(), 0) catch return;
         defer self.allocator.free(rebase_label);self.rebase.?.setLabel(rebase_label);
         if(self.edit_lease.replaces(.appearance)) {
         const adaptive = projection.appearance.layout_map_width == null;
@@ -193,15 +190,34 @@ pub const Panel = struct {
         }
         if(self.edit_lease.replaces(.session_summary)) {
         self.summary_enabled.?.setActive(@intFromBool(projection.session_summary.enabled));
-        setEntry(self.allocator, self.summary_command.?, projection.session_summary.command) catch {};
         setEntry(self.allocator, self.summary_model.?, projection.session_summary.model orelse "") catch {};
         self.summary_timeout.?.setValue(@floatFromInt(projection.session_summary.timeout_ms / 1000));
         self.summary_quiet_period.?.setValue(@floatFromInt(projection.session_summary.quiet_period_ms / 1000));
         }
         if(self.edit_lease.replaces(.attention)) self.notifications_enabled.?.setActive(@intFromBool(projection.attention.system_notifications_enabled));
+        self.tmux_supported = if (self.tmux_fields) |fields|
+            projection.tmux_status_bar != null and fields.value.fields.len == self.tmux_toggles.items.len
+        else false;
+        if (self.edit_lease.replaces(.tmux_status_bar)) {
+            if (self.tmux_fields) |fields| for (fields.value.fields[0..self.tmux_toggles.items.len], self.tmux_toggles.items) |field, button| {
+                const saved = projection.tmux_status_bar orelse &.{};
+                const enabled = for (saved) |id| {
+                    if (std.mem.eql(u8, id, field.id)) break true;
+                } else false;
+                button.setActive(@intFromBool(enabled));
+            };
+        }
+        self.refreshTmuxPreview();
+        if (projection.tmux_status_warning) |warning| self.showTmuxWarning(warning);
         self.applyBackendAvailability();
         setLabel(self.allocator, self.theme_error.?, "") catch {};
         self.state.?.as(gtk.Widget).setVisible(0);
+    }
+    pub fn showProviderResult(self:*Panel, message:[]const u8) void {
+        if (self.provider_result) |result| {
+            setLabel(self.allocator,result,message) catch return;
+            result.as(gtk.Widget).setVisible(1);
+        }
     }
     pub fn showError(self: *Panel, message: []const u8) void {
         if (self.state) |label_widget| {
@@ -221,7 +237,163 @@ pub const Panel = struct {
             .unsupported => "Codex notify: Unsupported target",
         };
         setLabel(self.allocator, self.codex_notify_status.?, status_text) catch {};
-        self.configure_codex_notify.?.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and status == .missing));
+    }
+
+    fn selectedTmuxFields(self: *Panel, out: *std.ArrayListUnmanaged([]const u8)) !void {
+        const fields = self.tmux_fields orelse return;
+        for (fields.value.fields[0..self.tmux_toggles.items.len], self.tmux_toggles.items) |field, button| {
+            if (button.getActive() != 0) try out.append(self.allocator, field.id);
+        }
+    }
+
+    fn refreshTmuxPreview(self: *Panel) void {
+        const preview = self.tmux_preview orelse return;
+        const facts = self.tmuxFacts();
+        if (self.tmux_purpose) |entry| {
+            entry.as(gtk.Widget).setSensitive(@intFromBool(self.tmux_supported and self.backend_available and facts != null));
+        }
+        if (!self.tmux_supported) {
+            preview.setText("tmux Status Bar settings are unavailable.");
+            return;
+        }
+        if (self.tmux_preview_binding == null) {
+            preview.setText("Select a tmux pane to preview.");
+            return;
+        }
+        if (self.tmux_preview_request != null) {
+            preview.setText("Loading preview…");
+            return;
+        }
+        if (facts == null) {
+            preview.setText("Preview unavailable for this pane.");
+            return;
+        }
+        var fields: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer fields.deinit(self.allocator);
+        self.selectedTmuxFields(&fields) catch return;
+        const view = settings.tmuxStatusView(self.allocator, fields.items, facts, self.tmuxPurposeDraft()) catch return;
+        defer view.deinit();
+        const line = if (fields.items.len == 0) "Status bar hidden"
+            else if (view.value.preview.len == 0) "No selected fields available."
+            else view.value.preview;
+        setLabel(self.allocator, preview, line) catch {};
+    }
+
+    pub fn tmuxPreviewRoot(self: *const Panel) ?*gtk.Root {
+        const preview = (self.tmux_preview orelse return null).as(gtk.Widget);
+        return if (preview.getMapped() != 0) preview.getRoot() else null;
+    }
+
+    fn releaseTmuxPreview(self: *Panel) void {
+        if (self.tmux_preview_binding) |binding| self.allocator.free(binding);
+        if (self.tmux_preview_request) |request| self.allocator.free(request);
+        if (self.tmux_preview_reply) |reply| reply.deinit();
+        self.tmux_preview_binding = null;
+        self.tmux_preview_request = null;
+        self.tmux_preview_reply = null;
+    }
+
+    pub fn clearTmuxPreview(self: *Panel) void {
+        if (self.tmux_preview_binding == null) return;
+        self.releaseTmuxPreview();
+        self.resetTmuxPurpose("");
+        self.refreshTmuxPreview();
+    }
+
+    pub fn beginTmuxPreview(self: *Panel, binding: []const u8, request: []const u8, revision: u64) !void {
+        const owned_binding = try self.allocator.dupe(u8, binding);
+        errdefer self.allocator.free(owned_binding);
+        const owned_request = try self.allocator.dupe(u8, request);
+        if (self.tmux_preview_binding == null or !std.mem.eql(u8, self.tmux_preview_binding.?, binding)) {
+            self.resetTmuxPurpose("");
+        }
+        self.releaseTmuxPreview();
+        self.tmux_preview_binding = owned_binding;
+        self.tmux_preview_revision = revision;
+        self.tmux_preview_request = owned_request;
+        self.refreshTmuxPreview();
+    }
+
+    pub fn finishTmuxPreview(self: *Panel, request: []const u8, reply: ?std.json.Parsed(settings.TmuxPreviewReply)) void {
+        if (self.tmux_preview_request) |active| {
+            if (std.mem.eql(u8, active, request)) {
+                self.allocator.free(active);
+                self.tmux_preview_request = null;
+                self.tmux_preview_reply = reply;
+                if (self.tmuxFacts() != null) {
+                    const saved = self.savedTmuxPurpose();
+                    const draft = self.tmuxPurposeDraft();
+                    if (draft == null or std.mem.eql(u8, std.mem.trim(u8, draft.?, " "), saved)) {
+                        self.resetTmuxPurpose(saved);
+                    }
+                }
+                self.refreshTmuxPreview();
+                return;
+            }
+        }
+        if (reply) |stale| stale.deinit();
+    }
+
+    fn tmuxFacts(self: *const Panel) ?std.json.Value {
+        return if (self.tmux_preview_reply) |reply| reply.value.response.result.tmux_status_facts else null;
+    }
+
+    fn savedTmuxPurpose(self: *const Panel) []const u8 {
+        const facts = self.tmuxFacts() orelse return "";
+        if (facts != .object) return "";
+        const value = facts.object.get("purpose") orelse return "";
+        return if (value == .string) value.string else "";
+    }
+
+    pub fn tmuxPurposeDraft(self: *const Panel) ?[]const u8 {
+        if (!self.tmux_purpose_dirty) return null;
+        const widget = self.tmux_purpose orelse return null;
+        return text(widget);
+    }
+
+    fn resetTmuxPurpose(self: *Panel, value: []const u8) void {
+        const widget = self.tmux_purpose orelse return;
+        const was_rendering = self.rendering;
+        self.rendering = true;
+        defer self.rendering = was_rendering;
+        setEntry(self.allocator, widget, value) catch return;
+        self.tmux_purpose_dirty = false;
+    }
+
+    fn tmuxPurposeChanged(_: *gtk.Editable, self: *Panel) callconv(.c) void {
+        if (self.rendering) return;
+        self.tmux_purpose_dirty = !std.mem.eql(u8, text(self.tmux_purpose.?), self.savedTmuxPurpose());
+        self.edit_lease.edit(.tmux_status_bar);
+        self.refreshTmuxPreview();
+    }
+
+    fn tmuxPreviewShown(_: *gtk.Widget, self: *Panel) callconv(.c) void {
+        self.action_fn(self.action_context, .preview_tmux_status_bar);
+    }
+
+    fn tmuxPreviewHidden(_: *gtk.Widget, self: *Panel) callconv(.c) void {
+        self.clearTmuxPreview();
+    }
+
+    fn tmuxChanged(_: *gtk.ToggleButton, self: *Panel) callconv(.c) void {
+        if (self.rendering) return;
+        self.edit_lease.edit(.tmux_status_bar);
+        self.refreshTmuxPreview();
+    }
+
+    fn saveTmuxClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
+        if (!self.tmux_supported) return;
+        var fields: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer fields.deinit(self.allocator);
+        self.selectedTmuxFields(&fields) catch return;
+        self.showTmuxWarning("");
+        self.action_fn(self.action_context, .{ .tmux_status_bar = fields.items });
+    }
+
+    fn showTmuxWarning(self: *Panel, message: []const u8) void {
+        const warning = self.tmux_warning orelse return;
+        setLabel(self.allocator, warning, message) catch return;
+        warning.as(gtk.Widget).setVisible(@intFromBool(message.len != 0));
     }
 
     fn ensureContent(self: *Panel) void {
@@ -310,33 +482,45 @@ pub const Panel = struct {
         appearance_page.append(appearance.as(gtk.Widget));
         _ = body.addTitled(appearance_page.as(gtk.Widget), "appearance", "Appearance");
 
-        const intelligence = section("Intelligence");
+        const monitoring = section("Session monitoring");
+        const summaries = section("Automatic summaries");
+        const notify = section("Codex Notify");
         const monitoring_enabled = toggle("Monitor tmux Sessions", true);
         const monitoring_codex_titles = toggle("Use Codex pane-title signals", true);
         const monitoring_quiet_period = gtk.SpinButton.newWithRange(1, 30, 1);
         const save_monitoring = gtk.Button.newWithLabel("Save Monitoring");
-        intelligence.append(monitoring_enabled.as(gtk.Widget));
-        intelligence.append(monitoring_codex_titles.as(gtk.Widget));
-        appendRow(intelligence, label("Analyze after quiet (seconds)", "caption").as(gtk.Widget), monitoring_quiet_period.as(gtk.Widget), save_monitoring.as(gtk.Widget));
-        const summary_enabled = toggle("Use Codex app-server summaries", false);
-        const command = gtk.Entry.new();
-        command.setPlaceholderText("Codex executable");
+        monitoring.append(monitoring_enabled.as(gtk.Widget));
+        monitoring.append(monitoring_codex_titles.as(gtk.Widget));
+        appendRow(monitoring, label("Analyze after quiet (seconds)", "caption").as(gtk.Widget), monitoring_quiet_period.as(gtk.Widget), save_monitoring.as(gtk.Widget));
+        const summary_enabled = toggle("Use Adam summaries", false);
         const model = gtk.Entry.new();
-        model.setPlaceholderText("Model (empty means Auto)");
+        model.setPlaceholderText("No text profile selected");
+        model.as(gtk.Editable).setEditable(0);
+        model.as(gtk.Widget).setVisible(0);
+        const selected_profile = label("No text profile selected","caption");
+        selected_profile.setWrap(1);
+        selected_profile.setWrapMode(.word_char);
+        selected_profile.setXalign(0);
+        const summary_profiles = gtk.Box.new(.vertical, 4);
         const timeout = gtk.SpinButton.newWithRange(1, 60, 1);
         const quiet_period = gtk.SpinButton.newWithRange(1, 30, 1);
         const save_summary = gtk.Button.newWithLabel("Save");
         const test_summary = gtk.Button.newWithLabel("Test Provider");
-        intelligence.append(summary_enabled.as(gtk.Widget));
-        intelligence.append(command.as(gtk.Widget));
-        intelligence.append(model.as(gtk.Widget));
-        appendRow(intelligence, label("Timeout (seconds)", "caption").as(gtk.Widget), timeout.as(gtk.Widget), save_summary.as(gtk.Widget));
-        intelligence.append(test_summary.as(gtk.Widget));
+        summaries.append(summary_enabled.as(gtk.Widget));
+        summaries.append(selected_profile.as(gtk.Widget));
+        summaries.append(summary_profiles.as(gtk.Widget));
+        summaries.append(model.as(gtk.Widget));
+        appendRow(summaries, label("Timeout (seconds)", "caption").as(gtk.Widget), timeout.as(gtk.Widget), save_summary.as(gtk.Widget));
+        summaries.append(test_summary.as(gtk.Widget));
+        const result_label=label("","caption");result_label.setWrap(1);result_label.setXalign(0);
+        result_label.as(gtk.Widget).setVisible(0);summaries.append(result_label.as(gtk.Widget));self.provider_result=result_label;
         const codex_notify_status = label("Codex notify: Not checked", "caption");
         const inspect_codex_notify = gtk.Button.newWithLabel("Check Codex Notify");
-        const configure_codex_notify = gtk.Button.newWithLabel("Add Polar Station Notify");
-        appendRow(intelligence, codex_notify_status.as(gtk.Widget), inspect_codex_notify.as(gtk.Widget), configure_codex_notify.as(gtk.Widget));
-        _ = body.addTitled(intelligence.as(gtk.Widget), "intelligence", "Intelligence");
+        appendRow(notify, codex_notify_status.as(gtk.Widget), inspect_codex_notify.as(gtk.Widget), null);
+        notify.append(label("Legacy configuration only. Notifications use the app server.", "caption").as(gtk.Widget));
+        _ = body.addTitled(monitoring.as(gtk.Widget), "monitoring", "Session monitoring");
+        _ = body.addTitled(summaries.as(gtk.Widget), "summaries", "Automatic summaries");
+        _ = body.addTitled(notify.as(gtk.Widget), "codex_notify", "Codex Notify");
 
         const notifications = section("Notifications");
         const notifications_enabled = toggle("Show generic system notifications for urgent attention", false);
@@ -351,11 +535,40 @@ pub const Panel = struct {
         notifications.append(connectors.as(gtk.Widget));
         _ = body.addTitled(notifications.as(gtk.Widget), "notifications", "Notifications");
 
-        const workspace = section("Workspace");
-        const workspace_font=gtk.Box.new(.vertical,8);
-        self.workspace_font_box=workspace_font;
-        workspace.append(workspace_font.as(gtk.Widget));
-        _ = body.addTitled(workspace.as(gtk.Widget), "workspace", "Workspace");
+        const tmux = section("tmux Status Bar");
+        self.tmux_preview = label("Loading Settings…", "monospace");
+        _ = gtk.Widget.signals.map.connect(self.tmux_preview.?.as(gtk.Widget), *Panel, tmuxPreviewShown, self, .{});
+        _ = gtk.Widget.signals.unmap.connect(self.tmux_preview.?.as(gtk.Widget), *Panel, tmuxPreviewHidden, self, .{});
+        tmux.append(self.tmux_preview.?.as(gtk.Widget));
+        tmux.append(label("Save updates open panes in this workspace and sets the default for new sessions.", "caption").as(gtk.Widget));
+        const purpose = gtk.Entry.new();
+        purpose.setPlaceholderText("Task or purpose for this pane");
+        purpose.setMaxLength(128);
+        purpose.as(gtk.Widget).setSensitive(0);
+        self.tmux_purpose = purpose;
+        _ = gtk.Editable.signals.changed.connect(purpose.as(gtk.Editable), *Panel, tmuxPurposeChanged, self, .{});
+        tmux.append(purpose.as(gtk.Widget));
+        self.tmux_save = gtk.Button.newWithLabel("Save");
+        connect(self.tmux_save.?, Panel, saveTmuxClicked, self);
+        tmux.append(self.tmux_save.?.as(gtk.Widget));
+        self.tmux_warning = label("", "caption");
+        self.tmux_warning.?.setWrap(1);
+        self.tmux_warning.?.as(gtk.Widget).setVisible(0);
+        tmux.append(self.tmux_warning.?.as(gtk.Widget));
+        self.tmux_fields = settings.tmuxStatusView(self.allocator, &.{}, null, null) catch null;
+        if (self.tmux_fields) |fields| for (fields.value.fields) |field| {
+            const title = self.allocator.dupeSentinel(u8, field.label, 0) catch break;
+            defer self.allocator.free(title);
+            self.tmux_toggles.ensureUnusedCapacity(self.allocator, 1) catch break;
+            const button = gtk.ToggleButton.new();
+            button.as(gtk.Button).setLabel(title);
+            @import("form_controls.zig").wrapCaption(button.as(gtk.Button).getChild());
+            self.tmux_toggles.appendAssumeCapacity(button);
+            _ = gtk.ToggleButton.signals.toggled.connect(button, *Panel, tmuxChanged, self, .{});
+            tmux.append(button.as(gtk.Widget));
+        };
+        _ = body.addTitled(tmux.as(gtk.Widget), "tmux_status_bar", "tmux Status Bar");
+
         const connections = section("Connections");
         const open_connections = gtk.Button.newWithLabel("Open Connections…");
         connections.append(open_connections.as(gtk.Widget));
@@ -367,15 +580,14 @@ pub const Panel = struct {
         self.voice = voice_settings.Panel.create() catch null;
         if (self.voice) |panel| {
             if (self.prompt_editor) |editor| panel.attachTextEditor(editor);
+            panel.summary_entry = model;
+            panel.summary_label = selected_profile;
+            _ = gtk.Editable.signals.changed.connect(model.as(gtk.Editable), *voice_settings.Panel, voice_settings.Panel.summaryChanged, panel, .{});
+            panel.summary_rows = summary_profiles;
             panel.callback = voiceAction;
-            panel.open_setup = openDiagnostics;
             panel.observations_changed = voiceObserved;
-            panel.recover_recording = recoverRecording;
-            panel.recording_deleted = recordingDeleted;
             panel.callback_context = self;
             _ = body.addTitled(panel.root.as(gtk.Widget), "voice", "Voice");
-            _ = body.addTitled(panel.terminology_root.as(gtk.Widget), "terminology", "Terminology");
-            connect(panel.terminology_button, Panel, terminologyClicked, self);
         }
         scroll.setChild(body.as(gtk.Widget));
         shell.append(scroll.as(gtk.Widget));
@@ -384,7 +596,6 @@ pub const Panel = struct {
         connect(save_summary, Panel, saveSummaryClicked, self);
         connect(test_summary, Panel, testSummaryClicked, self);
         connect(inspect_codex_notify, Panel, inspectCodexNotifyClicked, self);
-        connect(configure_codex_notify, Panel, configureCodexNotifyClicked, self);
         connect(save_notifications, Panel, saveNotificationsClicked, self);
         connect(open_connections, Panel, connectionsClicked, self);
         connect(open_resources, Panel, resourcesClicked, self);
@@ -404,7 +615,6 @@ pub const Panel = struct {
         self.monitoring_quiet_period = monitoring_quiet_period;
         self.save_monitoring = save_monitoring;
         self.summary_enabled = summary_enabled;
-        self.summary_command = command;
         self.summary_model = model;
         self.summary_timeout = timeout;
         self.summary_quiet_period = quiet_period;
@@ -412,7 +622,6 @@ pub const Panel = struct {
         self.test_summary = test_summary;
         self.codex_notify_status = codex_notify_status;
         self.inspect_codex_notify = inspect_codex_notify;
-        self.configure_codex_notify = configure_codex_notify;
         self.notifications_enabled = notifications_enabled;
         self.save_notifications = save_notifications;
         for ([_]*gtk.SpinButton{interface_text_scale,width,chat_message_cache,chat_presentation_cache}) |field| trackEdit(self,.appearance,field.as(gtk.Editable),gtk.Editable.signals.changed);
@@ -420,7 +629,7 @@ pub const Panel = struct {
         for ([_]*gtk.ToggleButton{monitoring_enabled,monitoring_codex_titles}) |field| trackEdit(self,.monitoring,field,gtk.ToggleButton.signals.toggled);
         trackEdit(self,.monitoring,monitoring_quiet_period.as(gtk.Editable),gtk.Editable.signals.changed);
         trackEdit(self,.session_summary,summary_enabled,gtk.ToggleButton.signals.toggled);
-        for ([_]*gtk.Entry{command,model}) |field| trackEdit(self,.session_summary,field.as(gtk.Editable),gtk.Editable.signals.changed);
+        trackEdit(self,.session_summary,model.as(gtk.Editable),gtk.Editable.signals.changed);
         for ([_]*gtk.SpinButton{timeout,quiet_period}) |field| trackEdit(self,.session_summary,field.as(gtk.Editable),gtk.Editable.signals.changed);
         trackEdit(self,.attention,notifications_enabled,gtk.ToggleButton.signals.toggled);
     }
@@ -435,8 +644,11 @@ pub const Panel = struct {
         for (self.theme_buttons) |candidate| if (candidate) |button| button.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and self.theme_projection != null));
         if (self.theme_follow) |follow| follow.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and self.theme_projection != null));
         if (self.theme_dropdown) |dropdown| dropdown.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and self.theme_projection != null));
+        const tmux_enabled = @intFromBool(self.backend_available and self.tmux_supported);
+        if (self.tmux_save) |button| button.as(gtk.Widget).setSensitive(tmux_enabled);
+        for (self.tmux_toggles.items) |button| button.as(gtk.Widget).setSensitive(tmux_enabled);
         const enabled = @intFromBool(self.backend_available);
-        inline for (.{ self.save_width, self.save_monitoring, self.save_summary, self.test_summary, self.inspect_codex_notify, self.configure_codex_notify, self.save_notifications }) |candidate| {
+        inline for (.{ self.save_width, self.save_monitoring, self.save_summary, self.test_summary, self.inspect_codex_notify, self.save_notifications }) |candidate| {
             if (candidate) |button| button.as(gtk.Widget).setSensitive(enabled);
         }
         if (!self.backend_available) self.showError("Background unavailable — Settings remain open. Reconnect to save.");
@@ -446,7 +658,6 @@ pub const Panel = struct {
         const model_text = text(self.summary_model.?);
         return .{
             .enabled = self.summary_enabled.?.getActive() != 0,
-            .command = text(self.summary_command.?),
             .model = if (model_text.len == 0) null else model_text,
             .timeout_ms = @as(u64, @intCast(self.summary_timeout.?.getValueAsInt())) * 1000,
             .quiet_period_ms = @as(u64, @intCast(self.summary_quiet_period.?.getValueAsInt())) * 1000,
@@ -467,7 +678,7 @@ fn trackEdit(panel:*Panel,comptime edit_section:@import("settings_edit.zig").Sec
 }
 
 fn contentMapped(_: *gtk.Widget,self:*Panel) callconv(.c) void {
-    if(self.voice) |panel| panel.recheckAccount();
+    if(self.voice) |panel| panel.readAccount();
 }
 fn hidden(_: *gtk.Widget, self: *Panel) callconv(.c) void {
     if (self.voice) |panel| panel.cancelTests();
@@ -476,7 +687,6 @@ fn saveWidthClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     const layout_visible = self.layout_visible.?.getActive() != 0;
     const inbox_visible = self.inbox_visible.?.getActive() != 0;
     self.action_fn(self.action_context, .{ .appearance = .{
-        .theme = self.appearance_value.theme,
         .layout_map_width = if (self.adaptive_width.?.getActive() != 0) null else @intCast(self.width.?.getValueAsInt()),
         .interface_text_scale_percent = @intCast(self.interface_text_scale.?.getValueAsInt()),
         .layout_map_visible = layout_visible,
@@ -498,13 +708,11 @@ fn saveMonitoringClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     } });
 }
 fn testSummaryClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
+    self.showProviderResult("Checking provider…");
     self.action_fn(self.action_context, .{ .test_summary = self.summaryValue() });
 }
 fn inspectCodexNotifyClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     self.action_fn(self.action_context, .inspect_codex_notify);
-}
-fn configureCodexNotifyClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
-    self.action_fn(self.action_context, .configure_codex_notify);
 }
 fn saveNotificationsClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
     self.action_fn(self.action_context, .{ .attention = .{ .system_notifications_enabled = self.notifications_enabled.?.getActive() != 0 } });
@@ -544,7 +752,7 @@ fn text(value: *gtk.Entry) []const u8 {
     return std.mem.span(value.as(gtk.Editable).getText());
 }
 fn setEntry(allocator: std.mem.Allocator, target: *gtk.Entry, value: []const u8) !void {
-    const owned = try allocator.dupeZ(u8, value);
+    const owned = try allocator.dupeSentinel(u8, value, 0);
     defer allocator.free(owned);
     target.as(gtk.Editable).setText(owned);
 }
@@ -556,7 +764,7 @@ fn label(text_value: [*:0]const u8, class: [*:0]const u8) *gtk.Label {
     return value;
 }
 fn setLabel(allocator: std.mem.Allocator, target: *gtk.Label, value: []const u8) !void {
-    const owned = try allocator.dupeZ(u8, value);
+    const owned = try allocator.dupeSentinel(u8, value, 0);
     defer allocator.free(owned);
     target.setLabel(owned);
 }
@@ -583,23 +791,23 @@ fn themeChosen(_: *gtk.Button, context: *ThemeChoice) callconv(.c) void {
     if (self.rendering or !self.backend_available) return;
     const projected = self.theme_projection orelse return;
     if (context.index >= projected.choices.len) return;
-    var appearance = self.appearance_value;
-    appearance.theme.mode = "preset";
-    appearance.theme.preset = projected.choices[context.index].id;
-    appearance.theme.terminal_theme = null;
-    self.action_fn(self.action_context, .{ .appearance = appearance });
+    var selection = self.appearance_value.theme;
+    selection.mode = "preset";
+    selection.preset = projected.choices[context.index].id;
+    selection.terminal_theme = null;
+    self.action_fn(self.action_context, .{ .theme_selection = selection });
 }
 fn themeFollowChanged(button: *gtk.CheckButton, self: *Panel) callconv(.c) void {
     if (self.rendering or !self.backend_available) return;
-    var appearance = self.appearance_value;
-    appearance.theme.mode = if (button.getActive() != 0) "system" else "preset";
-    self.action_fn(self.action_context, .{ .appearance = appearance });
+    var selection = self.appearance_value.theme;
+    selection.mode = if (button.getActive() != 0) "system" else "preset";
+    self.action_fn(self.action_context, .{ .theme_selection = selection });
 }
 fn terminalThemeChanged(dropdown: *gtk.DropDown, _: *gobject.ParamSpec, self: *Panel) callconv(.c) void {
     if (self.rendering or !self.backend_available) return;
     const selected = dropdown.getSelected();
     if (selected > self.theme_list.items.len) return;
-    var appearance = self.appearance_value;
-    appearance.theme.terminal_theme = if (selected == 0) null else self.theme_list.items[selected - 1];
-    self.action_fn(self.action_context, .{ .appearance = appearance });
+    var selection = self.appearance_value.theme;
+    selection.terminal_theme = if (selected == 0) null else self.theme_list.items[selected - 1];
+    self.action_fn(self.action_context, .{ .theme_selection = selection });
 }

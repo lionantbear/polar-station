@@ -3,6 +3,21 @@ import AppKit
 import MetalKit
 import CoreVideo
 
+/// Diagnostic events only. Match the temporary layer key in IOSurfaceLayer.
+@MainActor
+enum PolarStationRenderTrace {
+    static let enabled = ProcessInfo.processInfo.environment["POLAR_STATION_RENDER_TRACE"] == "1"
+
+    static func record(_ event: StaticString, window: @autoclosure () -> NSWindow? = nil,
+                       view: NSView? = nil) {
+        guard enabled else { return }
+        let key = view?.layer.map { (UInt(bitPattern: Unmanaged.passUnretained($0).toOpaque()) >> 4) & 0xffffff }
+        let number = window()?.windowNumber ?? view?.window?.windowNumber ?? -1
+        NSLog("PS_RENDER %@ window=%ld layer=%@", String(describing: event), number,
+              key.map { String($0, radix: 16) } ?? "-")
+    }
+}
+
 /// AppKit presentation only. Godot owns the scene and all navigation semantics.
 /// One engine context survives Pane retirement; each drawable shares its textures.
 @MainActor
@@ -12,7 +27,7 @@ final class PolarStationGraphicsEngine: NSObject {
         let message: String
         var errorDescription: String? { message }
     }
-    typealias Start = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?, Int32, Int32, UInt32) -> Int32
+    typealias Start = @convention(c) (Int32, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> Int32
     typealias Create = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UInt64
     typealias HostEvent = @convention(c) (UnsafePointer<CChar>?, UnsafeMutableRawPointer?) -> Void
     typealias Subscribe = @convention(c) (UInt64, HostEvent?, UnsafeMutableRawPointer?) -> Void
@@ -37,6 +52,8 @@ final class PolarStationGraphicsEngine: NSObject {
     private var events: DispatchSourceRead?
     private var deadline: Timer?
     private var scheduled = false
+    private let preparationGroup = DispatchGroup()
+    private var preparingFrames = 0
     private let views = NSHashTable<PolarStationGraphicsView>.weakObjects()
     private var identities: Set<String> = []
     private var loadFailure: Error?
@@ -62,15 +79,109 @@ final class PolarStationGraphicsEngine: NSObject {
         guard let address = dlsym(library, name) else { throw Failure(message: "Missing graphics entry: \(name)") }
         return unsafeBitCast(address, to: T.self)
     }
-    func prepare() throws {
-        if let loadFailure { throw loadFailure }
-        if started { return }
+    private struct NativeResources: @unchecked Sendable {
+        let library: UnsafeMutableRawPointer
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let pipeline: MTLRenderPipelineState
+        let stop: @convention(c) () -> Void
+    }
+    // One writer publishes the result before leaving the group. Both consumers
+    // run on the main actor, after notification or during application shutdown.
+    private final class Bootstrap: @unchecked Sendable {
+        let finished = DispatchGroup()
+        var result: Result<NativeResources, Error>?
+    }
+    private var bootstrap: Bootstrap?
+    private var shuttingDown = false
+
+    private struct UnsupportedGPU: LocalizedError {
+        var errorDescription: String? {
+            "Idea Tree requires an Apple GPU. Open this workspace on a Mac with Apple silicon."
+        }
+    }
+
+    nonisolated private static func loadNative(root: URL, executable: String) throws -> NativeResources {
+        // Godot 4.7.2's Metal driver requires Apple4. Mac2 alone (including
+        // the x86_64 test VM) can present terminals but cannot create this RD.
+        guard MTLCreateSystemDefaultDevice()?.supportsFamily(.apple4) == true else {
+            throw UnsupportedGPU()
+        }
+        guard let library = dlopen(root.appendingPathComponent("libgodot.dylib").path, RTLD_NOW | RTLD_LOCAL) else {
+            throw Failure(message: "Idea Tree runtime unavailable: \(String(cString: dlerror()))")
+        }
+        func symbol<T>(_ name: String, _: T.Type) throws -> T {
+            guard let ptr = dlsym(library, name) else { throw Failure(message: "Missing graphics entry: \(name)") }
+            return unsafeBitCast(ptr, to: T.self)
+        }
+        let start = try symbol("polar_godot_start_owned", Start.self)
+        let stop = try symbol("polar_godot_stop", (@convention(c) () -> Void).self)
+        let args = [executable, "--path", root.appendingPathComponent("project").path,
+                    "--display-driver", "native_rd", "--rendering-driver", "metal", "--rendering-method", "mobile",
+                    "--render-thread", "safe", "--audio-driver", "Dummy", "--disable-vsync", "res://polar_graphics_host.tscn"]
+        var argv = args.map { strdup($0) }
+        defer { argv.forEach { free($0) } }
+        guard start(Int32(argv.count), &argv) == 1 else { throw Failure(message: "Idea Tree engine startup failed") }
+        var handedOff = false
+        defer { if !handedOff { stop() } }
+        let deviceHandle = try symbol("polar_godot_native_device", NativeHandle.self)()
+        let queueHandle = try symbol("polar_godot_native_queue", NativeHandle.self)()
+        guard let devicePointer = UnsafeRawPointer(bitPattern: UInt(deviceHandle)),
+              let queuePointer = UnsafeRawPointer(bitPattern: UInt(queueHandle)) else {
+            throw Failure(message: "Idea Tree Metal device unavailable")
+        }
+        let device = Unmanaged<AnyObject>.fromOpaque(devicePointer).takeUnretainedValue() as? MTLDevice
+        let queue = Unmanaged<AnyObject>.fromOpaque(queuePointer).takeUnretainedValue() as? MTLCommandQueue
+        guard let device, let queue else { throw Failure(message: "Invalid Idea Tree Metal device") }
+        // Same-device, same-queue GPU presentation. No image conversion or CPU copy.
+        let shader = """
+            #include <metal_stdlib>
+            using namespace metal;
+            struct V { float4 p [[position]]; float2 uv; };
+            vertex V vertex_main(uint i [[vertex_id]]) {
+                float2 p[3] = {float2(-1,-1),float2(3,-1),float2(-1,3)};
+                V o; o.p=float4(p[i],0,1); o.uv=float2(p[i].x*.5+.5,.5-p[i].y*.5); return o;
+            }
+            fragment float4 fragment_main(V v [[stage_in]], texture2d<float> image [[texture(0)]]) {
+                constexpr sampler s(filter::nearest); return image.sample(s,v.uv);
+            }
+            """
+        let shaders = try device.makeLibrary(source: shader, options: nil)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = shaders.makeFunction(name: "vertex_main")
+        descriptor.fragmentFunction = shaders.makeFunction(name: "fragment_main")
+        descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
+        let pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        handedOff = true
+        return NativeResources(library: library, device: device, queue: queue, pipeline: pipeline, stop: stop)
+    }
+
+    func prepare() {
+        guard !started, bootstrap == nil, !shuttingDown, loadFailure == nil else { return }
+        let work = Bootstrap()
+        bootstrap = work
+        work.finished.enter()
+        let root = Bundle.main.resourceURL!.appendingPathComponent("graphics")
+        let executable = Bundle.main.executablePath!
+        DispatchQueue.global(qos: .utility).async {
+            work.result = Result { try Self.loadNative(root: root, executable: executable) }
+            work.finished.leave()
+        }
+        work.finished.notify(queue: .main) {
+            guard self.bootstrap === work, let result = work.result else { return }
+            self.bootstrap = nil
+            self.finishPreparing(result)
+        }
+    }
+
+    private func finishPreparing(_ result: Result<NativeResources, Error>) {
         do {
-            let root = Bundle.main.resourceURL!.appendingPathComponent("graphics")
-            library = dlopen(root.appendingPathComponent("libgodot.dylib").path, RTLD_NOW | RTLD_LOCAL)
-            guard library != nil else { throw Failure(message: "Idea Tree runtime unavailable: \(String(cString: dlerror()))") }
-            let start = try symbol("polar_godot_start", Start.self)
-            stop = try symbol("polar_godot_stop", (@convention(c) () -> Void).self)
+            let resources = try result.get()
+            library = resources.library
+            device = resources.device
+            queue = resources.queue
+            pipeline = resources.pipeline
+            stop = resources.stop
             create = try symbol("polar_godot_view_create", Create.self)
             subscribe = try symbol("polar_godot_view_subscribe", Subscribe.self)
             command = try symbol("polar_godot_view_command", Command.self)
@@ -86,40 +197,6 @@ final class PolarStationGraphicsEngine: NSObject {
             pan = try symbol("polar_godot_pan_event", Pan.self)
             key = try symbol("polar_godot_key", Key.self)
             readbacks = try symbol("polar_godot_readbacks", Readbacks.self)
-            let args = [Bundle.main.executablePath!, "--path", root.appendingPathComponent("project").path,
-                        "--display-driver", "native_rd", "--rendering-driver", "metal", "--rendering-method", "mobile",
-                        "--render-thread", "safe", "--audio-driver", "Dummy", "--disable-vsync", "res://polar_graphics_host.tscn"]
-            var argv = args.map { strdup($0) }
-            defer { argv.forEach { free($0) } }
-            guard start(Int32(argv.count), &argv, 2, 2, 0) == 1 else { throw Failure(message: "Idea Tree engine startup failed") }
-            let deviceHandle = try symbol("polar_godot_native_device", NativeHandle.self)()
-            let queueHandle = try symbol("polar_godot_native_queue", NativeHandle.self)()
-            guard let devicePointer = UnsafeRawPointer(bitPattern: UInt(deviceHandle)),
-                  let queuePointer = UnsafeRawPointer(bitPattern: UInt(queueHandle)) else {
-                throw Failure(message: "Idea Tree Metal device unavailable")
-            }
-            device = Unmanaged<AnyObject>.fromOpaque(devicePointer).takeUnretainedValue() as? MTLDevice
-            queue = Unmanaged<AnyObject>.fromOpaque(queuePointer).takeUnretainedValue() as? MTLCommandQueue
-            guard device != nil, queue != nil else { throw Failure(message: "Invalid Idea Tree Metal device") }
-            // Same-device, same-queue GPU presentation. No image conversion or CPU copy.
-            let shader = """
-                #include <metal_stdlib>
-                using namespace metal;
-                struct V { float4 p [[position]]; float2 uv; };
-                vertex V vertex_main(uint i [[vertex_id]]) {
-                    float2 p[3] = {float2(-1,-1),float2(3,-1),float2(-1,3)};
-                    V o; o.p=float4(p[i],0,1); o.uv=float2(p[i].x*.5+.5,.5-p[i].y*.5); return o;
-                }
-                fragment float4 fragment_main(V v [[stage_in]], texture2d<float> image [[texture(0)]]) {
-                    constexpr sampler s(filter::nearest); return image.sample(s,v.uv);
-                }
-                """
-            let shaders = try device.makeLibrary(source: shader, options: nil)
-            let descriptor = MTLRenderPipelineDescriptor()
-            descriptor.vertexFunction = shaders.makeFunction(name: "vertex_main")
-            descriptor.fragmentFunction = shaders.makeFunction(name: "fragment_main")
-            descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
-            pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
             started = true
             let eventsFD = try symbol("polar_godot_events_fd", (@convention(c) () -> Int32).self)()
             if eventsFD >= 0 {
@@ -130,7 +207,12 @@ final class PolarStationGraphicsEngine: NSObject {
             // CVDisplayLink supports the existing macOS 13 deployment target.
             // Its coalescing source crosses onto the engine's main-thread owner.
             let frames = DispatchSource.makeUserDataAddSource(queue: .main)
-            frames.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.tick() } }
+            frames.setEventHandler { [weak self] in
+                MainActor.assumeIsolated {
+                    PolarStationRenderTrace.record("graphics-display-link")
+                    self?.tick()
+                }
+            }
             frameSource = frames; frames.resume()
             var link: CVDisplayLink?
             guard CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess, let link else {
@@ -142,11 +224,32 @@ final class PolarStationGraphicsEngine: NSObject {
             }
             displayLink = link
             NSLog("POLAR_GRAPHICS engine_started=1 renderer=metal method=mobile embedded=1")
-        } catch { loadFailure = error; throw error }
+            for view in views.allObjects {
+                do { try view.mountEngine() } catch { view.showFailure(error) }
+            }
+        } catch {
+            events?.cancel(); events = nil
+            frameSource?.cancel(); frameSource = nil
+            if let stop { stop() }
+            started = false
+            loadFailure = error
+            for view in views.allObjects { view.showFailure(error) }
+            if !(error is UnsupportedGPU) {
+                NSLog("Idea Explorer startup failed: %@", String(describing: error))
+            }
+        }
     }
     func shutdown() {
+        shuttingDown = true
+        if let work = bootstrap {
+            bootstrap = nil
+            work.finished.wait() // Application termination only.
+            if case .success(let resources) = work.result { resources.stop() }
+        }
         guard started else { return }
+        preparationGroup.wait()
         stopFrames(); displayLink = nil
+        if preparingFrames > 0 { events?.resume() }
         events?.cancel(); events = nil; deadline?.invalidate(); deadline = nil
         frameSource?.cancel(); frameSource = nil
         for view in views.allObjects { view.retire() }
@@ -156,19 +259,62 @@ final class PolarStationGraphicsEngine: NSObject {
         stop(); started = false
         // Do not dlclose: the engine cannot reinitialize in this process.
     }
-    func attach(_ view: PolarStationGraphicsView, identity: String) throws -> UInt64 {
-        try prepare()
-        guard !identities.contains(identity) else { throw Failure(message: "Idea Tree identity is already mounted") }
+    func register(_ view: PolarStationGraphicsView) throws {
+        if let loadFailure, !(loadFailure is UnsupportedGPU) { throw loadFailure }
+        guard !shuttingDown, identities.insert(view.identity).inserted else {
+            throw Failure(message: "Idea Tree identity unavailable")
+        }
+        views.add(view)
+        if let loadFailure {
+            view.showFailure(loadFailure)
+        } else if started {
+            do { try view.mountEngine() } catch { detach(view); throw error }
+        } else {
+            prepare()
+        }
+    }
+    func createView(_ identity: String) throws -> UInt64 {
         let id = identity.withCString { name in "res://itree_workspace.tscn".withCString { create(name, $0) } }
         guard id != 0 else { throw Failure(message: "Cannot load the Idea Tree scene") }
-        identities.insert(identity); views.add(view)
         return id
     }
+    func finishPreparation(_ view: PolarStationGraphicsView) {
+        guard started, !view.preparingFrame, view.viewHandle != 0 else { return }
+        let handle = view.viewHandle
+        subscribe(handle, nil, nil)
+        view.preparingFrame = true
+        if preparingFrames == 0 { events?.suspend() }
+        preparingFrames += 1
+        let apply: Command = command
+        let singleViewStep: Step? = views.allObjects.count == 1 ? step : nil
+        let group = preparationGroup
+        group.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            apply(handle, "finish_result_preparation", singleViewStep == nil ? "" : "host_step")
+            if let singleViewStep { _ = singleViewStep(0) }
+            group.leave()
+            DispatchQueue.main.async {
+                self.preparingFrames -= 1
+                view.preparingFrame = false
+                if self.preparingFrames == 0 { self.events?.resume() }
+                guard self.started else { return }
+                if view.viewHandle == 0 {
+                    self.destroy(handle)
+                } else {
+                    if singleViewStep != nil { view.retainPreparedTexture() }
+                    view.prepareSize = nil
+                    view.subscribeHostEvents()
+                    self.wake()
+                }
+                if self.preparingFrames == 0 { self.dispatchReady() }
+            }
+        }
+    }
     func detach(_ view: PolarStationGraphicsView) {
-        destroy(view.viewHandle)
+        if view.viewHandle != 0 && !view.preparingFrame { destroy(view.viewHandle) }
         identities.remove(view.identity); views.remove(view)
         if !views.allObjects.contains(where: { $0.wasVisible }) { stopFrames() }
-        NSLog("POLAR_GRAPHICS retired views=%lu readbacks=%llu", identities.count, readbacks())
+        if started && preparingFrames == 0 { NSLog("POLAR_GRAPHICS retired views=%lu readbacks=%llu", identities.count, readbacks()) }
     }
     func input(_ view: PolarStationGraphicsView, _ send: () -> Void) {
         guard view.viewHandle != 0 else { return }
@@ -183,7 +329,7 @@ final class PolarStationGraphicsEngine: NSObject {
         }
     }
     private func dispatchReady() {
-        guard started else { return }
+        guard started, preparingFrames == 0 else { return }
         deadline?.invalidate(); deadline = nil
         let delay = dispatchEvents()
         wake()
@@ -198,9 +344,9 @@ final class PolarStationGraphicsEngine: NSObject {
         if let displayLink, CVDisplayLinkIsRunning(displayLink) { CVDisplayLinkStop(displayLink) }
     }
     private func tick() {
-        guard started else { return }
+        guard started, preparingFrames == 0 else { return }
         var visible: [PolarStationGraphicsView] = []
-        let states = views.allObjects.filter { $0.viewHandle != 0 }.map { view in
+        let states = views.allObjects.filter { $0.viewHandle != 0 && $0.prepareSize == nil }.map { view in
             (view: view, shown: view.window?.occlusionState.contains(.visible) == true && view.layoutVisible && !view.isHiddenOrHasHiddenAncestor && view.bounds.width > 1 && view.bounds.height > 1)
         }
         // Retire the old Tab before activating its replacement, independently
@@ -218,6 +364,7 @@ final class PolarStationGraphicsEngine: NSObject {
         }
         let pending = visible.filter { needsFrame($0.viewHandle) != 0 }
         guard !pending.isEmpty else { stopFrames(); return }
+        PolarStationRenderTrace.record("godot-step")
         guard step(0) == 0 else { stopFrames(); NSLog("POLAR_GRAPHICS engine stopped"); return }
         for view in pending { view.draw() }
         if visible.contains(where: { needsFrame($0.viewHandle) != 0 }) {
@@ -235,10 +382,31 @@ final class PolarStationGraphicsView: MTKView, MTKViewDelegate {
     var hostEvent: (([String: Any]) -> Void)? {
         didSet {
             hostEventGeneration &+= 1
-            guard viewHandle != 0 else { return }
-            engine.subscribe(viewHandle, hostEvent == nil ? nil : Self.receiveHostEvent,
-                hostEvent == nil ? nil : Unmanaged.passUnretained(self).toOpaque())
+            subscribeHostEvents()
         }
+    }
+    fileprivate var preparingFrame = false
+    private var preparedTexture: MTLTexture?
+    private var preparedResultConfirmed = false
+    fileprivate func retainPreparedTexture() {
+        guard let pointer = UnsafeRawPointer(bitPattern: UInt(engine.texture(viewHandle))) else { return }
+        preparedTexture = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as? MTLTexture
+    }
+    func confirmPreparedResult() {
+        preparedResultConfirmed = true
+        presentPreparedFrameIfVisible()
+    }
+    private func presentPreparedFrameIfVisible() {
+        guard preparedResultConfirmed, preparedTexture != nil, layoutVisible,
+              window?.occlusionState.contains(.visible) == true, !isHiddenOrHasHiddenAncestor else { return }
+        draw()
+    }
+    var prepareSize: (CGSize, CGFloat)?
+    func finishResultPreparation() { engine.finishPreparation(self) }
+    fileprivate func subscribeHostEvents() {
+        guard viewHandle != 0, !preparingFrame else { return }
+        engine.subscribe(viewHandle, hostEvent == nil ? nil : Self.receiveHostEvent,
+                         hostEvent == nil ? nil : Unmanaged.passUnretained(self).toOpaque())
     }
     private static let receiveHostEvent: PolarStationGraphicsEngine.HostEvent = { bytes, context in
         guard let bytes, let context,
@@ -253,8 +421,29 @@ final class PolarStationGraphicsView: MTKView, MTKViewDelegate {
             }
         }
     }
+    private var retired = false
+    private var mountFailed = false
+    private var pendingCommands: [(String, String)] = []
+    private var scope: String?
     private var filePanel: NSSavePanel?
     func sendCommand(_ action: String, query: String) {
+        guard !retired, !mountFailed else { return }
+        guard viewHandle != 0 else {
+            if action == "open_result_page" || action == "open_columbus" {
+                pendingCommands.removeAll { $0.0 == "open_result_page" || $0.0 == "open_columbus" }
+            }
+            pendingCommands.append((action, query))
+            return
+        }
+        if ["prepare_result_page", "open_result_page", "open_columbus"].contains(action) {
+            preparedTexture = nil
+            preparedResultConfirmed = false
+        }
+        if action == "prepare_result_page", let (size, scale) = prepareSize {
+            engine.configure(viewHandle, Int32(max(1, size.width * scale)), Int32(max(1, size.height * scale)), Float(scale), 1)
+            engine.command(viewHandle, action, query)
+            return
+        }
         if action == "open_files" || action == "install_view_package" || action == "open_browsing_configuration" {
             guard filePanel == nil, viewHandle != 0, let window else { return }
             let panel = NSOpenPanel()
@@ -297,8 +486,10 @@ final class PolarStationGraphicsView: MTKView, MTKViewDelegate {
     var wasVisible = false
     private(set) var layoutVisible = false
     func setPresentation(scope: String, visible: Bool) {
+        self.scope = scope
         layoutVisible = visible
-        if viewHandle != 0 { engine.command(viewHandle, "bind_window", scope) }
+        if visible { presentPreparedFrameIfVisible() }
+        if viewHandle != 0 && !preparingFrame { engine.command(viewHandle, "bind_window", scope) }
         engine.wake()
     }
     private var windowObservers: [NSObjectProtocol] = []
@@ -311,26 +502,57 @@ final class PolarStationGraphicsView: MTKView, MTKViewDelegate {
 
     init?(viewID: String) throws {
         identity = viewID
-        try engine.prepare()
-        super.init(frame: .zero, device: engine.device)
+        super.init(frame: .zero, device: nil)
         isPaused = true; enableSetNeedsDisplay = true; framebufferOnly = true
         colorPixelFormat = .bgra8Unorm; delegate = self
-        viewHandle = try engine.attach(self, identity: viewID)
         setAccessibilityLabel("Idea Tree")
+        try engine.register(self)
+    }
+    fileprivate func mountEngine() throws {
+        guard !retired, viewHandle == 0 else { return }
+        device = engine.device
+        viewHandle = try engine.createView(identity)
+        subscribeHostEvents()
+        if let scope { engine.command(viewHandle, "bind_window", scope) }
+        let commands = pendingCommands
+        pendingCommands.removeAll()
+        for (action, query) in commands { sendCommand(action, query: query) }
+        engine.wake()
+    }
+    fileprivate func showFailure(_ error: Error) {
+        guard !retired else { return }
+        mountFailed = true
+        pendingCommands.removeAll()
+        let label = NSTextField(wrappingLabelWithString: error.localizedDescription)
+        label.frame = bounds
+        label.autoresizingMask = [.width, .height]
+        addSubview(label)
     }
     required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { engine.wake() }
     func draw(in view: MTKView) {
-        guard viewHandle != 0, wasVisible,
-              let pointer = UnsafeRawPointer(bitPattern: UInt(engine.texture(viewHandle))),
-              let image = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as? MTLTexture,
-              let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
+        guard viewHandle != 0 else { return }
+        if let image = preparedTexture, preparedResultConfirmed && layoutVisible {
+            if Int(drawableSize.width.rounded()) == image.width && Int(drawableSize.height.rounded()) == image.height {
+                if present(image) { preparedTexture = nil }
+                return
+            }
+            preparedTexture = nil
+        }
+        guard wasVisible, let pointer = UnsafeRawPointer(bitPattern: UInt(engine.texture(viewHandle))),
+              let image = Unmanaged<AnyObject>.fromOpaque(pointer).takeUnretainedValue() as? MTLTexture else { return }
+        _ = present(image)
+    }
+    private func present(_ image: MTLTexture) -> Bool {
+        guard let pass = currentRenderPassDescriptor, let drawable = currentDrawable,
               let command = engine.queue.makeCommandBuffer(),
-              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         command.label = "Idea Explorer Pane presentation"
         encoder.setRenderPipelineState(engine.pipeline); encoder.setFragmentTexture(image, index: 0)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3); encoder.endEncoding()
         command.present(drawable); command.commit()
+        PolarStationRenderTrace.record("graphics-present", view: self)
+        return true
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -352,9 +574,10 @@ final class PolarStationGraphicsView: MTKView, MTKViewDelegate {
     override func layout() { super.layout(); engine.wake() }
     func retire() {
         filePanel?.cancel(nil); filePanel = nil
-        guard viewHandle != 0 else { return }
+        guard !retired else { return }
+        retired = true; pendingCommands.removeAll(); preparedTexture = nil
         hostEvent = nil
-        releaseInput(); engine.detach(self); viewHandle = 0
+        if !preparingFrame { releaseInput() }; engine.detach(self); viewHandle = 0
         releaseDrawables()
         for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
         windowObservers.removeAll()

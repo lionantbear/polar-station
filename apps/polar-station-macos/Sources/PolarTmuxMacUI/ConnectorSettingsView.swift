@@ -4,6 +4,10 @@ import SwiftUI
 
 /// Native drafts only; the Host validates and persists the complete revision.
 @MainActor public struct ConnectorSettingsView: View {
+    @State private var selectedEndpoints = Set<String>()
+    @State private var batchConnector = ""
+    @State private var batchDestination = ""
+    @State private var batchEnabled = false
     @ObservedObject private var formBuffer:ConnectorFormBuffer
     private let embedded:Bool
     public let request: ConnectorRequestHandler
@@ -82,6 +86,7 @@ import SwiftUI
                     }
                     Button("Add connector") { var c = MessageConnectorV1(); c.host_id = localHost; draft.connectors.append(c); dirty = true }
                 }
+                batchEditor
                 Section("Routes") {
                     ForEach(draft.routes.indices, id: \.self) { i in
                         VStack(alignment: .leading) {
@@ -140,11 +145,58 @@ import SwiftUI
         .onChange(of: draft) { value in dirty = value != baseline }
         .onChange(of: revision) { _ in if !dirty { Task { await reload(force: false) } } }
     }
+    private var batchEditor: some View {
+        Section("Apply to selected endpoints") {
+            Text("Direct Telegram replies use the original message for 24 hours. Topic replies return to the linked session. An unknown delivery is never retried automatically.")
+                .font(.caption).foregroundStyle(.secondary)
+            if !sources.telegram.enabled { Text("Telegram is off on this Host. Check Telegram setup for the sender and allowed accounts.").foregroundStyle(.secondary) }
+            ForEach(sources.endpoints, id: \.id) { endpoint in
+                Toggle(endpoint.id, isOn: Binding(get: { selectedEndpoints.contains(endpoint.id) }, set: { selected in
+                    if selected { selectedEndpoints.insert(endpoint.id) } else { selectedEndpoints.remove(endpoint.id) }
+                }))
+            }
+            Picker("Connector", selection: $batchConnector) {
+                Text("Choose connector").tag("")
+                ForEach(draft.connectors.filter { !$0.id.isEmpty }, id: \.id) { c in
+                    Text(c.enabled ? c.id : "\(c.id) (off)").tag(c.id)
+                }
+            }
+            TextField("Destination name", text: $batchDestination)
+            Toggle("Send completions", isOn: $batchEnabled)
+            Button("Apply to draft") { applyEndpoints() }
+                .disabled(selectedEndpoints.isEmpty || batchDestination.isEmpty || !draft.connectors.contains { $0.id == batchConnector && !$0.id.isEmpty })
+            Text("Only endpoint defaults change. Session overrides stay in place. Save to apply the draft.").font(.caption)
+        }
+    }
+
+    private func applyEndpoints() {
+        for endpoint in sources.endpoints where selectedEndpoints.contains(endpoint.id) {
+            if let index = draft.routes.firstIndex(where: {
+                $0.endpoint_id == endpoint.id && $0.thread_id == nil && $0.connector_id == batchConnector && $0.destination_ref == batchDestination
+            }) {
+                draft.routes[index].enabled = batchEnabled
+            } else {
+                var route = CodexMessageRouteV1()
+                route.endpoint_id = endpoint.id
+                route.connector_id = batchConnector
+                route.destination_ref = batchDestination
+                route.enabled = batchEnabled
+                draft.routes.append(route)
+            }
+        }
+        selectedEndpoints.removeAll()
+        batchEnabled = false
+    }
+
     @MainActor private func reload(force: Bool) async {
         guard !busy, force || !dirty else { return }; busy = true; error = nil
         defer { busy = false }
         do {
             let result = try await request(.getSettings)
+            selectedEndpoints.removeAll()
+            batchConnector = ""
+            batchDestination = ""
+            batchEnabled = false
             if let settings = result.settings { baseline = settings; draft = settings; localHost = result.host_id ?? ""; loaded = true; dirty = false }
             if case .settings(let value) = try await requestCodex(nil, .getSettings).result { sources = value }
         } catch { self.error = error.localizedDescription }

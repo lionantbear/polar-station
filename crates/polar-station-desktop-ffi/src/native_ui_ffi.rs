@@ -1,5 +1,6 @@
 //! Local-only adapters for shared Station UI semantics. No Host state or geometry.
 use polar_station_workspace::{STATION_SHORTCUTS, station_shortcut};
+use polar_station_workspace::shortcuts::{ControlCenterShortcutState, ShortcutHintContext, shortcut_hints};
 use std::{
     ffi::{CString, c_char},
     sync::OnceLock,
@@ -16,6 +17,19 @@ pub unsafe extern "C" fn polar_station_diagnostics_project(bytes: *const u8, len
         let facts = serde_json::from_slice::<polar_station_workspace::DiagnosticsFacts>(unsafe {std::slice::from_raw_parts(bytes, len)}).ok()?;
         let projection = polar_station_workspace::project_diagnostics(&facts);
         CString::new(serde_json::to_vec(&projection).ok()?).ok().map(CString::into_raw)
+    }).ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+/// Project native observations into the shared Voice directory. No I/O.
+/// # Safety
+/// Input points to len readable bytes. Release the result with polar_station_desktop_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_voice_menu_values(bytes: *const u8, len: usize) -> *mut c_char {
+    if bytes.is_null() || len == 0 || len > 64 * 1024 { return std::ptr::null_mut(); }
+    std::panic::catch_unwind(|| {
+        let facts: polar_station_workspace::VoiceMenuFacts =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+        CString::new(serde_json::to_vec(&facts.summaries()).ok()?).ok().map(CString::into_raw)
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
 }
 
@@ -56,10 +70,44 @@ pub unsafe extern "C" fn polar_station_file_input_valid(bytes: *const u8, len: u
 /// `bytes` has `len` readable bytes. Free output with desktop_string_free.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn polar_station_file_capture(bytes: *const u8, len: usize) -> *mut c_char {
+    use polar_station_resources::{FileReferenceInput, PathFlavor};
+    #[derive(serde::Deserialize)]
+    struct ScreenCapture {
+        #[serde(flatten)]
+        input: FileReferenceInput,
+        #[serde(default)]
+        cut_before: bool,
+        #[serde(default)]
+        cut_after: bool,
+    }
+    const SIDE_BYTES: usize = 2048;
     if bytes.is_null() || len == 0 || len > 65536 { return std::ptr::null_mut(); }
     std::panic::catch_unwind(|| {
-        let input = serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
-        let result = polar_station_resources::recognize_file_capture(input, polar_station_resources::PathFlavor::Posix).ok()?;
+        let ScreenCapture { input, cut_before, cut_after } =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+        let FileReferenceInput::TerminalHit { text, hit, .. } = &input else {
+            return None;
+        };
+        if *hit > SIDE_BYTES || text.len().checked_sub(*hit)? > SIDE_BYTES {
+            return None;
+        }
+        let mut result = polar_station_resources::recognize_file_capture(input, PathFlavor::Posix).ok()?;
+        if let FileReferenceInput::Recognized { text, recognized, alternate, trace, .. } = &mut result {
+            let clipped = |candidate: &polar_station_resources::RecognizedFileReference| {
+                (cut_before && candidate.ranges.first().is_some_and(|range| range.start == 0))
+                    || (cut_after && candidate.ranges.last().is_some_and(|range| range.end == text.len()))
+            };
+            let clipped_primary = clipped(recognized);
+            if alternate.as_deref().is_some_and(clipped) {
+                *alternate = None;
+            }
+            if clipped_primary {
+                *recognized = *alternate.take()?;
+                if let Some(trace) = trace {
+                    trace.logical = None;
+                }
+            }
+        }
         CString::new(serde_json::to_vec(&result).ok()?).ok().map(CString::into_raw)
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
 }
@@ -75,7 +123,16 @@ pub unsafe extern "C" fn polar_station_external_link(bytes: *const u8, len: usiz
 pub struct ResourceFileOpenHandle(polar_station_resources::FileOpenFlow);
 #[unsafe(no_mangle)]
 pub extern "C" fn polar_station_resource_file_open_new()->*mut ResourceFileOpenHandle {
-    Box::into_raw(Box::new(ResourceFileOpenHandle(Default::default())))
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let root = home.map(|p| p.join("Library/Application Support/com.polarealm.PolarStation"));
+    #[cfg(not(target_os = "macos"))]
+    let root = std::env::var_os("XDG_STATE_HOME").map(std::path::PathBuf::from)
+        .or_else(|| home.map(|p| p.join(".local/state"))).map(|p| p.join("polar-station"));
+    let flow = root.filter(|p| p.is_absolute()).map(|p|
+        polar_station_resources::FileOpenFlow::with_correction_directory(p.join("file-corrections")))
+        .unwrap_or_default();
+    Box::into_raw(Box::new(ResourceFileOpenHandle(flow)))
 }
 /// # Safety
 /// Handle is live, exclusively borrowed, and serialized on its owning UI thread.
@@ -102,6 +159,7 @@ pub struct StationShortcutView {
     pub action: u32,
     pub number: u8,
     pub repeatable: bool,
+    pub shows_pane_identity: bool,
     pub key: *const c_char,
     pub label: *const c_char,
 }
@@ -109,8 +167,12 @@ fn strings() -> &'static Vec<(CString, CString)> {
     static STRINGS: OnceLock<Vec<(CString, CString)>> = OnceLock::new();
     STRINGS.get_or_init(|| {
         STATION_SHORTCUTS.iter().copied()
-            .chain(polar_station_workspace::shortcuts::shortcut_hints(polar_station_workspace::shortcuts::ShortcutHintContext{panes:2,tabs:2,idea:true}))
-            .chain(polar_station_workspace::shortcuts::shortcut_hints(polar_station_workspace::shortcuts::ShortcutHintContext{panes:2,tabs:2,idea:false}))
+            .chain([ControlCenterShortcutState::Hidden, ControlCenterShortcutState::Layout,
+                    ControlCenterShortcutState::OtherVisible].into_iter().flat_map(|panel| {
+                [true, false].into_iter().flat_map(move |idea| {
+                    shortcut_hints(ShortcutHintContext { panes: 2, tabs: 2, idea, panel })
+                })
+            }))
             .map(|e| {
                 (
                     CString::new(e.key).expect("static key"),
@@ -126,6 +188,23 @@ fn static_c_string(value:&str)->*const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn polar_station_shortcut_count() -> usize {
     STATION_SHORTCUTS.len()
+}
+/// Render the shared editor projection from selected fields and optional Session facts.
+/// # Safety
+/// The input points to `len` readable bytes. Free the result with desktop_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_tmux_status_bar_view(bytes: *const u8, len: usize) -> *mut c_char {
+    if bytes.is_null() || len == 0 || len > 32 * 1024 {
+        return std::ptr::null_mut();
+    }
+    let input = unsafe { std::slice::from_raw_parts(bytes, len) };
+    serde_json::from_slice::<polar_station_workspace::TmuxStatusBarPreview>(input)
+        .or_else(|_| serde_json::from_slice(input).map(|fields| polar_station_workspace::TmuxStatusBarPreview { fields, facts: None, purpose: None }))
+        .ok()
+        .and_then(|value| serde_json::to_vec(&value.view()).ok())
+        .and_then(|value| CString::new(value).ok())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
 }
 /// Returns 1-based catalog index, or zero for a key not owned by Station.
 #[unsafe(no_mangle)]
@@ -146,6 +225,7 @@ pub extern "C" fn polar_station_shortcut_at(index: usize) -> StationShortcutView
             action: 0,
             number: 0,
             repeatable: false,
+            shows_pane_identity: false,
             key: c"".as_ptr(),
             label: c"".as_ptr(),
         };
@@ -155,6 +235,7 @@ pub extern "C" fn polar_station_shortcut_at(index: usize) -> StationShortcutView
         action: entry.action as u32,
         number: entry.number,
         repeatable: entry.repeatable,
+        shows_pane_identity: entry.action.shows_pane_identity(),
         key: text.0.as_ptr(),
         label: text.1.as_ptr(),
     }
@@ -468,6 +549,25 @@ pub unsafe extern "C" fn polar_station_agent_catalog_project(
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Filters and orders a desktop Session list without owning native layout.
+/// # Safety
+/// `bytes` points to `len` readable bytes. Free the result with desktop_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_session_list_project(
+    bytes: *const u8,
+    len: usize,
+) -> *mut c_char {
+    if bytes.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+        return std::ptr::null_mut();
+    }
+    let result = std::panic::catch_unwind(|| {
+        let input = serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+        let order = polar_station_workspace::project_session_list(&input);
+        CString::new(serde_json::to_vec(&order).ok()?).ok()
+    });
+    result.ok().flatten().map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
 /// Evaluates native window lifecycle semantics without owning native layout or UI state.
 /// # Safety
 /// `bytes` points to `len` readable bytes. Free result with desktop_string_free.
@@ -494,6 +594,29 @@ pub unsafe extern "C" fn polar_station_workspace_lifecycle(
         .and_then(|s| CString::new(s).ok())
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Evaluates addition to one native Tab.
+/// # Safety
+/// `bytes` points to `len` readable bytes. Free the result with desktop_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_plan_pane_placement(
+    bytes: *const u8,
+    len: usize,
+) -> *mut c_char {
+    use polar_station_workspace::pane_placement::{plan_pane_placement, PanePlacementInput};
+    std::panic::catch_unwind(|| {
+        if bytes.is_null() || len == 0 || len > 1024 * 1024 {
+            return None;
+        }
+        let input: PanePlacementInput =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) }).ok()?;
+        let result = serde_json::to_vec(&plan_pane_placement(input)).ok()?;
+        CString::new(result).ok().map(CString::into_raw)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Projects Settings metadata without owning the native Workspace catalog.
@@ -636,15 +759,45 @@ pub unsafe extern "C" fn polar_station_shortcut_gesture_free(handle: *mut Statio
 /// Shared contextual hint catalog; the native shell owns measurements and drawing.
 #[repr(C)]
 #[derive(Clone,Copy,Default)]
-pub struct StationShortcutHintContext {pub panes:u32,pub tabs:u32,pub idea:bool}
+pub struct StationShortcutHintContext {
+    pub panes: u32,
+    pub tabs: u32,
+    pub idea: bool,
+    pub panel_visible: bool,
+    pub compact_layout: bool,
+}
+impl From<StationShortcutHintContext> for ShortcutHintContext {
+    fn from(context: StationShortcutHintContext) -> Self {
+        Self {
+            panes: context.panes,
+            tabs: context.tabs,
+            idea: context.idea,
+            panel: ControlCenterShortcutState::from_visibility(context.panel_visible, context.compact_layout),
+        }
+    }
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_control_center_page_shortcut_closes(visible: bool, selected: bool) -> bool {
+    polar_station_workspace::shortcuts::control_center_page_shortcut_closes(visible, selected)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_file_browser_toggle(present: bool, focused: bool) -> u8 {
+    polar_station_workspace::shortcuts::file_browser_toggle(present, focused) as u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_control_center_shortcut(visible: bool, compact_layout: bool) -> u8 {
+    ControlCenterShortcutState::from_visibility(visible, compact_layout).command() as u8
+}
 #[unsafe(no_mangle)]
 pub extern "C" fn polar_station_shortcut_hint_count(context:StationShortcutHintContext)->usize {
-    polar_station_workspace::shortcuts::shortcut_hints(polar_station_workspace::shortcuts::ShortcutHintContext{panes:context.panes,tabs:context.tabs,idea:context.idea}).count()
+    shortcut_hints(context.into()).count()
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn polar_station_shortcut_hint_at(context:StationShortcutHintContext,index:usize)->StationShortcutView {
-    let entries=polar_station_workspace::shortcuts::shortcut_hints(polar_station_workspace::shortcuts::ShortcutHintContext{panes:context.panes,tabs:context.tabs,idea:context.idea});
-    match entries.into_iter().nth(index) {Some(entry)=>StationShortcutView{action:entry.action as u32,number:entry.number,repeatable:entry.repeatable,key:static_c_string(entry.key),label:static_c_string(entry.label)},None=>StationShortcutView{action:0,number:0,repeatable:false,key:std::ptr::null(),label:std::ptr::null()}}
+    let entries=shortcut_hints(context.into());
+    match entries.into_iter().nth(index) {Some(entry)=>StationShortcutView{action:entry.action as u32,number:entry.number,repeatable:entry.repeatable,shows_pane_identity:entry.action.shows_pane_identity(),key:static_c_string(entry.key),label:static_c_string(entry.label)},None=>StationShortcutView{action:0,number:0,repeatable:false,shows_pane_identity:false,key:std::ptr::null(),label:std::ptr::null()}}
 }
 
 /// Shared native setup copy; free with `polar_station_desktop_string_free`.
@@ -690,5 +843,68 @@ pub unsafe extern "C" fn polar_station_backend_view(bytes:*const u8,len:usize)->
         let input=serde_json::from_slice(unsafe{std::slice::from_raw_parts(bytes,len)}).ok()?;
         let view=polar_station_workspace::backend_selection::project(input);
         CString::new(serde_json::to_vec(&view).ok()?).ok().map(CString::into_raw)
+    }).ok().flatten().unwrap_or(std::ptr::null_mut())
+}
+
+use polar_station_settings::host_lifetime::HostLifetime;
+static DESKTOP_LEASE: OnceLock<std::fs::File> = OnceLock::new();
+
+/// Held through process exit, including IPC reconnects and backend changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_desktop_lease() -> bool {
+    if DESKTOP_LEASE.get().is_some() { return true; }
+    match HostLifetime::local().and_then(|service| service.acquire_desktop()) {
+        Ok(lease) => {
+            if DESKTOP_LEASE.set(lease).is_err() { return true; }
+            #[cfg(target_os="linux")]
+            if std::thread::Builder::new().name("station-host-wake".into()).spawn(|| {
+                if let Err(e) = HostLifetime::local().and_then(|s|s.wake()) {
+                    tracing::error!(%e,"Could not start Polar Station Host");
+                }
+            }).is_err() { return false; }
+            true
+        }
+        Err(e) => { tracing::error!(%e,"Could not acquire Station desktop lease"); false }
+    }
+}
+
+/// 0 query, 1 background, 2 follow-app, 3 start, 4 stop, 5 restart. Run service actions off the UI thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn polar_station_host_lifetime(local:bool, action:u8) -> *mut c_char {
+    let managed = local && DESKTOP_LEASE.get().is_some();
+    let mut running = false;
+    let mut paused = false;
+    let mut pid = None;
+    let result = HostLifetime::local().and_then(|s| {
+        if !managed { return Ok(false); }
+        let operation = match action {
+            1|2 => s.apply(action==2),
+            3 => s.control("start"),
+            4 => s.control("stop"),
+            5 => s.control("restart"),
+            _ => Ok(()),
+        };
+        running = s.managed()?;
+        paused = s.paused()?;
+        pid = s.pid()?;
+        operation?;
+        s.follows_app()
+    });
+    let view=polar_station_workspace::backend_selection::lifetime(managed,running,paused,pid,result);
+    serde_json::to_string(&view).ok().and_then(|s|CString::new(s).ok()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+/// Project a native Tab without retaining its data.
+/// # Safety
+/// Supply len readable bytes. Free the returned string with desktop_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn polar_station_pane_switcher(bytes: *const u8, len: usize) -> *mut c_char {
+    std::panic::catch_unwind(|| {
+        if bytes.is_null() || len == 0 || len > 1024 * 1024 {
+            return None;
+        }
+        let panes = serde_json::from_slice(unsafe {std::slice::from_raw_parts(bytes, len)}).ok()?;
+        let rows = polar_station_workspace::pane_switcher::project(panes)?;
+        CString::new(serde_json::to_vec(&rows).ok()?).ok().map(CString::into_raw)
     }).ok().flatten().unwrap_or(std::ptr::null_mut())
 }

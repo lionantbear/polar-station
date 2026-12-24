@@ -3,8 +3,22 @@ import CPolarStationDesktopClient
 
 /// The native form only adapts values and effects to the existing catalog API.
 @MainActor public final class ResourceEditorInteraction: ObservableObject {
+    public struct Item: Decodable, Identifiable {
+        public let id, kind, name, summary, status: String
+        public let fields: [[String]]
+    }
+    public struct Group: Decodable, Identifiable {
+        public let host: String
+        public let items: [Item]
+        public var id: String { host }
+    }
     public struct ViewState: Decodable {
         public let catalog: ResourceCatalogV1
+        public let page: String
+        public let filter, source_path, validation: String?
+        public let groups: [Group]
+        public let path_problem: [String]?
+        public let detail: Item?
         public let loaded: Bool
         public let dirty: Bool
         public let can_apply: Bool
@@ -40,6 +54,11 @@ import CPolarStationDesktopClient
     public func prefill(requestID:String, access:ResourceFileAccessV1) {
         guard let target=access.executionTargetID,let remote=access.remoteDirectory else { return }
         send(["type":"prefill","prefill":["request_id":requestID,"execution_target_id":target,"remote_directory":remote,"source_path":access.sourcePath ?? remote]])
+    }
+    public func observe(_ projection: ResourcesControlProjectionV1) {
+        guard let bytes = try? JSONEncoder().encode(projection),
+              let object = try? JSONSerialization.jsonObject(with: bytes) else { return }
+        send(["type":"observe", "projection":object])
     }
     public func snapshot(_ catalog: ResourceCatalogV1) { sendCatalog("snapshot", catalog) }
     public func change(_ catalog: ResourceCatalogV1) { sendCatalog("change", catalog) }

@@ -16,6 +16,16 @@ pub enum TerminalRecoveryPhaseV1 {
     StatusUnavailable,
 }
 
+/// Explicit user intent. A transport retry never carries one of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalRecoveryActionV1 {
+    StartTmux,
+    StartCodex,
+    ConfirmThread,
+    Resume,
+}
+
 /// Shared product copy; native adapters only place and render this projection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalRecoveryViewV1 {
@@ -25,6 +35,8 @@ pub struct TerminalRecoveryViewV1 {
     pub content_generation: u64,
     pub message: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<TerminalRecoveryActionV1>,
     pub retry_enabled: bool,
     /// Compatibility only; unsent-input feedback was removed. Always false.
     pub input_warning: bool,
@@ -43,6 +55,7 @@ impl Default for TerminalRecoveryViewV1 {
             content_generation: 1,
             message: String::new(),
             detail: String::new(),
+            action: None,
             retry_enabled: false,
             input_warning: false,
             last_probe_unix_ms: None,

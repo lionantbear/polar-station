@@ -1,5 +1,7 @@
 //! One process-wide native GTK Resources editor.
 
+const global = @import("../../../global.zig");
+
 const auxiliary = @import("auxiliary_window.zig");
 const std = @import("std");
 const adw = @import("adw");
@@ -18,6 +20,7 @@ pub const Action = union(enum) {
     get_log: []const u8,
     reload,
     cancel_file_open,
+    toggle_file_browser: *gtk.Window,
 };
 
 pub const ActionFn = *const fn (?*anyopaque, Action) void;
@@ -27,26 +30,16 @@ const CommonRow = struct {
     root: *gtk.Box,
     enabled: *gtk.ToggleButton,
     name: *gtk.Entry,
-    target: *gtk.Entry,
-    status: *gtk.Label,
-    removed: bool = false,
-};
-
-const NavigationRow = struct {
-    owner: *Panel,
-    id: []const u8,
-    detail: *gtk.Box,
+    target: *gtk.ComboBoxText,
 };
 
 const FileRow = struct {
     owner: *Panel,
     common: CommonRow,
+    remote_error: *gtk.Label,
+    local_error: *gtk.Label,
     remote_path: *gtk.Entry,
     local_path: *gtk.Entry,
-    applied_local_path: []u8,
-    reveal: *gtk.Button,
-    restart: *gtk.Button,
-    log_button: *gtk.Button,
 };
 
 const PortRow = struct {
@@ -59,8 +52,6 @@ const PortRow = struct {
     remote_host: *gtk.Entry,
     remote_start: *gtk.SpinButton,
     remote_range: *gtk.Label,
-    restart: *gtk.Button,
-    log_button: *gtk.Button,
 };
 
 const AndroidRow = struct {
@@ -71,10 +62,7 @@ const AndroidRow = struct {
     local_port: *gtk.SpinButton,
     remote_host: *gtk.Entry,
     remote_port: *gtk.SpinButton,
-    scrcpy_arguments: *gtk.Entry,
-    mirror: *gtk.Button,
-    restart: *gtk.Button,
-    log_button: *gtk.Button,
+    scrcpy_arguments: *gtk.TextView,
 };
 
 pub const Panel = struct {
@@ -82,26 +70,23 @@ pub const Panel = struct {
     app: *Application,
     action_fn: ActionFn,
     action_context: ?*anyopaque,
-    split: ?*gtk.Paned = null,
-    navigation_scroll: ?*gtk.ScrolledWindow = null,
-    detail_scroll: ?*gtk.ScrolledWindow = null,
-    content_scroll: ?*gtk.ScrolledWindow = null,
-    page_header: ?*gtk.Box = null,
     page_footer: ?*gtk.Box = null,
     editor_root: ?*gtk.Widget = null,
     log_window: ?*adw.Window = null,
     log_body: ?*gtk.Box = null,
     body: ?*gtk.Box = null,
     navigation: ?*gtk.Box = null,
-    type_stack: ?*gtk.Stack = null,
+    directory_rows: ?*gtk.Box = null,
+    directory_key: ?u64 = null,
+    directory_add: ?*gtk.Button = null,
+    filter_buttons: [4]*gtk.Button = undefined,
     state_label: ?*gtk.Label = null,
     conflict_label: ?*gtk.Label = null,
     reload_button: ?*gtk.Button = null,
     apply_button: ?*gtk.Button = null,
-    file_section: ?*gtk.Box = null,
-    port_section: ?*gtk.Box = null,
-    android_section: ?*gtk.Box = null,
-    revision: ?u64 = null,
+    form_key: ?u64 = null,
+    navigation_key: ?u64 = null,
+    selected: ?[]u8 = null,
     editor: @import("resource_editor.zig").Adapter = .{},
     projection_fn: ?*const fn (?*anyopaque) ?*const resource.Projection = null,
     leave_dialog: ?*adw.MessageDialog = null,
@@ -111,7 +96,6 @@ pub const Panel = struct {
     files: std.ArrayList(*FileRow) = .empty,
     ports: std.ArrayList(*PortRow) = .empty,
     android: std.ArrayList(*AndroidRow) = .empty,
-    navigation_rows: std.ArrayList(*NavigationRow) = .empty,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -129,96 +113,103 @@ pub const Panel = struct {
 
     pub fn deinit(self: *Panel) void {
         self.editor.deinit();
+        if (self.selected) |id| self.allocator.free(id);
         file_launcher.cancel(.resources);
 
         if (self.log_window) |window| auxiliary.destroy(window);
         self.clearRows();
-        if(self.editor_root) |root| root.as(gobject.Object).unref();
+        if (self.editor_root) |root| root.as(gobject.Object).unref();
         self.files.deinit(self.allocator);
         self.ports.deinit(self.allocator);
         self.android.deinit(self.allocator);
-        self.navigation_rows.deinit(self.allocator);
         self.* = undefined;
     }
 
     pub fn embed(self: *Panel, projection: ?*const resource.Projection, selected: []const u8) ?auxiliary.ContentLease {
         self.ensureContent();
-        self.setEmbedded(true);
-        self.navigation_scroll.?.as(gtk.Widget).setVisible(@intFromBool(selected.len == 0));
         if (projection) |value| self.render(value, false);
-        self.applyBackendAvailability();
-        if (selected.len > 0) self.selectDetail(selected);
+        if (selected.len > 0 and !equal(selected, self.selected orelse "")) self.editorAction(.{ .type = "open", .id = selected }, true);
         return auxiliary.ContentLease.borrow(self.editor_root.?);
     }
-    fn setEmbedded(self: *Panel, embedded: bool) void {
-        self.page_header.?.as(gtk.Widget).setVisible(@intFromBool(!embedded));
-        self.page_footer.?.as(gtk.Orientable).setOrientation(if (embedded) .vertical else .horizontal);
-        const destination = if (embedded) self.page_footer.? else self.page_header.?;
-        for ([_]*gtk.Widget{ self.reload_button.?.as(gtk.Widget), self.state_label.?.as(gtk.Widget) }) |widget| {
-            if (widget.getParent() != destination.as(gtk.Widget)) {
-                _ = widget.as(gobject.Object).ref();
-                if (widget.getParent()) |parent| if (gobject.ext.cast(gtk.Box, parent.as(gobject.Object))) |box| box.remove(widget);
-                if (widget == self.state_label.?.as(gtk.Widget)) destination.prepend(widget) else destination.append(widget);
-                widget.as(gobject.Object).unref();
-            }
-        }
-        self.editor_root.?.setSizeRequest(if (embedded) -1 else 760, if (embedded) -1 else 520);
-        self.split.?.as(gtk.Orientable).setOrientation(if (embedded) .vertical else .horizontal);
-        self.content_scroll.?.setPolicy(.never, if (embedded) .automatic else .never);
-        self.navigation_scroll.?.as(gtk.Widget).setVisible(1);
-        for ([_]*gtk.ScrolledWindow{ self.navigation_scroll.?, self.detail_scroll.? }) |scroll| {
-            scroll.setPolicy(.never, if (embedded) .never else .automatic);
-            scroll.setPropagateNaturalHeight(@intFromBool(embedded));
-        }
-    }
+
     /// Prepare the original mapping draft; the caller presents its Settings route.
     pub fn prefillFile(self: *Panel, target: []const u8, remote: []const u8, source: []const u8, request_id: []const u8) ?[]u8 {
         self.ensureContent();
         if (self.projection_fn) |projection| if (projection(self.action_context)) |value| self.render(value, false);
-        self.syncDraft();
         var result = self.editor.dispatch(self.allocator, .{ .type = "prefill", .prefill = .{ .execution_target_id = target, .remote_directory = remote, .source_path = source, .request_id = request_id } }) orelse return null;
         defer result.deinit();
         self.renderEditor(result.value, true);
         return if (result.value.view.selected) |id| self.allocator.dupe(u8, id) catch null else null;
     }
     pub fn setBackendAvailable(self: *Panel, available: bool) void {
+        if (self.backend_available == available) return;
         self.backend_available = available;
         if (self.editor_root == null) return;
-        self.applyBackendAvailability();
+        self.editorAction(.{ .type = "refresh_view" }, false);
     }
 
     pub fn render(self: *Panel, projection: *const resource.Projection, _: bool) void {
         self.ensureContent();
-        self.syncDraft();
-        var result = self.editor.dispatch(self.allocator, .{ .type = "snapshot", .catalog = projection.catalog }) orelse return;
+        var result = self.editor.dispatch(self.allocator, .{ .type = "observe", .projection = projection }) orelse return;
         defer result.deinit();
         setLabel(self.allocator, self.state_label.?, projection.aggregate_message) catch {};
         self.renderEditor(result.value, false);
-        self.updateStatuses(projection);
     }
     fn renderEditor(self: *Panel, output: @import("resource_editor.zig").Output, rebuild: bool) void {
         const view = output.view;
-        self.conflict_label.?.as(gtk.Widget).setVisible(@intFromBool(view.message != null));
-        if (view.message) |message| setLabel(self.allocator, self.conflict_label.?, message) catch {};
+        const issue = view.message orelse view.validation;
+        self.conflict_label.?.as(gtk.Widget).setVisible(@intFromBool(issue != null));
+        if (issue) |message| setLabel(self.allocator, self.conflict_label.?, message) catch {};
         self.can_apply = view.can_apply;
-        self.apply_button.?.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and self.can_apply));
-        if (view.loaded and (rebuild or self.revision == null or self.revision.? != view.catalog.revision)) {
-            self.revision = view.catalog.revision;
+        self.page_footer.?.as(gtk.Widget).setVisible(@intFromBool(view.dirty));
+        self.applyBackendAvailability();
+        if (!equal(self.selected orelse "", view.selected orelse "")) {
+            const next = if (view.selected) |id| self.allocator.dupe(u8, id) catch return else null;
+            if (self.selected) |old| self.allocator.free(old);
+            self.selected = next;
+        }
+        const projection = if (self.projection_fn) |get| get(self.action_context) else null;
+        const entry_value = if (projection) |current| current.entry(view.selected orelse "") else null;
+        const can_add = self.backend_available and view.loaded and if (projection) |current| current.available_target_ids.len > 0 else false;
+        // Runtime updates can repaint a detail without replacing the focused entry.
+        const directory_key = if (equal(view.page, "directory")) self.fingerprint(.{
+            view.groups, if (view.groups.len == 0) view.filter else null, can_add, self.backend_available,
+        }) catch return else null;
+        const key = self.fingerprint(.{ view.page, view.loaded, view.filter, directory_key, if (equal(view.page, "detail")) view.detail else null, view.source_path, entry_value, can_add, self.backend_available }) catch return;
+        if (self.navigation_key != key) {
+            self.navigation_key = key;
+            self.drawPage(view, entry_value, can_add, directory_key) catch return;
+        }
+        if (equal(view.page, "edit")) {
+            const form_key = std.hash.Wyhash.hash(view.catalog.revision, view.selected orelse "");
+            if (self.form_key != form_key or rebuild) {
+                self.rendering = true;
+                defer self.rendering = false;
+                clearBox(self.body.?);
+                self.clearRows();
+                self.buildForm(view) catch return;
+                self.form_key = form_key;
+            }
+            for (self.files.items) |row| {
+                inline for (.{ "remote_path", "local_path" }, .{ row.remote_error, row.local_error }) |field, w| {
+                    const matches = if (view.path_problem) |error_field| equal(error_field[0], field) else false;
+                    w.as(gtk.Widget).setVisible(@intFromBool(matches));
+                    if (matches) setLabel(self.allocator, w, view.path_problem.?[1]) catch {};
+                }
+            }
+        } else if (self.form_key != null) {
             self.rendering = true;
-            defer self.rendering = false;
-            self.clearRows();
             clearBox(self.body.?);
-            clearBox(self.navigation.?);
-            const current = if (self.projection_fn) |get| get(self.action_context) else null;
-            self.buildCatalog(view.catalog, current) catch return;
-            if (view.selected) |id| self.selectDetail(id);
+            self.clearRows();
+            self.rendering = false;
+            self.form_key = null;
         }
         if (view.confirmation != null and self.leave_dialog == null) {
-            const title = self.allocator.dupeZ(u8, view.confirmation_title) catch return;
+            const title = self.allocator.dupeSentinel(u8, view.confirmation_title, 0) catch return;
             defer self.allocator.free(title);
-            const dialog = adw.MessageDialog.new(auxiliary.contentParent(self.app,self.editor_root.?), title, null);
+            const dialog = adw.MessageDialog.new(auxiliary.contentParent(self.app, self.editor_root.?), title, null);
             inline for (.{ "discard", "keep_editing" }, .{ view.discard_label, view.keep_label }) |id, label_text| {
-                const value = self.allocator.dupeZ(u8, label_text) catch return;
+                const value = self.allocator.dupeSentinel(u8, label_text, 0) catch return;
                 defer self.allocator.free(value);
                 dialog.addResponse(id, value);
             }
@@ -245,7 +236,6 @@ pub const Panel = struct {
     }
     fn editorAction(self: *Panel, input: anytype, rebuild: bool) void {
         self.ensureContent();
-        self.syncDraft();
         var result = self.editor.dispatch(self.allocator, input) orelse return;
         defer result.deinit();
         self.renderEditor(result.value, rebuild);
@@ -284,7 +274,7 @@ pub const Panel = struct {
                 .{ event.level, event.message },
             ) catch continue;
             defer self.allocator.free(line);
-            const owned = self.allocator.dupeZ(u8, line) catch continue;
+            const owned = self.allocator.dupeSentinel(u8, line, 0) catch continue;
             defer self.allocator.free(owned);
             self.log_body.?.append(label(owned, "monospace").as(gtk.Widget));
         }
@@ -294,71 +284,43 @@ pub const Panel = struct {
     fn ensureContent(self: *Panel) void {
         if (self.editor_root != null) return;
         const root = gtk.Box.new(.vertical, 0);
-        _=root.as(gobject.Object).refSink();
+        _ = root.as(gobject.Object).refSink();
         self.editor_root = root.as(gtk.Widget);
-        root.as(gtk.Widget).setSizeRequest(760, 520);
-        const header = gtk.Box.new(.horizontal, 10);
-        self.page_header = header;
-        setMargins(header.as(gtk.Widget), 16);
-        const title = label("Global Resources", "title-2");
+        const navigation = gtk.Box.new(.vertical, 9);
+        const body = gtk.Box.new(.vertical, 8);
+        const content = gtk.Box.new(.vertical, 10);
+        setMargins(content.as(gtk.Widget), 12);
+        content.append(navigation.as(gtk.Widget));
+        content.append(body.as(gtk.Widget));
+        const scroll = gtk.ScrolledWindow.new();
+        scroll.setPolicy(.never, .automatic);
+        scroll.as(gtk.Widget).setVexpand(1);
+        scroll.setChild(content.as(gtk.Widget));
         const state = label("Loading Resources…", "caption");
-        state.as(gtk.Widget).setHexpand(1);
-        const reload = gtk.Button.newWithLabel("Reload");
-        const done = gtk.Button.newWithLabel("Done");
-        header.append(title.as(gtk.Widget));
-        header.append(state.as(gtk.Widget));
-        header.append(reload.as(gtk.Widget));
-        header.append(done.as(gtk.Widget));
         const conflict = label("", "warning");
         conflict.as(gtk.Widget).setVisible(0);
-        conflict.as(gtk.Widget).setMarginStart(16);
-        conflict.as(gtk.Widget).setMarginEnd(16);
-        const paned = gtk.Paned.new(.horizontal);
-        self.split = paned;
-        paned.as(gtk.Widget).setVexpand(1);
-        paned.setPosition(260);
-        paned.setResizeStartChild(0);
-        paned.setShrinkStartChild(0);
-        const navigation_scroll = gtk.ScrolledWindow.new();
-        self.navigation_scroll = navigation_scroll;
-        // Category controls define the sidebar minimum; never hide a category
-        // behind horizontal scrolling when the splitter starts at 260px.
-        navigation_scroll.setPolicy(.never, .automatic);
-        navigation_scroll.as(gtk.Widget).setSizeRequest(220, -1);
-        const navigation = gtk.Box.new(.vertical, 8);
-        setMargins(navigation.as(gtk.Widget), 12);
-        navigation_scroll.setChild(navigation.as(gtk.Widget));
-        const scroll = gtk.ScrolledWindow.new();
-        self.detail_scroll = scroll;
-        scroll.as(gtk.Widget).setVexpand(1);
-        const body = gtk.Box.new(.vertical, 12);
-        setMargins(body.as(gtk.Widget), 20);
-        scroll.setChild(body.as(gtk.Widget));
-        paned.setStartChild(navigation_scroll.as(gtk.Widget));
-        paned.setEndChild(scroll.as(gtk.Widget));
-        const footer = gtk.Box.new(.horizontal, 8);
-        self.page_footer = footer;
-        setMargins(footer.as(gtk.Widget), 16);
-        const note = label(
-            "Draft changes do nothing until one revision-bound Apply.",
-            "caption",
-        );
+        const footer = gtk.Box.new(.horizontal, 6);
+        setMargins(footer.as(gtk.Widget), 8);
+        const note = label("Unapplied changes", "caption");
         note.as(gtk.Widget).setHexpand(1);
+        footer.append(note.as(gtk.Widget));
+        const reload = gtk.Button.newWithLabel("Discard…");
         const apply = gtk.Button.newWithLabel("Apply");
         apply.as(gtk.Widget).addCssClass("suggested-action");
-        footer.append(note.as(gtk.Widget));
+        footer.append(reload.as(gtk.Widget));
         footer.append(apply.as(gtk.Widget));
-        root.append(header.as(gtk.Widget));
+        footer.as(gtk.Widget).setVisible(0);
+        root.append(state.as(gtk.Widget));
+        const browse = gtk.Button.newWithLabel("File Browser");
+        browse.as(gtk.Widget).setHalign(.start);
+        browse.as(gtk.Widget).setTooltipText("Ctrl+Shift+F");
+        browse.as(gtk.Widget).setFocusOnClick(0);
+        connect(browse, Panel, browseClicked, self);
+        root.append(browse.as(gtk.Widget));
+        root.append(scroll.as(gtk.Widget));
         root.append(conflict.as(gtk.Widget));
-        const content_scroll = gtk.ScrolledWindow.new();
-        self.content_scroll = content_scroll;
-        content_scroll.setPolicy(.never, .never);
-        content_scroll.as(gtk.Widget).setVexpand(1);
-        content_scroll.setChild(paned.as(gtk.Widget));
-        root.append(content_scroll.as(gtk.Widget));
         root.append(footer.as(gtk.Widget));
         connect(reload, Panel, reloadClicked, self);
-        connect(done, Panel, doneClicked, self);
         connect(apply, Panel, applyClicked, self);
         self.body = body;
         self.navigation = navigation;
@@ -366,122 +328,225 @@ pub const Panel = struct {
         self.conflict_label = conflict;
         self.reload_button = reload;
         self.apply_button = apply;
+        self.page_footer = footer;
         self.applyBackendAvailability();
     }
 
     fn applyBackendAvailability(self: *Panel) void {
-        const enabled = @intFromBool(self.backend_available);
-        if (self.reload_button) |button| {
-            button.as(gtk.Widget).setSensitive(enabled);
+        self.apply_button.?.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and self.can_apply));
+        self.state_label.?.as(gtk.Widget).setVisible(@intFromBool(!self.backend_available));
+        if (!self.backend_available) setLabel(self.allocator, self.state_label.?, "Host disconnected. Your changes are kept.") catch {};
+    }
+
+    fn control(self: *Panel, box: *gtk.Box, title: [*:0]const u8, key: []const u8, comptime callback: *const fn (*gtk.Button, *Panel) callconv(.c) void) !*gtk.Button {
+        const button = gtk.Button.newWithLabel(title);
+        const name = try self.allocator.dupeSentinel(u8, key, 0);
+        defer self.allocator.free(name);
+        button.as(gtk.Widget).setName(name);
+        box.append(button.as(gtk.Widget));
+        connect(button, Panel, callback, self);
+        return button;
+    }
+    fn routeClicked(button: *gtk.Button, self: *Panel) callconv(.c) void {
+        self.editorAction(.{ .type = std.mem.span(button.as(gtk.Widget).getName()) }, true);
+    }
+    fn filterClicked(button: *gtk.Button, self: *Panel) callconv(.c) void {
+        const kind = std.mem.span(button.as(gtk.Widget).getName());
+        self.editorAction(.{ .type = "filter", .kind = if (equal(kind, "all")) @as(?[]const u8, null) else kind }, false);
+    }
+    fn openClicked(button: *gtk.Button, self: *Panel) callconv(.c) void {
+        self.editorAction(.{ .type = "open", .id = std.mem.span(button.as(gtk.Widget).getName()) }, true);
+    }
+    fn runtimeClicked(button: *gtk.Button, self: *Panel) callconv(.c) void {
+        if (!self.backend_available) return;
+        const id = self.selected orelse return;
+        const key = std.mem.span(button.as(gtk.Widget).getName());
+        const get = self.projection_fn orelse return;
+        const current = get(self.action_context) orelse return;
+        const e = current.entry(id) orelse return;
+        if (equal(key, "log") and e.can_open_log) self.action_fn(self.action_context, .{ .get_log = id });
+        if (equal(key, "restart") and e.status.can_restart) self.action_fn(self.action_context, .{ .restart = id });
+        if (equal(key, "mirror") and e.status.can_open_mirror) self.action_fn(self.action_context, .{ .open_mirror = id });
+        if (equal(key, "folder") and e.can_reveal_local_path) {
+            const parent = auxiliary.contentParent(self.app, self.editor_root.?) orelse return;
+            for (current.catalog.file_mappings) |m| if (equal(m.id, id)) {
+                openLocalPath(self.allocator, parent, m.local_path, false, .resources, id, self, resourceLaunchFinished) catch self.showError("Could not open the folder.");
+                break;
+            };
         }
-        if (self.apply_button) |button| {
-            button.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and self.can_apply));
+    }
+    fn fingerprint(self: *Panel, value: anytype) !u64 {
+        const bytes = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+        defer self.allocator.free(bytes);
+        return std.hash.Wyhash.hash(0, bytes);
+    }
+    fn drawPage(self: *Panel, view: @import("resource_editor.zig").View, projected: ?*const resource.Entry, can_add: bool, directory_key: ?u64) !void {
+        const nav = self.navigation.?;
+        if (!view.loaded or !equal(view.page, "directory") or self.directory_rows == null) {
+            self.directory_rows = null;
+            self.directory_key = null;
+            self.directory_add = null;
+            clearBox(nav);
         }
-        if (!self.backend_available) {
-            if (self.state_label) |state| {
-                setLabel(
-                    self.allocator,
-                    state,
-                    "Backend unavailable — this draft is preserved. Reconnect to apply changes.",
-                ) catch {};
+        if (!view.loaded) {
+            try self.caption(nav, "Loading resources…", "caption");
+            return;
+        }
+        if (equal(view.page, "directory")) {
+            if (self.directory_rows == null) {
+                const head = gtk.Box.new(.horizontal, 6);
+                const heading = label("Resources", "title-3");
+                heading.as(gtk.Widget).setHexpand(1);
+                head.append(heading.as(gtk.Widget));
+                nav.append(head.as(gtk.Widget));
+                const add = gtk.Button.newFromIconName("list-add-symbolic");
+                add.as(gtk.Widget).setName("choose_type");
+                connect(add, Panel, routeClicked, self);
+                head.append(add.as(gtk.Widget));
+                describeIconButton(add.as(gtk.Widget), "Add resource");
+                self.directory_add = add;
+                const filters = gtk.Box.new(.horizontal, 0);
+                filters.as(gtk.Widget).addCssClass("linked");
+                inline for (.{ "All", "Files", "Ports", "Android" }, .{ "all", "file_mapping", "port_forward", "android_mirror" }, 0..) |title, kind, index| {
+                    self.filter_buttons[index] = try self.control(filters, title, kind, filterClicked);
+                }
+                nav.append(filters.as(gtk.Widget));
+                const rows = gtk.Box.new(.vertical, 8);
+                nav.append(rows.as(gtk.Widget));
+                self.directory_rows = rows;
             }
+            self.directory_add.?.as(gtk.Widget).setSensitive(@intFromBool(can_add));
+            for (self.filter_buttons) |button| {
+                const selected = equal(view.filter orelse "all", std.mem.span(button.as(gtk.Widget).getName()));
+                if (selected) button.as(gtk.Widget).addCssClass("suggested-action") else button.as(gtk.Widget).removeCssClass("suggested-action");
+            }
+            // An unchanged list keeps its focused row and any queued native activation.
+            if (self.directory_key == directory_key) return;
+            self.directory_key = directory_key;
+            const rows = self.directory_rows.?;
+            clearBox(rows);
+            if (!can_add and self.backend_available) try self.caption(rows, "Add an SSH host in Connections to create resources.", "caption");
+            if (view.groups.len == 0) try self.caption(rows, if (view.filter == null) "No resources yet" else "No matching resources", "heading");
+            for (view.groups) |group| {
+                try self.caption(rows, group.host, "heading");
+                for (group.items) |item| {
+                    const b = gtk.Button.new();
+                    const id = try self.allocator.dupeSentinel(u8, item.id, 0);
+                    defer self.allocator.free(id);
+                    b.as(gtk.Widget).setName(id);
+                    const card = gtk.Box.new(.vertical, 2);
+                    const title = label("", "heading");
+                    try setLabel(self.allocator, title, item.name);
+                    card.append(title.as(gtk.Widget));
+                    try self.caption(card, item.summary, "caption");
+                    try self.statusLine(card, item);
+                    const line = gtk.Box.new(.horizontal, 8);
+                    const kind_icon = gtk.Image.newFromIconName(if (equal(item.kind, "file_mapping")) "folder-symbolic" else if (equal(item.kind, "port_forward")) "network-wired-symbolic" else "phone-symbolic");
+                    line.append(kind_icon.as(gtk.Widget));
+                    card.as(gtk.Widget).setHexpand(1);
+                    line.append(card.as(gtk.Widget));
+                    line.append(gtk.Image.newFromIconName("go-next-symbolic").as(gtk.Widget));
+                    b.setChild(line.as(gtk.Widget));
+                    b.as(gtk.Accessible).updateRelation(.labelled_by, title.as(gtk.Accessible), @as(?*anyopaque, null), @as(c_int, -1));
+                    rows.append(b.as(gtk.Widget));
+                    connect(b, Panel, openClicked, self);
+                }
+            }
+            return;
         }
-        for (self.files.items) |row| {
-            if (!self.backend_available) setFileActionAvailability(row, null);
+        _ = try self.control(nav, if (equal(view.page, "edit")) "‹ Resource" else "‹ Resources", "back", routeClicked);
+        if (equal(view.page, "add")) {
+            try self.caption(nav, "Add resource", "title-3");
+            _ = try self.control(nav, "Add File Mapping", "file_mapping", addFileClicked);
+            _ = try self.control(nav, "Add Port Forward", "port_forward", addPortClicked);
+            _ = try self.control(nav, "Add Android Mirror", "android_mirror", addAndroidClicked);
+            return;
         }
-        for (self.ports.items) |row| {
-            if (!self.backend_available) setPortActionAvailability(row, null);
+        if (equal(view.page, "edit")) {
+            if (view.source_path) |source| {
+                try self.caption(nav, "File to open after Apply", "heading");
+                try self.caption(nav, source, "caption");
+            }
+            return;
         }
-        for (self.android.items) |row| {
-            if (!self.backend_available) setAndroidActionAvailability(row, null);
+        const item = view.detail orelse return;
+        const detail_head = gtk.Box.new(.horizontal, 6);
+        const name = label("", "title-3");
+        try setLabel(self.allocator, name, item.name);
+        name.as(gtk.Widget).setHexpand(1);
+        detail_head.append(name.as(gtk.Widget));
+        nav.append(detail_head.as(gtk.Widget));
+        try self.statusLine(nav, item);
+        if (projected) |e| if (!equal(e.status.message, item.status)) try self.caption(nav, e.status.message, "caption");
+        for (item.fields) |field| {
+            try self.caption(nav, field[0], "caption");
+            try self.caption(nav, field[1], "body");
         }
+        if (equal(item.kind, "file_mapping") or equal(item.kind, "android_mirror")) {
+            const file = equal(item.kind, "file_mapping");
+            const b = try self.control(nav, if (file) "Open in Files" else "Open mirror", if (file) "folder" else "mirror", runtimeClicked);
+            b.as(gtk.Widget).addCssClass("suggested-action");
+            b.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and if (projected) |e| (if (file) e.can_reveal_local_path else e.status.can_open_mirror) else false));
+        }
+        _ = try self.control(nav, if (equal(item.kind, "file_mapping")) "Edit mapping" else if (equal(item.kind, "port_forward")) "Edit port forward" else "Edit Android mirror", "edit", routeClicked);
+        const log = try self.control(nav, "View log", "log", runtimeClicked);
+        log.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and if (projected) |e| e.can_open_log else false));
+        const more = gtk.MenuButton.new();
+        more.setIconName("view-more-symbolic");
+        describeIconButton(more.as(gtk.Widget), "Resource actions");
+        const menu = gtk.Popover.new();
+        const actions = gtk.Box.new(.vertical, 4);
+        const restart = try self.control(actions, "Restart", "restart", runtimeClicked);
+        restart.as(gtk.Widget).setSensitive(@intFromBool(self.backend_available and if (projected) |e| e.status.can_restart else false));
+        _ = try self.control(actions, "Remove resource…", "request_remove", routeClicked);
+        menu.setChild(actions.as(gtk.Widget));
+        more.setPopover(menu);
+        detail_head.append(more.as(gtk.Widget));
     }
-
-    fn buildCatalog(self: *Panel, catalog: resource.Catalog, projection: ?*const resource.Projection) !void {
-        const type_switcher = gtk.StackSwitcher.new();
-        const type_stack = gtk.Stack.new();
-        self.type_stack = type_stack;
-        type_switcher.setStack(type_stack);
-        type_switcher.as(gtk.Widget).setHexpand(1);
-        self.navigation.?.append(type_switcher.as(gtk.Widget));
-        self.navigation.?.append(type_stack.as(gtk.Widget));
-        const files = gtk.Box.new(.vertical, 8);
-        const android = gtk.Box.new(.vertical, 8);
-        const ports = gtk.Box.new(.vertical, 8);
-        self.file_section = files;
-        self.android_section = android;
-        self.port_section = ports;
-        _ = type_stack.addTitled(ports.as(gtk.Widget), "ports", "Ports");
-        _ = type_stack.addTitled(files.as(gtk.Widget), "files", "Files");
-        _ = type_stack.addTitled(android.as(gtk.Widget), "android", "Android");
-        var selected = false;
-        for (catalog.file_mappings) |value| {
-            const row = try self.createFileRow(value, if (projection) |current| current.entry(value.id) else null);
-            try self.addNavigation(files, &row.common, &selected);
-        }
-        for (catalog.android_mirrors) |value| {
-            const row = try self.createAndroidRow(value, if (projection) |current| current.entry(value.id) else null);
-            try self.addNavigation(android, &row.common, &selected);
-        }
-        for (catalog.port_forwards) |value| {
-            const row = try self.createPortRow(value, if (projection) |current| current.entry(value.id) else null);
-            try self.addNavigation(ports, &row.common, &selected);
-        }
-        const add_file = gtk.Button.newWithLabel("+ Add File Mapping");
-        const add_android = gtk.Button.newWithLabel("+ Add Android Mirror");
-        const add_port = gtk.Button.newWithLabel("+ Add Port Forward");
-        files.append(add_file.as(gtk.Widget));
-        android.append(add_android.as(gtk.Widget));
-        ports.append(add_port.as(gtk.Widget));
-        connect(add_file, Panel, addFileClicked, self);
-        connect(add_android, Panel, addAndroidClicked, self);
-        connect(add_port, Panel, addPortClicked, self);
+    fn statusLine(self: *Panel, parent: *gtk.Box, item: @import("resource_editor.zig").Item) !void {
+        const row = gtk.Box.new(.horizontal, 5);
+        const icon_name: [*:0]const u8 = if (item.runtime_state) |state| switch (state) {
+            .running => "emblem-ok-symbolic",
+            .needs_attention => "dialog-warning-symbolic",
+            .recovering, .waiting_for_ssh, .starting, .stopping => "alarm-symbolic",
+            .disabled, .stopped => "media-playback-stop-symbolic",
+        } else "document-edit-symbolic";
+        const icon = gtk.Image.newFromIconName(icon_name);
+        icon.setPixelSize(13);
+        if (item.runtime_state) |state| switch (state) {
+            .running => icon.as(gtk.Widget).addCssClass("success"),
+            .needs_attention => icon.as(gtk.Widget).addCssClass("error"),
+            .recovering, .waiting_for_ssh => icon.as(gtk.Widget).addCssClass("warning"),
+            else => {},
+        };
+        row.append(icon.as(gtk.Widget));
+        try self.caption(row, item.status, "caption");
+        parent.append(row.as(gtk.Widget));
     }
-
-    fn addNavigation(
-        self: *Panel,
-        list: *gtk.Box,
-        common: *CommonRow,
-        selected: *bool,
-    ) !void {
-        const button = gtk.Button.new();
-        const summary = gtk.Box.new(.vertical, 2);
-        const name_label = label("", "heading");
-        try setLabel(self.allocator, name_label, text(common.name));
-        summary.append(name_label.as(gtk.Widget));
-        const status_label = label("Select to edit", "caption");
-        summary.append(status_label.as(gtk.Widget));
-        button.setChild(summary.as(gtk.Widget));
-        list.append(button.as(gtk.Widget));
-        self.body.?.append(common.root.as(gtk.Widget));
-        const navigation_row = try self.allocator.create(NavigationRow);
-        navigation_row.* = .{ .owner = self, .id = common.id, .detail = common.root };
-        try self.navigation_rows.append(self.allocator, navigation_row);
-        connect(button, NavigationRow, navigationClicked, navigation_row);
-        common.root.as(gtk.Widget).setVisible(@intFromBool(!selected.*));
-        if (!selected.*) selected.* = true;
+    fn caption(self: *Panel, box: *gtk.Box, value: []const u8, css: [*:0]const u8) !void {
+        const w = label("", css);
+        w.setWrap(1);
+        w.setWrapMode(.word_char);
+        try setLabel(self.allocator, w, value);
+        box.append(w.as(gtk.Widget));
     }
-
-    fn selectDetail(self: *Panel, selected_id: []const u8) void {
-        if (self.type_stack) |stack| {
-            for (self.files.items) |row| if (std.mem.eql(u8, row.common.id, selected_id)) {
-                stack.setVisibleChildName("files");
-                break;
-            };
-            for (self.ports.items) |row| if (std.mem.eql(u8, row.common.id, selected_id)) {
-                stack.setVisibleChildName("ports");
-                break;
-            };
-            for (self.android.items) |row| if (std.mem.eql(u8, row.common.id, selected_id)) {
-                stack.setVisibleChildName("android");
-                break;
-            };
-        }
-        for (self.navigation_rows.items) |row| {
-            row.detail.as(gtk.Widget).setVisible(
-                @intFromBool(std.mem.eql(u8, row.id, selected_id)),
-            );
-        }
+    fn buildForm(self: *Panel, view: @import("resource_editor.zig").View) !void {
+        const id = view.selected orelse return;
+        for (view.catalog.file_mappings) |value| if (equal(id, value.id)) {
+            const row = try self.createFileRow(value);
+            self.body.?.append(row.common.root.as(gtk.Widget));
+            return;
+        };
+        for (view.catalog.port_forwards) |value| if (equal(id, value.id)) {
+            const row = try self.createPortRow(value);
+            self.body.?.append(row.common.root.as(gtk.Widget));
+            return;
+        };
+        for (view.catalog.android_mirrors) |value| if (equal(id, value.id)) {
+            const row = try self.createAndroidRow(value);
+            self.body.?.append(row.common.root.as(gtk.Widget));
+            return;
+        };
     }
 
     fn createCommon(
@@ -490,26 +555,33 @@ pub const Panel = struct {
         name_value: []const u8,
         enabled_value: bool,
         target_value: []const u8,
-        status_value: []const u8,
     ) !CommonRow {
         const root = gtk.Box.new(.vertical, 6);
         root.as(gtk.Widget).addCssClass("card");
         setMargins(root.as(gtk.Widget), 8);
-        const top = gtk.Box.new(.horizontal, 6);
         const enabled = toggle("Enabled", enabled_value);
         const name = try entry(self.allocator, name_value);
-        name.as(gtk.Widget).setHexpand(1);
-        const status = label("", "caption");
-        try setLabel(self.allocator, status, status_value);
-        top.append(enabled.as(gtk.Widget));
-        top.append(name.as(gtk.Widget));
-        top.append(status.as(gtk.Widget));
-        const target = try entry(self.allocator, target_value);
-        target.setPlaceholderText("SSH target");
-        root.append(top.as(gtk.Widget));
+        root.append(label("Name", "caption").as(gtk.Widget));
+        root.append(name.as(gtk.Widget));
+        root.append(enabled.as(gtk.Widget));
+        const target = gtk.ComboBoxText.new();
+        if (self.projection_fn) |get| if (get(self.action_context)) |projection| {
+            for (projection.available_target_ids) |item| {
+                const value = try self.allocator.dupeSentinel(u8, item, 0);
+                defer self.allocator.free(value);
+                target.append(value, value);
+            }
+        };
+        const selected = try self.allocator.dupeSentinel(u8, target_value, 0);
+        defer self.allocator.free(selected);
+        if (target.as(gtk.ComboBox).setActiveId(selected) == 0 and selected.len > 0) {
+            target.append(selected, selected);
+            _ = target.as(gtk.ComboBox).setActiveId(selected);
+        }
+        root.append(label("SSH host", "caption").as(gtk.Widget));
         root.append(target.as(gtk.Widget));
+        _ = gtk.ComboBox.signals.changed.connect(target.as(gtk.ComboBox), *Panel, targetChanged, self, .{});
         self.watchEntry(name);
-        self.watchEntry(target);
         self.watchToggle(enabled);
         return .{
             .id = try self.allocator.dupe(u8, id),
@@ -517,20 +589,15 @@ pub const Panel = struct {
             .enabled = enabled,
             .name = name,
             .target = target,
-            .status = status,
         };
     }
 
     fn createFileRow(
         self: *Panel,
         value: resource.FileMapping,
-        projected: ?*const resource.Entry,
     ) !*FileRow {
         const row = try self.allocator.create(FileRow);
         errdefer self.allocator.destroy(row);
-        const reveal = gtk.Button.newWithLabel("Show Local");
-        const restart = gtk.Button.newWithLabel("Restart");
-        const log_button = gtk.Button.newWithLabel("Log");
         row.* = .{
             .owner = self,
             .common = try self.createCommon(
@@ -538,34 +605,21 @@ pub const Panel = struct {
                 value.name,
                 value.enabled,
                 value.execution_target_id,
-                if (projected) |entry_value| entry_value.status.message else "Pending Apply",
             ),
+            .remote_error = label("", "error"),
+            .local_error = label("", "error"),
             .remote_path = try entry(self.allocator, value.remote_path),
             .local_path = try entry(self.allocator, value.local_path),
-            .applied_local_path = try self.allocator.dupe(u8, value.local_path),
-            .reveal = reveal,
-            .restart = restart,
-            .log_button = log_button,
         };
         row.remote_path.setPlaceholderText("Remote path");
         row.local_path.setPlaceholderText("Local path");
         row.common.root.prepend(section("File Mapping").as(gtk.Widget));
         row.common.root.append(section("Remote on target").as(gtk.Widget));
         row.common.root.append(row.remote_path.as(gtk.Widget));
+        row.common.root.append(row.remote_error.as(gtk.Widget));
         row.common.root.append(section("On this computer").as(gtk.Widget));
         row.common.root.append(row.local_path.as(gtk.Widget));
-        const actions = gtk.Box.new(.horizontal, 6);
-        const remove = gtk.Button.newWithLabel("Remove");
-        actions.append(reveal.as(gtk.Widget));
-        actions.append(restart.as(gtk.Widget));
-        actions.append(log_button.as(gtk.Widget));
-        actions.append(remove.as(gtk.Widget));
-        row.common.root.append(actions.as(gtk.Widget));
-        setFileActionAvailability(row, projected);
-        connect(reveal, FileRow, fileRevealClicked, row);
-        connect(restart, FileRow, fileRestartClicked, row);
-        connect(log_button, FileRow, fileLogClicked, row);
-        connect(remove, FileRow, fileRemoveClicked, row);
+        row.common.root.append(row.local_error.as(gtk.Widget));
         self.watchEntry(row.remote_path);
         self.watchEntry(row.local_path);
         try self.files.append(self.allocator, row);
@@ -575,12 +629,9 @@ pub const Panel = struct {
     fn createPortRow(
         self: *Panel,
         value: resource.PortForward,
-        projected: ?*const resource.Entry,
     ) !*PortRow {
         const row = try self.allocator.create(PortRow);
         errdefer self.allocator.destroy(row);
-        const restart = gtk.Button.newWithLabel("Restart");
-        const log_button = gtk.Button.newWithLabel("Log");
         row.* = .{
             .owner = self,
             .common = try self.createCommon(
@@ -588,7 +639,6 @@ pub const Panel = struct {
                 value.name,
                 value.enabled,
                 value.execution_target_id,
-                if (projected) |entry_value| entry_value.status.message else "Pending Apply",
             ),
             .bind_address = try entry(self.allocator, value.bind_address),
             .allow_non_loopback = toggle("Allow non-loopback", value.allow_non_loopback),
@@ -597,8 +647,6 @@ pub const Panel = struct {
             .remote_host = try entry(self.allocator, value.remote_host),
             .remote_start = configurePortSpinButton(gtk.SpinButton.newWithRange(1, 65535, 1)),
             .remote_range = label("Remote range:", "caption"),
-            .restart = restart,
-            .log_button = log_button,
         };
         row.local_start.setValue(@floatFromInt(value.local_port_start));
         row.local_end.setValue(@floatFromInt(value.local_port_end));
@@ -618,18 +666,9 @@ pub const Panel = struct {
         row.common.root.append(row.remote_host.as(gtk.Widget));
         row.common.root.append(row.remote_start.as(gtk.Widget));
         row.common.root.append(row.remote_range.as(gtk.Widget));
-        row.common.root.append(section("Advanced").as(gtk.Widget));
-        row.common.root.append(row.allow_non_loopback.as(gtk.Widget));
-        const actions = gtk.Box.new(.horizontal, 6);
-        const remove = gtk.Button.newWithLabel("Remove");
-        actions.append(restart.as(gtk.Widget));
-        actions.append(log_button.as(gtk.Widget));
-        actions.append(remove.as(gtk.Widget));
-        row.common.root.append(actions.as(gtk.Widget));
-        setPortActionAvailability(row, projected);
-        connect(restart, PortRow, portRestartClicked, row);
-        connect(log_button, PortRow, portLogClicked, row);
-        connect(remove, PortRow, portRemoveClicked, row);
+        const advanced = gtk.Expander.new("Advanced");
+        advanced.setChild(row.allow_non_loopback.as(gtk.Widget));
+        row.common.root.append(advanced.as(gtk.Widget));
         _ = gtk.SpinButton.signals.value_changed.connect(
             row.local_start,
             *PortRow,
@@ -665,15 +704,11 @@ pub const Panel = struct {
     fn createAndroidRow(
         self: *Panel,
         value: resource.AndroidMirror,
-        projected: ?*const resource.Entry,
     ) !*AndroidRow {
         const row = try self.allocator.create(AndroidRow);
         errdefer self.allocator.destroy(row);
         const args = try std.mem.join(self.allocator, "\n", value.scrcpy_arguments);
         defer self.allocator.free(args);
-        const mirror = gtk.Button.newWithLabel("Open Mirror");
-        const restart = gtk.Button.newWithLabel("Restart");
-        const log_button = gtk.Button.newWithLabel("Log");
         row.* = .{
             .owner = self,
             .common = try self.createCommon(
@@ -681,17 +716,13 @@ pub const Panel = struct {
                 value.name,
                 value.enabled,
                 value.execution_target_id,
-                if (projected) |entry_value| entry_value.status.message else "Pending Apply",
             ),
             .bind_address = try entry(self.allocator, value.bind_address),
             .allow_non_loopback = toggle("Allow non-loopback", value.allow_non_loopback),
             .local_port = configurePortSpinButton(gtk.SpinButton.newWithRange(1, 65535, 1)),
             .remote_host = try entry(self.allocator, value.remote_adb_host),
             .remote_port = configurePortSpinButton(gtk.SpinButton.newWithRange(1, 65535, 1)),
-            .scrcpy_arguments = try entry(self.allocator, args),
-            .mirror = mirror,
-            .restart = restart,
-            .log_button = log_button,
+            .scrcpy_arguments = gtk.TextView.new(),
         };
         row.local_port.setValue(@floatFromInt(value.local_adb_port));
         row.remote_port.setValue(@floatFromInt(value.remote_adb_port));
@@ -704,24 +735,18 @@ pub const Panel = struct {
         row.remote_host.setPlaceholderText("Remote ADB host");
         row.common.root.append(row.remote_host.as(gtk.Widget));
         row.common.root.append(row.remote_port.as(gtk.Widget));
+        row.common.root.append(label("scrcpy arguments · one per line", "caption").as(gtk.Widget));
+        row.scrcpy_arguments.as(gtk.Widget).setSizeRequest(-1, 56);
         row.common.root.append(row.scrcpy_arguments.as(gtk.Widget));
-        row.common.root.append(section("Advanced").as(gtk.Widget));
-        row.common.root.append(row.allow_non_loopback.as(gtk.Widget));
-        const actions = gtk.Box.new(.horizontal, 6);
-        const remove = gtk.Button.newWithLabel("Remove");
-        actions.append(mirror.as(gtk.Widget));
-        actions.append(restart.as(gtk.Widget));
-        actions.append(log_button.as(gtk.Widget));
-        actions.append(remove.as(gtk.Widget));
-        row.common.root.append(actions.as(gtk.Widget));
-        setAndroidActionAvailability(row, projected);
-        connect(mirror, AndroidRow, androidMirrorClicked, row);
-        connect(restart, AndroidRow, androidRestartClicked, row);
-        connect(log_button, AndroidRow, androidLogClicked, row);
-        connect(remove, AndroidRow, androidRemoveClicked, row);
+        const advanced = gtk.Expander.new("Advanced");
+        advanced.setChild(row.allow_non_loopback.as(gtk.Widget));
+        row.common.root.append(advanced.as(gtk.Widget));
         self.watchEntry(row.bind_address);
         self.watchEntry(row.remote_host);
-        self.watchEntry(row.scrcpy_arguments);
+        const arg_text = try self.allocator.dupeSentinel(u8, args, 0);
+        defer self.allocator.free(arg_text);
+        row.scrcpy_arguments.getBuffer().setText(arg_text, @intCast(args.len));
+        _ = gtk.TextBuffer.signals.changed.connect(row.scrcpy_arguments.getBuffer(), *Panel, argsChanged, self, .{});
         self.watchToggle(row.allow_non_loopback);
         self.watchSpin(row.local_port);
         self.watchSpin(row.remote_port);
@@ -729,27 +754,9 @@ pub const Panel = struct {
         return row;
     }
 
-    fn updateStatuses(self: *Panel, projection: *const resource.Projection) void {
-        for (self.files.items) |row| {
-            updateStatus(self.allocator, &row.common, projection);
-            setFileActionAvailability(row, projection.entry(row.common.id));
-        }
-        for (self.ports.items) |row| {
-            updateStatus(self.allocator, &row.common, projection);
-            setPortActionAvailability(row, projection.entry(row.common.id));
-        }
-        for (self.android.items) |row| {
-            updateStatus(self.allocator, &row.common, projection);
-            setAndroidActionAvailability(row, projection.entry(row.common.id));
-        }
-    }
-
     fn clearRows(self: *Panel) void {
-        for (self.navigation_rows.items) |row| self.allocator.destroy(row);
-        self.navigation_rows.clearRetainingCapacity();
         for (self.files.items) |row| {
             self.allocator.free(row.common.id);
-            self.allocator.free(row.applied_local_path);
             self.allocator.destroy(row);
         }
         for (self.ports.items) |row| {
@@ -783,70 +790,67 @@ pub const Panel = struct {
     fn spinChanged(_: *gtk.SpinButton, self: *Panel) callconv(.c) void {
         self.fieldsChanged();
     }
-    fn fieldsChanged(self: *Panel) void {
-        if (!self.rendering) self.editorAction(.{ .type = "keep_editing" }, false);
+    fn targetChanged(_: *gtk.ComboBox, self: *Panel) callconv(.c) void {
+        self.fieldsChanged();
     }
-    fn syncDraft(self: *Panel) void {
-        if (self.revision == null) return;
-        var files = std.ArrayList(resource.FileMapping).empty;
-        defer files.deinit(self.allocator);
-        var ports = std.ArrayList(resource.PortForward).empty;
-        defer ports.deinit(self.allocator);
-        var android = std.ArrayList(resource.AndroidMirror).empty;
-        defer android.deinit(self.allocator);
-        var scratch = std.heap.ArenaAllocator.init(self.allocator);
-        defer scratch.deinit();
-        for (self.files.items) |row| if (!row.common.removed) {
-            files.append(self.allocator, .{
+    fn argsChanged(_: *gtk.TextBuffer, self: *Panel) callconv(.c) void {
+        self.fieldsChanged();
+    }
+    fn fieldsChanged(self: *Panel) void {
+        if (self.rendering) return;
+        for (self.files.items) |row| {
+            self.changeEntry("file_mapping", resource.FileMapping{
                 .id = row.common.id,
                 .name = text(row.common.name),
                 .enabled = row.common.enabled.getActive() != 0,
-                .execution_target_id = text(row.common.target),
+                .execution_target_id = if (row.common.target.as(gtk.ComboBox).getActiveId()) |id| std.mem.span(id) else "",
                 .remote_path = text(row.remote_path),
                 .local_path = text(row.local_path),
-            }) catch return;
-        };
-        for (self.ports.items) |row| if (!row.common.removed) {
-            ports.append(self.allocator, .{
+            });
+        }
+        for (self.ports.items) |row| {
+            self.changeEntry("port_forward", resource.PortForward{
                 .id = row.common.id,
                 .name = text(row.common.name),
                 .enabled = row.common.enabled.getActive() != 0,
-                .execution_target_id = text(row.common.target),
+                .execution_target_id = if (row.common.target.as(gtk.ComboBox).getActiveId()) |id| std.mem.span(id) else "",
                 .bind_address = text(row.bind_address),
                 .allow_non_loopback = row.allow_non_loopback.getActive() != 0,
                 .local_port_start = @intCast(row.local_start.getValueAsInt()),
                 .local_port_end = @intCast(row.local_end.getValueAsInt()),
                 .remote_host = text(row.remote_host),
                 .remote_port_start = @intCast(row.remote_start.getValueAsInt()),
-            }) catch return;
-        };
-        for (self.android.items) |row| if (!row.common.removed) {
+            });
+        }
+        for (self.android.items) |row| {
             var split_args = std.ArrayList([]const u8).empty;
-            var iterator = std.mem.tokenizeAny(u8, text(row.scrcpy_arguments), "\r\n");
+            defer split_args.deinit(self.allocator);
+            const buffer = row.scrcpy_arguments.getBuffer();
+            var start: gtk.TextIter = undefined;
+            var end: gtk.TextIter = undefined;
+            buffer.getBounds(&start, &end);
+            const raw = buffer.getText(&start, &end, 0);
+            defer glib.free(raw);
+            var iterator = std.mem.tokenizeAny(u8, std.mem.span(raw), "\r\n");
             while (iterator.next()) |argument| {
-                split_args.append(scratch.allocator(), argument) catch return;
+                split_args.append(self.allocator, argument) catch return;
             }
-            android.append(self.allocator, .{
+            self.changeEntry("android_mirror", resource.AndroidMirror{
                 .id = row.common.id,
                 .name = text(row.common.name),
                 .enabled = row.common.enabled.getActive() != 0,
-                .execution_target_id = text(row.common.target),
+                .execution_target_id = if (row.common.target.as(gtk.ComboBox).getActiveId()) |id| std.mem.span(id) else "",
                 .bind_address = text(row.bind_address),
                 .allow_non_loopback = row.allow_non_loopback.getActive() != 0,
                 .local_adb_port = @intCast(row.local_port.getValueAsInt()),
                 .remote_adb_host = text(row.remote_host),
                 .remote_adb_port = @intCast(row.remote_port.getValueAsInt()),
                 .scrcpy_arguments = split_args.items,
-            }) catch return;
-        };
-        var result = self.editor.dispatch(self.allocator, .{ .type = "change", .catalog = .{
-            .schema_version = 1,
-            .revision = self.revision orelse return,
-            .file_mappings = files.items,
-            .port_forwards = ports.items,
-            .android_mirrors = android.items,
-        } }) orelse return;
-        result.deinit();
+            });
+        }
+    }
+    fn changeEntry(self: *Panel, kind: []const u8, value: anytype) void {
+        self.editorAction(.{ .type = "change_entry", .entry = .{ .kind = kind, .value = value } }, false);
     }
 
     fn reloadClicked(_: *gtk.Button, self: *Panel) callconv(.c) void {
@@ -874,115 +878,19 @@ pub const Panel = struct {
     }
 };
 
-fn updateStatus(
-    allocator: std.mem.Allocator,
-    row: *CommonRow,
-    projection: *const resource.Projection,
-) void {
-    const projected = projection.entry(row.id) orelse return;
-    setLabel(allocator, row.status, projected.status.message) catch {};
-}
-
-fn setFileActionAvailability(row: *FileRow, projected: ?*const resource.Entry) void {
-    if (!row.owner.backend_available) {
-        row.reveal.as(gtk.Widget).setSensitive(0);
-        row.restart.as(gtk.Widget).setSensitive(0);
-        row.log_button.as(gtk.Widget).setSensitive(0);
-        return;
-    }
-    const available = projected orelse {
-        row.reveal.as(gtk.Widget).setSensitive(0);
-        row.restart.as(gtk.Widget).setSensitive(0);
-        row.log_button.as(gtk.Widget).setSensitive(0);
-        return;
-    };
-    row.reveal.as(gtk.Widget).setSensitive(
-        @intFromBool(available.can_reveal_local_path),
-    );
-    row.restart.as(gtk.Widget).setSensitive(
-        @intFromBool(available.status.can_restart),
-    );
-    row.log_button.as(gtk.Widget).setSensitive(
-        @intFromBool(available.can_open_log),
-    );
-}
-
-fn setPortActionAvailability(row: *PortRow, projected: ?*const resource.Entry) void {
-    if (!row.owner.backend_available) {
-        row.restart.as(gtk.Widget).setSensitive(0);
-        row.log_button.as(gtk.Widget).setSensitive(0);
-        return;
-    }
-    const available = projected orelse {
-        row.restart.as(gtk.Widget).setSensitive(0);
-        row.log_button.as(gtk.Widget).setSensitive(0);
-        return;
-    };
-    row.restart.as(gtk.Widget).setSensitive(
-        @intFromBool(available.status.can_restart),
-    );
-    row.log_button.as(gtk.Widget).setSensitive(
-        @intFromBool(available.can_open_log),
-    );
-}
-
-fn setAndroidActionAvailability(
-    row: *AndroidRow,
-    projected: ?*const resource.Entry,
-) void {
-    if (!row.owner.backend_available) {
-        row.mirror.as(gtk.Widget).setSensitive(0);
-        row.restart.as(gtk.Widget).setSensitive(0);
-        row.log_button.as(gtk.Widget).setSensitive(0);
-        return;
-    }
-    const available = projected orelse {
-        row.mirror.as(gtk.Widget).setSensitive(0);
-        row.restart.as(gtk.Widget).setSensitive(0);
-        row.log_button.as(gtk.Widget).setSensitive(0);
-        return;
-    };
-    row.mirror.as(gtk.Widget).setSensitive(
-        @intFromBool(available.status.can_open_mirror),
-    );
-    row.restart.as(gtk.Widget).setSensitive(
-        @intFromBool(available.status.can_restart),
-    );
-    row.log_button.as(gtk.Widget).setSensitive(
-        @intFromBool(available.can_open_log),
-    );
-}
-
 pub fn openLocalPath(allocator: std.mem.Allocator, parent: *gtk.Window, path: []const u8, reveal: bool, slot: file_launcher.Slot, id: []const u8, context: ?*anyopaque, callback: file_launcher.Callback) !void {
     const expanded = try expandHome(allocator, path);
     defer allocator.free(expanded);
     try file_launcher.start(slot, parent, expanded, reveal, id, context, callback);
 }
+fn browseClicked(button: *gtk.Button, self: *Panel) callconv(.c) void {
+    const root = button.as(gtk.Widget).getRoot() orelse return;
+    const window = gobject.ext.cast(gtk.Window, root.as(gobject.Object)) orelse return;
+    self.action_fn(self.action_context, .{ .toggle_file_browser = window });
+}
 fn resourceLaunchFinished(raw: ?*anyopaque, _: []const u8, message: ?[]const u8, cancelled: bool) void {
     const owner: *Panel = @ptrCast(@alignCast(raw orelse return));
     if (!cancelled) if (message) |error_message| owner.showError(error_message);
-}
-fn fileRevealClicked(_: *gtk.Button, row: *FileRow) callconv(.c) void {
-    const parent = auxiliary.contentParent(row.owner.app,row.owner.editor_root orelse return) orelse return;
-    openLocalPath(row.owner.allocator, parent, row.applied_local_path, false, .resources, "", row.owner, resourceLaunchFinished) catch row.owner.showError("Could not start the system file launcher.");
-}
-
-fn fileRestartClicked(_: *gtk.Button, row: *FileRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .restart = row.common.id });
-}
-fn fileLogClicked(_: *gtk.Button, row: *FileRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .get_log = row.common.id });
-}
-fn fileRemoveClicked(_: *gtk.Button, row: *FileRow) callconv(.c) void {
-    row.common.removed = true;
-    row.common.root.as(gtk.Widget).setVisible(0);
-    row.owner.fieldsChanged();
-}
-fn portRestartClicked(_: *gtk.Button, row: *PortRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .restart = row.common.id });
-}
-fn portLogClicked(_: *gtk.Button, row: *PortRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .get_log = row.common.id });
 }
 fn portRangeChanged(_: *gtk.SpinButton, row: *PortRow) callconv(.c) void {
     updatePortRange(row);
@@ -1008,28 +916,10 @@ fn updatePortRange(row: *PortRow) void {
     defer row.owner.allocator.free(owned);
     setLabel(row.owner.allocator, row.remote_range, owned) catch {};
 }
-fn portRemoveClicked(_: *gtk.Button, row: *PortRow) callconv(.c) void {
-    row.common.removed = true;
-    row.common.root.as(gtk.Widget).setVisible(0);
-    row.owner.fieldsChanged();
-}
-fn androidMirrorClicked(_: *gtk.Button, row: *AndroidRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .open_mirror = row.common.id });
-}
-fn androidRestartClicked(_: *gtk.Button, row: *AndroidRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .restart = row.common.id });
-}
-fn androidLogClicked(_: *gtk.Button, row: *AndroidRow) callconv(.c) void {
-    row.owner.action_fn(row.owner.action_context, .{ .get_log = row.common.id });
-}
-fn androidRemoveClicked(_: *gtk.Button, row: *AndroidRow) callconv(.c) void {
-    row.common.removed = true;
-    row.common.root.as(gtk.Widget).setVisible(0);
-    row.owner.fieldsChanged();
-}
+const describeIconButton = @import("form_controls.zig").describeIconButton;
 
-fn navigationClicked(_: *gtk.Button, row: *NavigationRow) callconv(.c) void {
-    row.owner.selectDetail(row.id);
+fn equal(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
 }
 
 fn section(title_text: [*:0]const u8) *gtk.Box {
@@ -1053,7 +943,7 @@ fn configurePortSpinButton(spin: *gtk.SpinButton) *gtk.SpinButton {
 
 fn entry(allocator: std.mem.Allocator, value: []const u8) !*gtk.Entry {
     const result = gtk.Entry.new();
-    const owned = try allocator.dupeZ(u8, value);
+    const owned = try allocator.dupeSentinel(u8, value, 0);
     defer allocator.free(owned);
     result.as(gtk.Editable).setText(owned);
     return result;
@@ -1076,7 +966,7 @@ fn setLabel(
     target: *gtk.Label,
     value: []const u8,
 ) !void {
-    const owned = try allocator.dupeZ(u8, value);
+    const owned = try allocator.dupeSentinel(u8, value, 0);
     defer allocator.free(owned);
     target.setLabel(owned);
 }
@@ -1103,11 +993,11 @@ fn connect(
 
 fn expandHome(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     if (std.mem.eql(u8, path, "~")) {
-        const home = std.posix.getenv("HOME") orelse return error.HomeUnavailable;
+        const home = global.environ().getPosix("HOME") orelse return error.HomeUnavailable;
         return allocator.dupe(u8, home);
     }
     if (std.mem.startsWith(u8, path, "~/")) {
-        const home = std.posix.getenv("HOME") orelse return error.HomeUnavailable;
+        const home = global.environ().getPosix("HOME") orelse return error.HomeUnavailable;
         return std.fs.path.join(allocator, &.{ home, path[2..] });
     }
     return allocator.dupe(u8, path);

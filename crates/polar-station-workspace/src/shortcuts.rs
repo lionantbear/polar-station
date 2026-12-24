@@ -25,6 +25,21 @@ pub enum StationShortcutAction {
     PreviousTab = 18,
     NextTab = 19,
     OpenFileReference = 20,
+    OpenColumbus = 21,
+    OpenLocalDiagnostics = 22,
+    OpenFileBrowser = 23,
+    NewChat = 24,
+}
+
+impl StationShortcutAction {
+    /// Identity labels outlive the shortcut list during navigation, including
+    /// direct selection by digit, which is deliberately non-repeatable.
+    pub const fn shows_pane_identity(self) -> bool {
+        matches!(
+            self,
+            Self::PreviousPane | Self::NextPane | Self::NumberedPane | Self::PreviousTab | Self::NextTab
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -180,6 +195,22 @@ pub const STATION_SHORTCUTS: &[StationShortcut] = &[
         5,
         b'G' as u32,
     ),
+    key(StationShortcutAction::OpenColumbus, "/", "Search Columbus", 44, b'?' as u32),
+    key(
+        StationShortcutAction::OpenLocalDiagnostics,
+        "0",
+        "Local Diagnostics",
+        29,
+        b'0' as u32,
+    ),
+    key(StationShortcutAction::NewChat, "P", "New Chat", 35, b'P' as u32),
+    key(
+        StationShortcutAction::OpenFileBrowser,
+        "F",
+        "File Browser",
+        3,
+        b'F' as u32,
+    ),
     key(
         StationShortcutAction::OpenFileReference,
         ".",
@@ -230,6 +261,19 @@ const fn digit(number: u8, mac_keycode: u16) -> StationShortcut {
 }
 
 pub fn station_shortcut(platform: u32, native_key: u32) -> Option<&'static StationShortcut> {
+    // macOS virtual keycodes and GDK keyvals for the keypad number keys.
+    const MAC_KEYPAD_DIGITS: [u32; 9] = [83, 84, 85, 86, 87, 88, 89, 91, 92];
+    let keypad_number = match platform {
+        1 => MAC_KEYPAD_DIGITS
+            .iter()
+            .position(|&key| key == native_key)
+            .map(|index| index as u32 + 1),
+        2 if (0xffb1..=0xffb9).contains(&native_key) => Some(native_key - 0xffb0),
+        _ => None,
+    };
+    if let Some(number) = keypad_number {
+        return STATION_SHORTCUTS.iter().find(|entry| u32::from(entry.number) == number);
+    }
     STATION_SHORTCUTS.iter().find(|entry| match platform {
         1 => u32::from(entry.mac_keycode) == native_key,
         2 => entry.linux_keyval == native_key,
@@ -238,6 +282,30 @@ pub fn station_shortcut(platform: u32, native_key: u32) -> Option<&'static Stati
 }
 
 
+
+/// Closing depends on the page actually visible in the invoking window.
+pub fn control_center_page_shortcut_closes(sidebar_visible: bool, page_selected: bool) -> bool {
+    sidebar_visible && page_selected
+}
+
+
+
+
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum FileBrowserToggle {
+    Open,
+    Focus,
+    Close,
+}
+
+pub fn file_browser_toggle(present: bool, focused: bool) -> FileBrowserToggle {
+    match (present, focused) {
+        (false, _) => FileBrowserToggle::Open,
+        (true, _) => FileBrowserToggle::Close,
+    }
+}
 
 /// Pure automatic gesture policy. OS capture, monotonic clock and execution
 /// remain external. A quick release latches; a long release stops.
@@ -313,18 +381,69 @@ impl DictateGesture {
     }
 }
 
+
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlCenterShortcutState {
+    #[default]
+    Hidden,
+    Layout,
+    OtherVisible,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ControlCenterShortcutCommand {
+    OpenLayout = 0,
+    ShowSessions = 1,
+    Close = 2,
+}
+
+impl ControlCenterShortcutState {
+    pub fn from_visibility(visible: bool, compact_layout: bool) -> Self {
+        match (visible, compact_layout) {
+            (false, _) => Self::Hidden,
+            (true, true) => Self::Layout,
+            (true, false) => Self::OtherVisible,
+        }
+    }
+
+    pub fn command(self) -> ControlCenterShortcutCommand {
+        match self {
+            Self::Hidden => ControlCenterShortcutCommand::OpenLayout,
+            Self::Layout => ControlCenterShortcutCommand::ShowSessions,
+            Self::OtherVisible => ControlCenterShortcutCommand::Close,
+        }
+    }
+}
+
+impl ControlCenterShortcutCommand {
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenLayout => "Open Layout",
+            Self::ShowSessions => "Show Sessions",
+            Self::Close => "Close Control Center",
+        }
+    }
+}
+
 /// Hint rows are a projection of the same catalog, never another shortcut map.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ShortcutHintContext {
     pub panes: u32,
     pub tabs: u32,
     pub idea: bool,
+    pub panel: ControlCenterShortcutState,
 }
 pub fn shortcut_hints(context: ShortcutHintContext) -> impl Iterator<Item = StationShortcut> {
     use StationShortcutAction::*;
     [
         NewCodex,
         ResumeCodex,
+        OpenLocalDiagnostics,
+        OpenFileBrowser,
+        NewChat,
+        OpenColumbus,
         NewShell,
         PreviousPane,
         PreviousTab,
@@ -364,7 +483,7 @@ pub fn shortcut_hints(context: ShortcutHintContext) -> impl Iterator<Item = Stat
             QuoteSelection => "Quote selection",
             OpenIdeaTree => "Idea Tree",
             ToggleMode => "Layout mode",
-            TogglePanel => "Control Center",
+            TogglePanel => context.panel.command().label(),
             _ => entry.label,
         };
         entry.key = match action {

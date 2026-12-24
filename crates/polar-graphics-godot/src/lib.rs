@@ -6,6 +6,8 @@ mod plaque_raster;
 mod view_packages;
 mod view_selection;
 mod idea_perspective;
+mod perspective_reader;
+mod result_page;
 
 use godot::classes::{IRefCounted, RefCounted};
 use godot::prelude::*;

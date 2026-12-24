@@ -54,9 +54,9 @@
       "evidence_manifest": "licenses/pinned-evidence.json"
     },
     {
-      "repository": "https://github.com/leoricshcn/codex.git",
-      "commit": "7eea594e1264e37e08f029633f2f476f03fbda6c",
-      "license_claim": "Upstream Codex Apache-2.0; fork's pinned source to verify",
+      "repository": "https://github.com/openai/codex.git",
+      "commit": "def35dcf1e9d26e96d542cbe87d9db15d088cb6b",
+      "license_claim": "Codex (Apache-2.0), modified by the runtime patches in `patches/codex`",
       "evidence": "https://github.com/openai/codex",
       "pin_license_state": "exact pinned root license text fetched and hashed; package-level and binary obligations remain to verify",
       "evidence_manifest": "licenses/pinned-evidence.json"
@@ -98,7 +98,7 @@
     {
       "id": "ghostty-macos-and-linux",
       "license": "MIT",
-      "version": "v1.3.1 / 332b2aefc6e72d363aa93ab6ecfc86eeeeb5ed28",
+      "version": "v1.4.0 / 83fb95624b0439ee660c2679b43b38c8b63769cd",
       "source": "https://github.com/ghostty-org/ghostty/blob/main/LICENSE",
       "local_provenance": [
         "apps/polar-station-macos/ghostty-overlay/upstream.lock.json",

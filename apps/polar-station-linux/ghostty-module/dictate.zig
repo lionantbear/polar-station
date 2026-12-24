@@ -1,5 +1,7 @@
 //! GTK mechanics for the shared Rust Dictate policy. GLib owns FIFO worker
 //! scheduling and main-loop delivery; no timer polls state or audio.
+
+const global = @import("../../../global.zig");
 const std = @import("std");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
@@ -7,9 +9,7 @@ const gio = @import("gio");
 const external = @import("dictate_external.zig");
 const glib = @import("glib");
 const gobject = @import("gobject");
-const c = @cImport({
-    @cInclude("polar_station_desktop_client.h");
-});
+const c = @import("polar_station_c");
 const a = std.heap.c_allocator;
 const Value = std.json.Value;
 pub fn field(value: Value, key: []const u8) Value {
@@ -84,12 +84,13 @@ pub const Controller = struct {
     error_text: ?[]u8 = null,
     audio: ?*c.PolarStationAudio = null,
     audio_events: u8 = 0,
-    microphone: ?[:0]u8 = null,
+    pending_begin: ?[]u8 = null,
+    begin_failed: bool = false,
     capture_id: ?[]u8 = null,
     submitted_id: ?[]u8 = null,
     gesture: ?*c.StationShortcutGesture = null,
     held_id: ?[]u8 = null,
-    capture_clock: ?std.time.Timer = null,
+    capture_clock: ?std.Io.Clock.Timestamp = null,
     editor: ?*gtk.TextView = null,
     original: ?[]u8 = null,
     target_id: ?[]u8 = null,
@@ -101,7 +102,7 @@ pub const Controller = struct {
     settings_context: ?*anyopaque = null,
     show_settings: ?*const fn (?*anyopaque) void = null,
     shown_setup: ?[]u8 = null,
-    const Job = struct { input: []u8, pcm: ?[]u8 = null, result: [*c]u8 = null, opening: bool = false, service: bool = false, configuration: bool = false, learning:bool=false };
+    const Job = struct { input: []u8, pcm: ?[]u8 = null, result: [*c]u8 = null, opening: bool = false, service: bool = false, learning:bool=false };
 
     pub fn create() !*Controller {
         const self = try a.create(Controller);
@@ -116,8 +117,8 @@ pub const Controller = struct {
             self.speech_incoming.unref();
             self.outgoing.unref();
         }
-        const base = std.process.getEnvVarOwned(a, "XDG_STATE_HOME") catch blk: {
-            const home = std.process.getEnvVarOwned(a, "HOME") catch break :blk a.dupe(u8, "") catch unreachable;
+        const base = global.environ().getAlloc(a, "XDG_STATE_HOME") catch blk: {
+            const home = global.environ().getAlloc(a, "HOME") catch break :blk a.dupe(u8, "") catch unreachable;
             defer a.free(home);
             break :blk std.fs.path.join(a, &.{ home, ".local", "state" }) catch unreachable;
         };
@@ -192,7 +193,6 @@ pub const Controller = struct {
         if (self.held_id) |id| a.free(id);
         if (self.response) |*r| r.deinit();
         if (self.error_text) |v| a.free(v);
-        if (self.microphone) |v| a.free(v);
         c.polar_station_dictate_free(self.state);
         c.polar_station_dictate_speech_free(self.speech);
         a.destroy(self);
@@ -247,6 +247,7 @@ pub const Controller = struct {
         if(same(kind,"use_available")){self.useAvailable();return;}
         if(same(kind,"use_original")){self.useOriginal();return;}
         const id=string(self.panelValue(),"operation_id");if(id.len==0)return;
+        if(same(kind,"listen_saved")) { @import("main.zig").listenToDictate(id); return; }
         if(same(kind,"insert_draft") or same(kind,"retry_saved")) self.cancelled=false;
         if(same(kind,"insert_original") or same(kind,"insert_refined") or same(kind,"send_original") or same(kind,"send_refined")) {
             self.cancelled=false;self.input(.{.type="preview_action",.operation_id=id,.action=kind});return;
@@ -258,8 +259,16 @@ pub const Controller = struct {
         if(same(name,"station-dictate-insert")){self.panelAction("insert_draft");return;}
         if(same(name,"station-dictate-hide")){self.panelAction("hide_panel");return;}
         if(same(name,"station-dictate-retry")){self.panelAction("retry_saved");return;}
+        self.presentResult();
+    }
+    fn presentResult(self: *Controller) void {
         if(self.result_panel==null) self.result_panel=@import("dictate_panel.zig").Panel.create(self,null) catch return;
         self.result_panel.?.present();
+    }
+    pub fn resultWindowVisible(self: *Controller) bool {
+        const result = self.result_panel orelse return false;
+        const window = result.window orelse return false;
+        return window.as(gtk.Widget).getVisible() != 0;
     }
     fn hidePanel(raw:?*anyopaque) callconv(.c) c_int {
         const self:*Controller=@ptrCast(@alignCast(raw orelse return 0));self.panel_hide_source=0;
@@ -267,8 +276,11 @@ pub const Controller = struct {
         return 0;
     }
     pub fn updateRecordingNotification(self:*Controller) void {
-        if(self.result_panel) |panel| panel.refresh();
-        const panel=self.panelValue();
+        const panel = self.panelValue();
+        // Setup can start a trial without a visible or active bottom-bar anchor.
+        if (boolean(panel, "can_stop") and !self.resultWindowVisible()) {
+            self.presentResult();
+        } else if (self.result_panel) |result| result.refresh();
         const app=gio.Application.getDefault() orelse return;
         if(panel==.null){app.withdrawNotification("station-dictate-recording");return;}
         const id=string(panel,"operation_id");
@@ -298,13 +310,7 @@ pub const Controller = struct {
         app.sendNotification("station-dictate-recording",notice);
     }
     pub fn reloadVoiceSettings(self: *Controller) void {
-        const bytes = a.dupe(u8, "{\"op\":\"voice_settings\"}") catch return;
-        const job = a.create(Job) catch {
-            a.free(bytes);
-            return;
-        };
-        job.* = .{ .input = bytes, .service = true, .configuration = true };
-        if (job.service or job.pcm != null) self.speech_incoming.push(job) else self.incoming.push(job);
+        self.input(.{ .type = "refresh_settings" });
     }
     pub fn view(self: *Controller) Value {
         return if (self.response) |r| r.value else .null;
@@ -374,16 +380,6 @@ pub const Controller = struct {
                 if(self.learning_stored) |notify| notify(self.context,string(field(request.value,"sample"),"intent"),boolean(parsed.value,"ok") and boolean(field(parsed.value,"payload"),"stored"));
                 continue;
             }
-            if (job.configuration) {
-                defer parsed.deinit();
-                if (boolean(parsed.value, "ok")) {
-                    self.input(.{.type="refresh_settings"});
-                    const mic = string(field(parsed.value, "payload"), "microphone");
-                    if (self.microphone) |old| a.free(old);
-                    self.microphone = a.dupeZ(u8, mic) catch null;
-                }
-                continue;
-            }
             if (job.pcm != null or job.service) {
                 defer parsed.deinit();
                 const result = field(parsed.value, "input");
@@ -416,6 +412,11 @@ pub const Controller = struct {
                 if (entries == .array) for (entries.array.items) |entry| {
                     if (!same(string(entry, "operation_id"), id)) continue;
                     const phase = string(entry, "phase");
+                    if (same(phase, "transcribing") and same(string(self.presentation(), "action"), "start")) {
+                        a.free(id);
+                        self.submitted_id = null;
+                        break;
+                    }
                     for ([_][]const u8{ "pending", "delivered", "copied", "unknown", "review", "cancelled", "failed" }) |terminal| {
                         if (same(phase, terminal)) {
                             a.free(id);
@@ -438,6 +439,15 @@ pub const Controller = struct {
                 }
             }
             self.updateRecordingNotification();
+            if (self.editor) |editor| if (self.target_id) |target_id| {
+                const entries = field(self.view(), "entries");
+                if (entries == .array) for (entries.array.items) |entry| {
+                    const target = field(entry, "target");
+                    if (!same(string(target, "kind"), "setup_trial") or !same(string(target, "identity"), target_id)) continue;
+                    @import("main.zig").diagnosticsDictateProgress(editor, string(entry, "phase"), string(entry, "error"), if (boolean(self.panelValue(),"can_listen") and same(string(self.panelValue(),"operation_id"),string(entry,"operation_id"))) string(entry,"operation_id") else null);
+                    break;
+                };
+            };
             if (self.changed) |f| f(self.context);
             const effects = field(parsed.value, "effects");
             if (effects == .array) for (effects.array.items) |effect| self.execute(effect);
@@ -475,7 +485,7 @@ pub const Controller = struct {
             target.release(target.context);
             return;
         }
-        const id = std.fmt.allocPrint(a, "{x}", .{std.crypto.random.int(u128)}) catch {
+        const id = std.fmt.allocPrint(a, "{x}", .{@import("station_random.zig").int(u128)}) catch {
             target.release(target.context);
             return;
         };
@@ -523,7 +533,7 @@ pub const Controller = struct {
         const prefix=buffer.getText(&first,&left,1);defer glib.free(prefix);
         const suffix=buffer.getText(&right,&last,1);defer glib.free(suffix);
         const expected=std.fmt.allocPrint(a,"{s}{s}{s}",.{std.mem.span(prefix),text,std.mem.span(suffix)}) catch return .unchanged;defer a.free(expected);
-        const z=a.dupeZ(u8,text) catch return .unchanged;defer a.free(z);
+        const z=a.dupeSentinel(u8,text, 0) catch return .unchanged;defer a.free(z);
         buffer.beginUserAction();buffer.delete(&left,&right);buffer.insertAtCursor(z,@intCast(text.len));buffer.endUserAction();
         const actual=bufferText(buffer);defer glib.free(actual);
         return if(same(std.mem.span(actual),expected)) .applied else .unknown;
@@ -556,7 +566,7 @@ pub const Controller = struct {
         // the desktop supplies the corresponding explicit pointer gesture.
         if (!watcher.userActivated()) return;
         const snapshot = watcher.capture() orelse return;
-        const id = std.fmt.allocPrint(a, "{x}", .{std.crypto.random.int(u128)}) catch {
+        const id = std.fmt.allocPrint(a, "{x}", .{@import("station_random.zig").int(u128)}) catch {
             snapshot.destroy();
             return;
         };
@@ -574,7 +584,7 @@ pub const Controller = struct {
         if (!self.enabled() or !same(string(self.presentation(), "action"), "start") or editor.getEditable() == 0) return;
         const content = bufferText(editor.getBuffer()); defer glib.free(content);
         if (std.mem.trim(u8,std.mem.span(content)," \t\r\n").len == 0) return;
-        const id = std.fmt.allocPrint(a,"{x}",.{std.crypto.random.int(u128)}) catch return;
+        const id = std.fmt.allocPrint(a,"{x}",.{@import("station_random.zig").int(u128)}) catch return;
         defer a.free(id);
         var start: gtk.TextIter = undefined; var end: gtk.TextIter = undefined;
         editor.getBuffer().getBounds(&start,&end);
@@ -589,6 +599,18 @@ pub const Controller = struct {
         self.cancelled = false;
         self.submitted_id = a.dupe(u8,id) catch return;
         self.input(.{.type="refine_context",.context_id=context_id,.project=project,.operation_id=id,.target=.{.kind="editor",.identity=id,.revision=id,.context=""},.text=self.original.?});
+    }
+    pub fn startSetupTrial(self: *Controller, editor: *gtk.TextView) bool {
+        if (!self.enabled() or !same(string(self.presentation(), "action"), "start")) return false;
+        const id = std.fmt.allocPrint(a, "{x}", .{@import("station_random.zig").int(u128)}) catch return false;
+        defer a.free(id);
+        self.captureTarget(editor, id) catch return false;
+        self.cancelled = false;
+        self.submitted_id = a.dupe(u8, id) catch return false;
+        self.input(.{ .type = "start", .operation_id = id, .targets = .{.{
+            .kind = "setup_trial", .identity = id, .revision = id, .context = "",
+        }} });
+        return true;
     }
     pub fn toggle(self: *Controller, editor: ?*gtk.TextView) void {
         const reference=if(editor) |view_| selectedText(view_) else null;
@@ -607,7 +629,7 @@ pub const Controller = struct {
             return;
         }
         if (!self.enabled()) return;
-        const id = std.fmt.allocPrint(a, "{x}", .{std.crypto.random.int(u128)}) catch return;
+        const id = std.fmt.allocPrint(a, "{x}", .{@import("station_random.zig").int(u128)}) catch return;
         defer a.free(id);
         self.cancelled = false;
         if (editor) |view_| {
@@ -635,7 +657,7 @@ pub const Controller = struct {
     pub fn shortcutIntent(self: *Controller, pressed: bool, discrete: bool) u32 {
         // Portal Activated is a discrete activation; GTK capture supplies edges separately.
         return c.polar_station_shortcut_gesture_event(self.gesture, if (pressed) (if (discrete) @as(u32, 3) else 1) else 2,
-            self.submitted_id != null and !same(string(self.presentation(), "action"), "wait"), (self.enabled() and same(string(self.presentation(), "action"), "start")) or same(string(self.presentation(), "action"), "retry_open"), string(self.presentation(),"use_available_id").len>0);
+            self.submitted_id != null and !same(string(self.presentation(), "action"), "wait"), (self.enabled() and same(string(self.presentation(), "action"), "start")) or same(string(self.presentation(), "action"), "retry_open"), boolean(self.presentation(), "shortcut_use_available"));
     }
     pub fn bindHold(self: *Controller) void {
         if (self.held_id) |id| a.free(id);
@@ -646,7 +668,7 @@ pub const Controller = struct {
         self.held_id = null;
         defer a.free(id);
         if (!same(id, self.submitted_id orelse "")) return;
-        const duration: u64 = if (self.capture_clock) |*timer| @min(600000, timer.read() / std.time.ns_per_ms) else 0;
+        const duration: u64 = if (self.capture_clock) |*timer| @min(600000, @as(u64, @intCast(timer.untilNow(global.io()).raw.toMilliseconds()))) else 0;
         if (self.capture_clock == null) {
             self.cancelled = true;
             self.stopAudio();
@@ -662,7 +684,7 @@ pub const Controller = struct {
     pub fn focus(self: *Controller, editor: *gtk.TextView) void {
         if(editor.as(gobject.Object).getData("station-dictate-panel")!=null)return;
         if (!self.opened or self.submitted_id != null or !same(string(self.presentation(), "action"), "start") or editor.getEditable() == 0) return;
-        const id = std.fmt.allocPrint(a, "{x}", .{std.crypto.random.int(u128)}) catch return;
+        const id = std.fmt.allocPrint(a, "{x}", .{@import("station_random.zig").int(u128)}) catch return;
         defer a.free(id);
         self.captureTarget(editor, id) catch return;
         self.cancelled = false;
@@ -681,13 +703,16 @@ pub const Controller = struct {
     fn stopAudio(self: *Controller) void {
         if (self.audio) |audio| c.polar_station_dictate_audio_free(audio);
         self.audio = null;
+        if (self.pending_begin) |request| a.free(request);
+        self.pending_begin = null;
+        self.begin_failed = false;
         if (self.capture_id) |id| a.free(id);
         self.capture_id = null;
         self.capture_clock = null;
     }
     fn finish(self: *Controller) void {
         const id = self.capture_id orelse return;
-        const duration: u64 = if (self.capture_clock) |*timer| @min(600000, timer.read() / std.time.ns_per_ms) else 0;
+        const duration: u64 = if (self.capture_clock) |*timer| @min(600000, @as(u64, @intCast(timer.untilNow(global.io()).raw.toMilliseconds()))) else 0;
         self.input(.{ .type = "stop", .operation_id = id, .duration_ms = duration });
     }
     fn audioChunk(data: ?*anyopaque, pcm: [*c]const u8, length: usize) callconv(.c) bool {
@@ -704,7 +729,17 @@ pub const Controller = struct {
     }
     fn audioEvent(data: ?*anyopaque, event: c_int) callconv(.c) void {
         const self: *Controller = @ptrCast(@alignCast(data orelse return));
-        self.audio_events |= @as(u8, 1) << @intCast(event);
+        if (event == c.POLAR_DICTATE_AUDIO_READY) {
+            const request = self.pending_begin orelse return;
+            defer a.free(request);
+            self.pending_begin = null;
+            const reply = c.polar_station_dictate_service_request(self.speech,request.ptr,request.len);
+            defer if (reply != null) c.polar_station_desktop_string_free(reply);
+            var parsed = if (reply != null) std.json.parseFromSlice(Value,a,std.mem.span(reply),.{}) catch null else null;
+            defer if (parsed) |*value| value.deinit();
+            self.begin_failed = if (parsed) |value| !boolean(value.value,"ok") else true;
+        }
+        self.audio_events |= @as(u8, 1) << @intCast(if (self.begin_failed) c.POLAR_DICTATE_AUDIO_ERROR else event);
         _ = glib.idleAdd(audioReady, self);
     }
     fn audioReady(data: ?*anyopaque) callconv(.c) c_int {
@@ -713,13 +748,18 @@ pub const Controller = struct {
         const events = self.audio_events;
         self.audio_events = 0;
         if (events & 4 != 0) {
-            self.input(.{ .type = "failed", .operation_id = id, .@"error" = std.mem.span(c.polar_station_dictate_audio_error(self.audio)) });
-            c.polar_station_dictate_speech_cancel(self.speech, id.ptr, id.len);
+            const reason = if (self.begin_failed) "Voice capture could not start." else std.mem.span(c.polar_station_dictate_audio_error(self.audio));
+            if (same(reason,"voice.input_disconnected")) {
+                _ = c.polar_station_dictate_speech_interrupt(self.speech,id.ptr,id.len);
+            } else if (self.pending_begin == null and !self.begin_failed) {
+                c.polar_station_dictate_speech_cancel(self.speech,id.ptr,id.len);
+            }
+            self.input(.{ .type = "failed", .operation_id = id, .@"error" = reason });
             self.stopAudio();
             return 0;
         }
         if (events & 1 != 0) {
-            self.capture_clock = std.time.Timer.start() catch null;
+            self.capture_clock = std.Io.Clock.Timestamp.now(global.io(), .awake);
             self.input(.{ .type = "capture_ready", .operation_id = id });
         }
         if (events & 2 != 0) self.finish();
@@ -733,44 +773,30 @@ pub const Controller = struct {
             self.stopAudio();
             self.audio_events = 0;
             self.capture_id = a.dupe(u8, id) catch return;
-            if (self.microphone == null) {
-                self.input(.{ .type = "failed", .operation_id = id, .@"error" = "Voice settings are not ready. Open Settings → Voice and retry." });
-                self.stopAudio();
-                self.reloadVoiceSettings();
-                return;
-            }
-            const begin = std.json.Stringify.valueAlloc(a, .{ .op = "capture_begin", .id = id, .context = field(effect, "context"), .project=field(effect,"project"), .reference = string(effect, "reference") }, .{}) catch return;
-            defer a.free(begin);
-            const reply = c.polar_station_dictate_service_request(self.speech, begin.ptr, begin.len);
-            if (reply == null) {
-                self.input(.{ .type = "failed", .operation_id = id, .@"error" = "Voice capture could not start." });
+            const device = a.dupeSentinel(u8, string(effect, "microphone"), 0) catch {
+                self.input(.{ .type = "failed", .operation_id = id, .@"error" = "Could not allocate microphone settings." });
                 self.stopAudio();
                 return;
-            }
-            defer c.polar_station_desktop_string_free(reply);
-            var started = std.json.parseFromSlice(Value, a, std.mem.span(reply), .{}) catch return;
-            defer started.deinit();
-            if (!boolean(started.value, "ok")) {
-                self.input(.{ .type = "failed", .operation_id = id, .@"error" = string(started.value, "error") });
-                self.stopAudio();
-                return;
-            }
+            };
+            defer a.free(device);
+            const begin = std.json.Stringify.valueAlloc(a, .{ .op = "capture_begin", .id = id, .context = field(effect, "context"), .project=field(effect,"project"), .reference = string(effect, "reference"), .is_test = boolean(effect, "is_test") }, .{}) catch return;
+            self.pending_begin = begin;
             self.audio = c.polar_station_dictate_audio_new(audioEvent, self, 600000);
             c.polar_station_dictate_audio_set_chunk_callback(self.audio, audioChunk);
-            if (self.microphone) |device| _ = c.polar_station_dictate_audio_set_device(self.audio, device);
+            _ = c.polar_station_dictate_audio_set_device(self.audio, device);
             if (self.audio == null or !c.polar_station_dictate_audio_start(self.audio)) {
                 self.input(.{ .type = "failed", .operation_id = id, .@"error" = "Microphone capture could not start." });
                 c.polar_station_dictate_speech_cancel(self.speech, id.ptr, id.len);
                 self.stopAudio();
             }
         } else if (same(kind, "copy")) {
-            if (boolean(effect,"stop_capture")) {
+            if (boolean(effect,"stop_capture") and same(id, self.capture_id orelse "")) {
                 if (self.audio) |audio| c.polar_station_dictate_audio_stop(audio);
                 self.stopAudio();
             }
             if(!boolean(effect,"preserve_processing")) c.polar_station_dictate_speech_cancel(self.speech,id.ptr,id.len);
             const receipt:[]const u8=if(boolean(effect,"preserve_processing")) "preview_clipboard" else "clipboard";
-            const text=a.dupeZ(u8,string(effect,"text")) catch {
+            const text=a.dupeSentinel(u8,string(effect,"text"), 0) catch {
                 self.input(.{.type=receipt,.operation_id=id,.copied=false});return;
             };
             defer a.free(text);
@@ -781,10 +807,13 @@ pub const Controller = struct {
             }
             self.input(.{.type=receipt,.operation_id=id,.copied=copied});
         } else if (same(kind, "cancel")) {
-            self.cancelled = true;
-            self.stopAudio();
+            if (same(id, self.capture_id orelse "") or same(id, self.submitted_id orelse "")) {
+                self.cancelled = true;
+                self.stopAudio();
+            }
             c.polar_station_dictate_speech_cancel(self.speech, id.ptr, id.len);
         } else if (same(kind, "finish_capture")) {
+            if (!same(id, self.capture_id orelse "")) return;
             const audio = self.audio orelse return;
             c.polar_station_dictate_audio_stop(audio);
             // Close PCM input; shared Recording events drive the result.
@@ -837,10 +866,10 @@ pub const Controller = struct {
         } else if (same(kind, "insert_current")) {
             if(self.pending_external)|old|old.destroy();self.pending_external=null;
             if(self.pending_submit_id)|old|a.free(old);self.pending_submit_id=a.dupe(u8,id) catch null;
-            const outcome:Delivery=if(self.cancelled) .unchanged else if(self.insert_current) |insert| insert(self.context,effect) else .no_target;
+            const outcome:Delivery=if(self.cancelled and same(id, self.submitted_id orelse "")) .unchanged else if(self.insert_current) |insert| insert(self.context,effect) else .no_target;
             self.input(.{.type="delivery",.operation_id=id,.outcome=@tagName(outcome)});
 
-            self.clearTarget();
+            if (self.capture_id == null and (self.submitted_id == null or same(id, self.submitted_id.?))) self.clearTarget();
         } else if (same(kind, "insert")) {
             var outcome: Delivery = .unchanged;
             if (!self.cancelled and same(string(field(effect, "target"), "identity"), self.target_id orelse "")) {
@@ -852,7 +881,7 @@ pub const Controller = struct {
                 defer glib.free(current);
                 if (editor.as(gtk.Widget).getRoot() != null and editor.getEditable() != 0 and editor.as(gobject.Object).getData("station-dictate-scope") == self.editor_scope and same(std.mem.span(current), self.original orelse "") and std.meta.eql(selection(buffer), self.range)) {
                     const text = string(effect, "text");
-                    const z = a.dupeZ(u8, text) catch return;
+                    const z = a.dupeSentinel(u8, text, 0) catch return;
                     defer a.free(z);
                     var begin: gtk.TextIter = undefined;
                     var end: gtk.TextIter = undefined;
@@ -874,6 +903,9 @@ pub const Controller = struct {
                     const inserted = bufferText(buffer);
                     defer glib.free(inserted);
                     outcome = if (same(std.mem.span(inserted), expected)) .applied else .unknown;
+                    if (outcome == .applied and same(string(field(effect, "target"), "kind"), "setup_trial") and
+                        std.mem.trim(u8, text, " \t\r\n").len != 0)
+                        @import("main.zig").diagnosticsDictateSucceeded(editor);
                 }
             };
             if(outcome==.applied) if(self.refine_lease) |lease| if(self.refined) |notify| notify(self.context,lease.value,self.original orelse "",string(effect,"text"),self.refine_english);

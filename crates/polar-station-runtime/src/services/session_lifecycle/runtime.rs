@@ -14,6 +14,17 @@ use polar_station_protocol::{ExecutionTarget, SessionLifecycleV1};
 use std::{sync::Arc, time::Duration};
 use tracing::{warn, Instrument};
 
+pub(super) const REMOTE_REFRESH_LIMIT: usize = 4;
+
+impl SessionLifecycle {
+    async fn remote_slot(&self, target: &ExecutionTarget) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        if target.is_local() {
+            return None;
+        }
+        Some(self.remote_refreshes.acquire().await.expect("Host owns the refresh semaphore"))
+    }
+}
+
 pub struct RefreshRuntime {
     pub targets: TargetRegistry,
     pub session_lifecycle: Arc<SessionLifecycle>,
@@ -24,39 +35,35 @@ pub struct RefreshRuntime {
 }
 
 pub fn start(state: Arc<RefreshRuntime>) -> tokio::task::JoinHandle<()> {
+    // Admit startup synchronously. A first reader may arrive before this task is polled.
+    let mut created = state.session_lifecycle.subscribe_refresh_requests();
+    let mut status_changes = state.ssh_connections.subscribe_status_changes();
+    let mut workers = tokio::task::JoinSet::new();
+    for descriptor in state.targets.descriptors() {
+        schedule_tmux_check(&mut workers, &state, descriptor.id.clone());
+        schedule_session_refresh(&mut workers, &state, descriptor.id, true);
+    }
     tokio::spawn(async move {
-        let mut workers = tokio::task::JoinSet::new();
-        let mut created = state.session_lifecycle.subscribe_refresh_requests();
-        let mut status_changes = state.ssh_connections.subscribe_status_changes();
-        for descriptor in state.targets.descriptors() {
-            schedule_session_refresh(&mut workers, &state, descriptor.id, true);
-        }
-
         loop {
             let change = match tokio::select! {
                 change = status_changes.recv() => change,
                 _ = workers.join_next(), if !workers.is_empty() => { continue; },
                 event = created.recv() => {
-                    if let Ok(request) = event {
-                        match request {
-                            crate::services::session_lifecycle::SessionRefreshRequest::Observe(target) => {
-                                if let Ok(target) = ExecutionTarget::new(target.to_string()) {
-                                    schedule_session_refresh(&mut workers, &state, target, false);
-                                }
-                            }
-                            crate::services::session_lifecycle::SessionRefreshRequest::Project(target) => {
-                                if let Ok(target) = ExecutionTarget::new(target.to_string()) {
-                                    state.control_center.refresh_target_projection(&target, "client_count");
-                                }
+                    match event {
+                        Ok(super::SessionRefreshRequest::Observe(target)) => {
+                            if let Ok(target) = ExecutionTarget::new(target.to_string()) {
+                                schedule_session_refresh(&mut workers, &state, target, false);
                             }
                         }
-                    } else if matches!(event, Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) {
-                        for descriptor in state.targets.descriptors() {
-                            if let Ok(target) = polar_station_workspace::ExecutionTargetId::new(descriptor.id.to_string()) {
-                                state.session_lifecycle.request_refresh(target);
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(count)) => {
+                            // Queued scopes survive a missed wakeup. Claim those only,
+                            // without producing another wave of broadcast invalidations.
+                            tracing::warn!(target: "polar_station_operation", component="Sessions", event="refresh_wakeup_lagged", count);
+                            for descriptor in state.targets.descriptors() {
+                                schedule_session_refresh(&mut workers, &state, descriptor.id, false);
                             }
-                            schedule_session_refresh(&mut workers, &state, descriptor.id, true);
                         }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                     }
                     continue;
                 }
@@ -118,6 +125,7 @@ pub fn start(state: Arc<RefreshRuntime>) -> tokio::task::JoinHandle<()> {
             }
             state.control_center.refresh_target_projection(&target, "transport");
             if change.status == SshConnectionStatus::Connected {
+                schedule_tmux_check(&mut workers, &state, target.clone());
                 // The active worker already awaits this lease and validates its
                 // generation after observation. Do not queue its own scan twice.
                 if let Ok(target) = polar_station_workspace::ExecutionTargetId::new(target.to_string())
@@ -127,6 +135,15 @@ pub fn start(state: Arc<RefreshRuntime>) -> tokio::task::JoinHandle<()> {
             }
         }
     })
+}
+
+fn schedule_tmux_check(
+    workers: &mut tokio::task::JoinSet<()>,
+    state: &RefreshRuntime,
+    target: ExecutionTarget,
+) {
+    let service=state.control_center.clone();
+    workers.spawn(async move { service.observe_tmux(target.as_str()).await; });
 }
 
 fn schedule_session_refresh(
@@ -158,6 +175,9 @@ async fn refresh_session_registry_target(state: &RefreshRuntime, target_id: &Exe
     let retry_delays = [1_u64, 2, 5, 10, 30];
     loop {
         let result: Result<()> = async {
+            // Take a permit only for active work, before acquiring a connection
+            // or a target gate. Never hold it through retry delays.
+            let _slot = owner.remote_slot(target_id).await;
             let target = state
                 .targets
                 .get(target_id.as_str())
@@ -168,11 +188,12 @@ async fn refresh_session_registry_target(state: &RefreshRuntime, target_id: &Exe
                 .ssh_connections
                 .transport_generation(target_id.as_str())
                 .await;
-            let monitors = owner
+            let outcome = owner
                 .refresh_target(
                     &client,
                     target_id,
                     &target.descriptor().display_name,
+                    target.configuration_revision(),
                     &state.sessions,
                     generation.clone(),
                     &state.ssh_connections,
@@ -188,6 +209,7 @@ async fn refresh_session_registry_target(state: &RefreshRuntime, target_id: &Exe
                         .await,
                 "Session transport changed during discovery"
             );
+            let super::RefreshOutcome::Published { monitor } = outcome else { return Ok(()) };
             // Valid facts are ready for presentation now. Monitor startup may
             // require further remote round trips and must not delay their view.
             state.control_center.refresh_target_projection(target_id, "observation");
@@ -196,9 +218,8 @@ async fn refresh_session_registry_target(state: &RefreshRuntime, target_id: &Exe
                 .reconcile_target(
                     target_id,
                     client,
-                    monitors,
+                    monitor,
                     generation,
-                    state.sessions.clone(),
                     Some(target.clone()),
                 )
                 .instrument(tracing::info_span!(target: "polar_station_operation", "session_monitors_reconcile", component="Sessions", target_id=target_id.as_str()))
@@ -245,3 +266,5 @@ async fn refresh_session_registry_target(state: &RefreshRuntime, target_id: &Exe
         }
     }
 }
+
+

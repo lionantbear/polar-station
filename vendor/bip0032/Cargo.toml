@@ -74,35 +74,6 @@ std = [
 name = "bip0032"
 path = "src/lib.rs"
 
-[[test]]
-name = "bip32"
-path = "tests/bip32.rs"
-required-features = ["k256"]
-
-[[test]]
-name = "slip10-ed25519"
-path = "tests/slip10/ed25519.rs"
-required-features = [
-    "slip10",
-    "ed25519-dalek",
-]
-
-[[test]]
-name = "slip10-nist256p1"
-path = "tests/slip10/nist256p1.rs"
-required-features = [
-    "slip10",
-    "p256",
-]
-
-[[test]]
-name = "slip10-secp256k1"
-path = "tests/slip10/secp256k1.rs"
-required-features = [
-    "slip10",
-    "k256",
-]
-
 [dependencies.anyhow]
 version = "1.0"
 default-features = false
@@ -155,5 +126,3 @@ default-features = false
 version = "1.8"
 default-features = false
 
-[dev-dependencies.const-hex]
-version = "1.12.0"

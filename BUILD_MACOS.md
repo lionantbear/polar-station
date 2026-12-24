@@ -1,12 +1,18 @@
 # Build on macOS
 
+On the first build, Git fetches the pinned OpenAI Codex revision. The build
+script applies the runtime patches in `patches/codex` and verifies the resulting
+tree and commit before running Cargo. The `file:///polar/codex.git` URL is
+mapped to your Cargo cache for this build only. No system directory or
+global Git configuration is required. Use the Python entry below for setup.
+
 Apple Silicon and macOS 15 or later are required. Install Xcode, Rust (the
-repository's `rust-toolchain.toml` selects the version), Zig 0.15.2, Python 3.11+,
+repository's `rust-toolchain.toml` selects the version), Zig 0.17.0, Python 3.11+,
 rsync and Graphviz/gettext. The Zig build needs a compatible macOS 15 SDK; select the
 SDK explicitly below. Xcode builds use your selected Xcode installation.
 
 ```sh
-brew install graphviz gettext sccache
+brew install graphviz gettext sccache libfido2
 python3 -m venv .venv
 .venv/bin/pip install scons==4.9.1
 export PATH="$PWD/.venv/bin:$(brew --prefix gettext)/bin:$PATH"
@@ -19,7 +25,7 @@ it does not alter either supplied checkout.
 
 ```sh
 git clone https://github.com/ghostty-org/ghostty.git ../ghostty
-git -C ../ghostty checkout 332b2aefc6e72d363aa93ab6ecfc86eeeeb5ed28
+git -C ../ghostty checkout 83fb95624b0439ee660c2679b43b38c8b63769cd
 git clone https://github.com/godotengine/godot.git ../godot
 git -C ../godot checkout ed1daf0bf001b61586d9930840f2f1394092c079
 ```
@@ -45,6 +51,11 @@ folder does not need `.git`, an export manifest, an account or a release service
 The entry shows Cargo, SCons, Zig and Xcode commands directly. Renderer overlay
 code is in `apps/polar-tmux-shared/ghostty/overlay.py` and `native_actions.py`;
 graphics resource assembly is in `apps/polar-graphics-native/resources*.py`.
+
+Release builds strip local symbols from the packaged executable and Godot
+library. Xcode debug symbols are stored by UUID under
+`target/polar-station/native/macos/package/Release/symbols/`. Keep the matching
+directory for crash analysis.
 
 The local app is ad-hoc signed, including its microphone permission declaration.
 It is not notarized. The command builds an app; it does not install it, create an

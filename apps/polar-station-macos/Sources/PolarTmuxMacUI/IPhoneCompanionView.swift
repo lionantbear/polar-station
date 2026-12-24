@@ -4,6 +4,53 @@ import CoreImage.CIFilterBuiltins
 import PolarTmuxHostClient
 import SwiftUI
 
+public struct StationPairingContent: View {
+    @ObservedObject var pairing: StationDesktopPairing
+    @Environment(\.displayScale) private var displayScale
+    let dismiss: @MainActor () -> Void
+
+    public init(pairing: StationDesktopPairing, dismiss: @escaping @MainActor () -> Void) {
+        self.pairing = pairing
+        self.dismiss = dismiss
+    }
+
+    public var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "iphone.slash")
+                .font(.largeTitle)
+            Text("iPhone Companion — Unavailable")
+                .font(.title2.bold())
+            Text("Companion distribution is not enabled for this public build.")
+                .multilineTextAlignment(.center)
+            Button("Done", action: dismiss)
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(24)
+        .frame(minWidth: 390, minHeight: 240)
+        .accessibilityIdentifier("iphone-companion-unavailable")
+    }
+
+    private func pairingCode(side: Int, cells: [UInt8]) -> some View {
+        Canvas { context, size in
+            guard cells.count == side * side else { return }
+            let pixels = (min(size.width, size.height) * displayScale).rounded(.down)
+            let step = (pixels / Double(side + 8)).rounded(.down) / displayScale
+            let inset = (pixels - Double(side) * step * displayScale) / 2
+            let margin = inset.rounded(.down) / displayScale
+            var modules = Path()
+            for (index, cell) in cells.enumerated() where cell == 49 {
+                modules.addRect(CGRect(x: margin + Double(index % side) * step,
+                    y: margin + Double(index / side) * step, width: step, height: step))
+            }
+            context.fill(modules, with: .color(.black))
+        }
+        .frame(width: 280, height: 280)
+        .background(.white)
+        .accessibilityLabel("Polar Station iPhone pairing QR code")
+        .accessibilityIdentifier("companion-pairing-qr-code")
+    }
+}
+
 /// Native renderer for the Host-owned Companion pairing projection.
 ///
 /// The view never creates credentials. It renders the local-only payload

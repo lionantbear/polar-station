@@ -56,13 +56,16 @@ pub(super) fn wire_session_library(
             .rows
             .iter()
             .map(|row| SessionRowProjectionV1 {
+                registration: None,
                 identity: wire_session_key(&row.identity),
                 session_kind: match row.session_kind {
                     polar_station_workspace::SessionKind::Terminal => polar_station_protocol::SessionKindV1::Terminal,
+                    polar_station_workspace::SessionKind::Command => polar_station_protocol::SessionKindV1::Command,
                     polar_station_workspace::SessionKind::CodexPlane => polar_station_protocol::SessionKindV1::CodexPlane,
                     polar_station_workspace::SessionKind::ClaudePlane => polar_station_protocol::SessionKindV1::ClaudePlane,
                 },
                 original_agent_id: row.original_agent_id.clone(),
+                can_restart_codex: false,
                 display_name: row.display_name.clone(),
                 detail_label: row.detail_label.clone(),
                 target_label: row.target_label.clone(),

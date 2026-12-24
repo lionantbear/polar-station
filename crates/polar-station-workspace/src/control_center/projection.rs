@@ -225,7 +225,7 @@ pub fn project_control_center(
     );
     let inbox = ControlActionProjection::enabled(
         "presentation.inbox.toggle",
-        "Inbox",
+        "Columbus",
         ControlActionRole::Toggle,
     );
     let resources = ControlActionProjection::enabled(
@@ -239,7 +239,7 @@ pub fn project_control_center(
     let more_actions = vec![
         ControlActionProjection::enabled(
             "managed.terminal.font.size",
-            format!("Ghostty Font Size… ({font_size}pt)"),
+            "Ghostty Font Size…",
             ControlActionRole::Secondary,
         ),
         ControlActionProjection::enabled(
@@ -651,8 +651,8 @@ pub fn project_session_library(context: &SessionLibraryContext) -> SessionLibrar
                 });
                 SessionRowProjection {
                     identity: session.identity.clone(),
-                    session_kind: super::SessionKind::from_terminal_name(&session.display_name).map_or(session.session_kind, |(kind, _)| kind),
-                    original_agent_id: super::SessionKind::from_terminal_name(&session.display_name).map(|(_, id)| id.to_owned()).or_else(|| session.original_agent_id.clone()),
+                    session_kind: session.session_kind,
+                    original_agent_id: session.original_agent_id.clone(),
                     display_name: session.display_name.clone(),
                     detail_label: if session.recovery_status == Some(crate::SessionRecoveryStatus::Ending) {
                         Some("End requested · Refresh or retry ending the original Session".into())
@@ -661,10 +661,10 @@ pub fn project_session_library(context: &SessionLibraryContext) -> SessionLibrar
                     } else if session.recovery_status == Some(crate::SessionRecoveryStatus::Conflict) {
                         Some("Session identity conflict".into())
                     } else {
-                        let provider = match super::SessionKind::from_terminal_name(&session.display_name).map_or(session.session_kind, |(kind, _)| kind) {
+                        let provider = match session.session_kind {
                             crate::SessionKind::CodexPlane => Some("Codex"),
                             crate::SessionKind::ClaudePlane => Some("Claude"),
-                            crate::SessionKind::Terminal => None,
+                            crate::SessionKind::Terminal | crate::SessionKind::Command => None,
                         };
                         match (provider, session.attached_clients) {
                             (Some(kind), 0) => Some(kind.into()),

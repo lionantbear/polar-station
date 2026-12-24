@@ -123,14 +123,17 @@ public struct ControlCenterPresentation {
 }
 
 public struct ControlCenterView: View {
+    private let hideControlCenter: @MainActor () -> Void
+    private let previewWorkspace: (@MainActor (String) -> Void)?
+    private let workspacePreviewOnly: Bool
     public let projection: ControlCenterProjectionV1
     public let nativeLayoutView: NativeWorkspaceLayoutView?
     public let presentation: ControlCenterBodyPresentation
     public let backendAvailability: PolarStationBackendAvailability
-    public let liveSessions: [PolarTmuxSessionProjection]
-    public let inboxOverview: InboxOverviewV1?
+    public let liveSessions: [PolarTmuxSessionKey: PolarTmuxSessionProjection]
     public let inboxMessages: [InboxMessageProjectionV1]?
-    public let focusedInboxMessageID: String?
+    private let inboxLoading: Bool
+    private let inboxError: String?
     public let submitInboxReply: @MainActor (InboxMessageProjectionV1, String) -> Void
     public let editInboxDraft: @MainActor (InboxMessageProjectionV1, String) -> Void
     public let approveInboxDraft: @MainActor (InboxMessageProjectionV1) -> Void
@@ -139,15 +142,26 @@ public struct ControlCenterView: View {
     public let emitWorkspaceOperation:
         @MainActor (ControlCenterIntentOperationV1) -> Void
     public let emitIntent: @MainActor (ControlCenterIntentV1) -> Void
+    public let navigateToSessionPane: @MainActor (String) -> Void
     public let prepareSessionEditor: SessionEditorPrepare?
     public let sessionCreationRecovery: AgentSessionResumeV1?
     public let readSessionEditor: SessionEditorReader?
+    public let setColumbusExplorerVisible: @MainActor (Bool, String?) throws -> Void
+    public let columbusExplorerVisible: Bool
+    public let showColumbusEditor: @MainActor (AnyView?) -> Void
+    public let openColumbusExplorer: ColumbusExplorer?
+    public let columbusActions: ColumbusResultActions?
+    public let searchColumbus: ColumbusSearch?
+    public let newChat: (() -> Void)?
     public let requestCodex: CodexRequestHandler?
+    public let columbusRevision: UInt64
     public let codexStateRevision: UInt64
     @ObservedObject private var settingsNavigation: SettingsNavigation
     private let settingsContent: (SettingsNavigation.Route) -> AnyView
     @State private var codexSession: PolarTmuxSessionKey?
     @State private var codexBrowserOpen = false
+    @State private var mapRows = WorkspaceMapRows()
+    @State private var mapScrollPosition = ScrollPosition()
     public let submitSSHTarget:
         @MainActor (
             ControlCenterIntentV1,
@@ -158,14 +172,17 @@ public struct ControlCenterView: View {
     @State private var widthDragStart: CGFloat?
 
     public init(
+        hideControlCenter: @escaping @MainActor () -> Void = {},
+        previewWorkspace: (@MainActor (String) -> Void)? = nil,
+        workspacePreviewOnly: Bool = false,
         projection: ControlCenterProjectionV1,
         nativeLayoutView: NativeWorkspaceLayoutView? = nil,
         presentation: ControlCenterBodyPresentation,
         backendAvailability: PolarStationBackendAvailability = .starting,
-        liveSessions: [PolarTmuxSessionProjection] = [],
+        liveSessions: [PolarTmuxSessionKey: PolarTmuxSessionProjection] = [:],
         inboxMessages: [InboxMessageProjectionV1]? = nil,
-        inboxOverview: InboxOverviewV1? = nil,
-        focusedInboxMessageID: String? = nil,
+        inboxLoading: Bool = false,
+        inboxError: String? = nil,
         submitInboxReply: @escaping @MainActor (InboxMessageProjectionV1, String) -> Void = { _, _ in },
         editInboxDraft: @escaping @MainActor (InboxMessageProjectionV1, String) -> Void = { _, _ in },
         approveInboxDraft: @escaping @MainActor (InboxMessageProjectionV1) -> Void = { _ in },
@@ -174,13 +191,22 @@ public struct ControlCenterView: View {
         emitWorkspaceOperation:
         @escaping @MainActor (ControlCenterIntentOperationV1) -> Void,
         emitIntent: @escaping @MainActor (ControlCenterIntentV1) -> Void,
+        navigateToSessionPane: @escaping @MainActor (String) -> Void,
         submitSSHTarget:
         (@MainActor (
             ControlCenterIntentV1,
             @escaping @MainActor (String?) -> Void
         ) -> Void)? = nil,
         applicationShortcuts: ApplicationShortcutCommandState = .init(),
+        newChat: (() -> Void)? = nil,
         requestCodex: CodexRequestHandler? = nil,
+        searchColumbus: ColumbusSearch? = nil,
+        columbusActions: ColumbusResultActions? = nil,
+        openColumbusExplorer: ColumbusExplorer? = nil,
+        showColumbusEditor: @escaping @MainActor (AnyView?) -> Void = { _ in },
+        columbusExplorerVisible: Bool = false,
+        setColumbusExplorerVisible: @escaping @MainActor (Bool, String?) throws -> Void = { _, _ in },
+        columbusRevision: UInt64 = 0,
         codexStateRevision: UInt64 = 0,
         readSessionEditor: SessionEditorReader? = nil,
         prepareSessionEditor: SessionEditorPrepare? = nil,
@@ -193,27 +219,39 @@ public struct ControlCenterView: View {
         self.prepareSessionEditor = prepareSessionEditor
         self.sessionCreationRecovery = sessionCreationRecovery
         self.readSessionEditor = readSessionEditor
+        self.hideControlCenter = hideControlCenter
+        self.previewWorkspace = previewWorkspace
+        self.workspacePreviewOnly = workspacePreviewOnly
         self.projection = projection
         self.nativeLayoutView = nativeLayoutView
         self.presentation = presentation
         self.backendAvailability = backendAvailability
         self.liveSessions = liveSessions
-        self.inboxOverview = inboxOverview
         self.inboxMessages = inboxMessages
-        self.focusedInboxMessageID = focusedInboxMessageID
+        self.inboxLoading = inboxLoading
+        self.inboxError = inboxError
         self.submitInboxReply = submitInboxReply
         self.editInboxDraft = editInboxDraft
         self.approveInboxDraft = approveInboxDraft
         self.emitPresentationAction = emitPresentationAction
         self.emitWorkspaceOperation = emitWorkspaceOperation
         self.emitIntent = emitIntent
+        self.navigateToSessionPane = navigateToSessionPane
         self.submitSSHTarget = submitSSHTarget ?? {
             intent, completion in
             emitIntent(intent)
             completion("The operation result is unavailable. Refresh Sessions before retrying.")
         }
         self.applicationShortcuts = applicationShortcuts
+        self.columbusExplorerVisible = columbusExplorerVisible
+        self.setColumbusExplorerVisible = setColumbusExplorerVisible
+        self.showColumbusEditor = showColumbusEditor
+        self.openColumbusExplorer = openColumbusExplorer
+        self.columbusActions = columbusActions
+        self.searchColumbus = searchColumbus
+        self.newChat = newChat
         self.requestCodex = requestCodex
+        self.columbusRevision = columbusRevision
         self.codexStateRevision = codexStateRevision
     }
 
@@ -222,31 +260,32 @@ public struct ControlCenterView: View {
         return VStack(spacing: 0) {
             HStack {
                 Text("Layout").font(.headline).lineLimit(1)
+                if let newChat {
+                    Button(action: newChat) { Image(systemName: "bubble.left.and.text.bubble.right") }
+                        .accessibilityLabel("New Chat")
+                        .help("New Chat (⌘⌥P)")
+                }
                 if requestCodex != nil {
                     Button { codexBrowserOpen = true } label: { Image(systemName: "bubble.left.and.bubble.right") }
                         .accessibilityLabel("Codex sessions")
                         .help("Codex sessions")
                 }
                 Spacer()
-                Button {
-                    emitPresentationAction(.toggleSessions)
-                } label: {
-                    Image(systemName: "terminal")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Show or hide Sessions")
-                .help("Show or hide Sessions")
-                .accessibilityValue(bodyPresentation.sessionsVisible ? "Open" : "Closed")
+
             }
             .padding(8)
             HStack(spacing: 0) {
                     WorkspaceMapView(
                         controlRevision: projection.controlRevision,
                         nativeView: nativeLayoutView,
-                        sessions: projection.sessions.rows,
-                        liveSessions: liveSessions,
+                        source: projection.workspaceSource,
+                        rows: mapRows,
+                        liveRuntime: liveSessions,
+                        scrollPosition: $mapScrollPosition,
+                        restartCodex: workspacePreviewOnly ? nil : applicationShortcuts.openCodexRestart,
                         emitIntent: emitIntent
                     )
+                    .onDisappear { mapRows.close() }
                     .frame(width: bodyPresentation.mapWidth)
                     .frame(maxHeight: .infinity)
 
@@ -257,11 +296,7 @@ public struct ControlCenterView: View {
 
     public var body: some View {
         let bodyPresentation = presentation
-        let liveTabs = NativeWorkspaceLayoutProjection.tabs(
-            nativeView: nativeLayoutView,
-            sessions: projection.sessions.rows,
-            liveSessions: liveSessions
-        )
+        let columbusVisible = bodyPresentation.inboxVisible && bodyPresentation.focusedInboxMessageID == nil
 
         VStack(spacing: 0) {
             ControlHeaderView(
@@ -274,76 +309,63 @@ public struct ControlCenterView: View {
                 backendAvailability: backendAvailability,
                 applicationShortcuts: applicationShortcuts,
                 emitIntent: emitIntent,
-                openConnections: { settingsNavigation.open(.init(page:"connections")) },
-                submitSSHTarget: submitSSHTarget
+                openConnections: { settingsNavigation.open(.init(page: "setup", remote: true)) },
+                submitSSHTarget: submitSSHTarget,
+                hideControlCenter: hideControlCenter,
+                previewWorkspace: previewWorkspace
             )
 
             Divider()
 
             ZStack(alignment: .topLeading) {
-              HStack(spacing: 0) {
-                if bodyPresentation.sessionsVisible {
-                    SessionLibraryView(
-                        projection: projection.sessions,
-                        connections: projection.connections,
-                        endpointStates: projection.codexEndpointStates,
-                        groups: projection.sessionGroups,
-                        agentSessions: projection.agentSessions,
-                        codexEndpoints: projection.codexEndpoints,
-                        nativeLayoutView: nativeLayoutView,
-                        controlRevision: projection.controlRevision,
-                        dismiss: { emitPresentationAction(.toggleSessions) },
-                        emitIntent: emitIntent,
-                        submitOperation: submitSSHTarget,
-                        readSessionEditor: readSessionEditor,
-                        openCodex: requestCodex == nil ? nil : { @MainActor identity in
-                            codexSession = PolarTmuxSessionKey(executionTarget: identity.executionTargetID, tmuxSessionID: identity.tmuxSessionID)
-                        },
-                        requestCodex: requestCodex,
-                        codexRevision: codexStateRevision,
-                        applicationShortcuts: applicationShortcuts,
-                        prepareEditor: prepareSessionEditor,
-                        creationRecovery: sessionCreationRecovery
-                    )
-                    .frame(width: ControlCenterWidthPolicy.sessionsWidth)
-                    Divider()
+              if bodyPresentation.selectedTab == .layout {
+                LayoutSidebar(sessionsVisible: bodyPresentation.sessionsVisible) {
+                    if bodyPresentation.sessionsVisible {
+                        SessionLibraryView(
+                            projection: projection.sessions,
+                            connections: projection.connections,
+                            endpointStates: projection.codexEndpointStates,
+                            groups: projection.sessionGroups,
+                            agentSessions: projection.agentSessions,
+                            nativeLayoutView: nativeLayoutView,
+                            controlRevision: projection.controlRevision,
+                            dismiss: { emitPresentationAction(.toggleSessions) },
+                            emitIntent: emitIntent,
+                            navigateToSessionPane: navigateToSessionPane,
+                            submitOperation: { intent, completion in
+                                guard !workspacePreviewOnly else {
+                                    completion("Switch to this Workspace before assigning or editing Sessions.")
+                                    return
+                                }
+                                submitSSHTarget(intent, completion)
+                            },
+                            readSessionEditor: readSessionEditor,
+                            applicationShortcuts: applicationShortcuts,
+                            prepareEditor: prepareSessionEditor,
+                            creationRecovery: sessionCreationRecovery,
+                            readOnly: workspacePreviewOnly
+                        )
+                        .frame(width: bodyPresentation.mapWidth)
+                    } else {
+                        layoutRegion
+                    }
                 }
-                layoutRegion
+                .frame(width: bodyPresentation.preferredWidth)
+                .frame(maxHeight: .infinity)
               }
-              .modifier(ControlCenterPageVisibility(active: bodyPresentation.selectedTab == .layout, width: bodyPresentation.preferredWidth))
               SettingsPane(navigation: settingsNavigation, content: settingsContent)
+                .onAppear { settingsNavigation.observe(.init(projection)) }
+                .onChange(of: SettingsNavigation.AgentCatalog(projection)) { settingsNavigation.observe($0) }
                 .modifier(ControlCenterPageVisibility(active: bodyPresentation.selectedTab == .settings, width: bodyPresentation.preferredWidth))
-                    InboxView(
-                        overview: inboxOverview,
-                        openTerminalSession: { session in
-                            if let pane = liveTabs.flatMap(\.panes).first(where: { $0.executionTargetID == session.executionTarget && $0.tmuxSessionID == session.tmuxSessionID }) {
-                                emitWorkspaceOperation(.activatePane(paneID: pane.id))
-                            } else {
-                                emitWorkspaceOperation(.toggleSessionAssignment(identity: .init(executionTargetID: session.executionTarget, tmuxSessionID: session.tmuxSessionID)))
-                            }
-                        },
-                        requestCodex: requestCodex,
-                        codexRevision: codexStateRevision,
-                        openCodexSession: { codexSession = $0 },
-                        liveMessages: InboxAttentionMessage.current(from: liveTabs),
-                        historyMessages: InboxAttentionMessage.persisted(
-                            inboxMessages ?? []
-                        ),
-                        backendAvailability: backendAvailability,
-                        focusedMessageID: focusedInboxMessageID,
-                        openPane: { message in
-                            emitWorkspaceOperation(.activatePane(
-                                paneID: message.paneID
-                            ))
-                        },
-                        submitReply: { message, reply in
-                            guard let hostMessage = message.hostMessage else { return }
-                            submitInboxReply(hostMessage, reply)
-                        },
-                        editDraft: editInboxDraft,
-                        approveDraft: approveInboxDraft
-                    )
-                    .modifier(ControlCenterPageVisibility(active: bodyPresentation.selectedTab == .inbox, width: bodyPresentation.preferredWidth))
+              ColumbusView(shortcuts: applicationShortcuts, search: searchColumbus, explorer: openColumbusExplorer,
+                           showEditor: showColumbusEditor, explorerVisible: columbusExplorerVisible, hostRevision: columbusRevision, setExplorerVisible: setColumbusExplorerVisible,
+                           active: columbusVisible,
+                           actions: columbusActions)
+                    .modifier(ControlCenterPageVisibility(active: columbusVisible, width: bodyPresentation.preferredWidth))
+              if let messageID = bodyPresentation.focusedInboxMessageID {
+                  notificationDetail(messageID)
+                      .frame(width: bodyPresentation.preferredWidth)
+              }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
@@ -357,12 +379,15 @@ public struct ControlCenterView: View {
                 controlRevision: projection.controlRevision,
                 layoutVisible: bodyPresentation.layoutMapVisible,
                 inboxVisible: bodyPresentation.inboxVisible,
-                inboxUnreadCount: inboxUnreadCount,
                 applicationShortcuts: applicationShortcuts,
                 emitPresentationAction: emitPresentationAction,
                 emitWorkspaceOperation: emitWorkspaceOperation,
                 emitIntent: emitIntent,
                 openSettings: settingsNavigation.show,
+                openWorkspacePreferences: {
+                    settingsNavigation.open(.init(page: "workspace"))
+                    emitPresentationAction(.selectTab(.settings))
+                },
                 showLayout: settingsNavigation.showLayout,
                 settingsVisible: bodyPresentation.selectedTab == .settings
             )
@@ -404,15 +429,69 @@ public struct ControlCenterView: View {
         .accessibilityIdentifier("polar-station-control-center")
     }
 
-    private var inboxUnreadCount: Int {
-        let history = inboxMessages?.filter(\.unread).count ?? 0
-        let tabs = NativeWorkspaceLayoutProjection.tabs(
-            nativeView: nativeLayoutView,
-            sessions: projection.sessions.rows,
-            liveSessions: liveSessions
-        )
-        let live = InboxAttentionMessage.current(from: tabs).filter(\.unread).count
-        return history + live
+    private func notificationDetail(_ messageID: String) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button("Back to Columbus") { emitPresentationAction(.selectTab(.inbox)) }
+                .padding(10)
+            Divider()
+            if let message = inboxMessages?.first(where: { $0.id.rawValue == messageID }) {
+                InboxView(
+                    liveMessages: [],
+                    historyMessages: InboxAttentionMessage.persisted([message]),
+                    backendAvailability: backendAvailability,
+                    focusedMessageID: messageID,
+                    openPane: { navigateToSessionPane($0.paneID) },
+                    submitReply: { _, text in submitInboxReply(message, text) },
+                    editDraft: editInboxDraft,
+                    approveDraft: approveInboxDraft
+                )
+                .id(messageID)
+            } else if inboxLoading {
+                ProgressView("Loading message…").padding()
+            } else {
+                Text(inboxError ?? "This notification is no longer in recent messages.")
+                    .foregroundStyle(.secondary)
+                    .padding()
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// Keep native control identity across Layout switches. SwiftUI builds only the
+/// selected page and the other host is outside the window and responder chain.
+private struct LayoutSidebar<Content: View>: NSViewRepresentable {
+    let sessionsVisible: Bool
+    @ViewBuilder let content: Content
+
+    final class Container: NSView {
+        private var map: NSHostingView<AnyView>?
+        private var sessions: NSHostingView<AnyView>?
+
+        func show(_ page: AnyView, sessionsVisible: Bool) {
+            let host: NSHostingView<AnyView>
+            if let existing = sessionsVisible ? sessions : map {
+                host = existing
+                host.rootView = page
+            } else {
+                host = NSHostingView(rootView: page)
+                host.sizingOptions = []
+                host.autoresizingMask = [.width, .height]
+                if sessionsVisible { sessions = host } else { map = host }
+            }
+            guard host.superview !== self else { return }
+            (sessionsVisible ? map : sessions)?.removeFromSuperview()
+            host.frame = bounds
+            addSubview(host)
+        }
+    }
+
+    func makeNSView(context: Context) -> Container { Container() }
+
+    func updateNSView(_ view: Container, context: Context) {
+        let page = content.stationTheme()
+            .environment(\.stationToolSetupPorts, context.environment.stationToolSetupPorts)
+        view.show(AnyView(page), sessionsVisible: sessionsVisible)
     }
 }
 

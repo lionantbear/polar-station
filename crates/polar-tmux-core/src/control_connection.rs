@@ -16,7 +16,7 @@ impl TmuxControlEpoch {
 }
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::Child,
     sync::{broadcast, mpsc, oneshot, watch},
 };
@@ -44,8 +44,16 @@ pub struct ControlReply {
     pub failed: bool,
 }
 
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum Access {
+    Commands,
+    LocalObserver,
+    RemoteViewport,
+}
+
 #[derive(Debug)]
 struct Connection {
+    access: Access,
     commands: mpsc::Sender<Request>,
     events: broadcast::Sender<TmuxControlEvent>,
     stop: watch::Sender<bool>,
@@ -71,9 +79,45 @@ impl TmuxControlConnection {
     }
 
     fn start(mut child: Child, bootstrap_target: bool) -> TmuxResult<Self> {
-        tracing::info!(target: "polar_station_operation", component="Tmux", event="control_connection_opened");
         let input = child.stdin.take().ok_or_else(closed)?;
         let output = child.stdout.take().ok_or_else(closed)?;
+        Ok(Self::start_io(async move {
+            let close = async move {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            };
+            Ok((input, output, close))
+        }, if bootstrap_target { Access::LocalObserver } else { Access::Commands }))
+    }
+
+    /// Open the remote channel after observers have subscribed and requested
+    /// readiness. Cancelling a monitor also cancels a pending channel open.
+    pub fn from_bootstrapped_stream<S, C>(
+        connect: impl std::future::Future<Output = std::io::Result<(S, C)>> + Send + 'static,
+    ) -> Self
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        C: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self::start_io(async move {
+            let (io, close) = connect.await.map_err(|error| TmuxError::ssh_master_unavailable(error.to_string()))?;
+            let (output, input) = tokio::io::split(io);
+            Ok((input, output, close))
+        }, Access::RemoteViewport)
+    }
+
+    fn start_io<W, R, C>(
+        open: impl std::future::Future<Output = TmuxResult<(W, R, C)>> + Send + 'static,
+        access: Access,
+    ) -> Self
+    where
+        W: AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send + 'static,
+        C: std::future::Future<Output = ()> + Send + 'static,
+    {
+        tracing::info!(target: "polar_station_operation", component="Tmux", event="control_connection_opened");
+        let defer_open = access == Access::RemoteViewport;
+        let bootstrap_target = access != Access::Commands;
         let (commands, requests) = mpsc::channel(COMMAND_CAPACITY);
         let (events, _) = broadcast::channel(256);
         let (stop, stopped) = watch::channel(false);
@@ -84,41 +128,40 @@ impl TmuxControlConnection {
         let start = bootstrap_start.clone();
         tokio::spawn(async move {
             let mut stopped = stopped;
-            // Install all session observers before draining initial subscriptions.
-            if bootstrap_target {
+            let opened = if defer_open {
                 tokio::select! {
-                    _ = start.notified() => {},
-                    _ = stopped.changed() => {
-                        let _ = child.start_kill();
-                        let _ = child.wait().await;
-                        let _ = finished_tx.send(true);
-                        return;
-                    },
+                    result = async { start.notified().await; open.await } => result,
+                    _ = stopped.changed() => Err(closed()),
                 }
+            } else {
+                open.await
+            };
+            if let Ok((input, output, close)) = opened {
+                let ready_to_run = if bootstrap_target && !defer_open {
+                    tokio::select! {
+                        _ = start.notified() => true,
+                        _ = stopped.changed() => false,
+                    }
+                } else {
+                    true
+                };
+                if ready_to_run {
+                    let _ = run(input, output, requests, &published, stopped, bootstrap_target, ready_tx).await;
+                }
+                close.await;
             }
-            let _ = run(
-                input,
-                output,
-                requests,
-                &published,
-                stopped,
-                bootstrap_target,
-                ready_tx,
-            )
-            .await;
-            let _ = child.start_kill();
-            let _ = child.wait().await;
             let _ = published.send(TmuxControlEvent::Exit);
             let _ = finished_tx.send(true);
         });
-        Ok(Self(Arc::new(Connection {
+        Self(Arc::new(Connection {
+            access,
             commands,
             events,
             stop,
             finished,
             ready,
             bootstrap_start,
-        })))
+        }))
     }
 
     pub async fn wait_ready(&self) -> TmuxResult<()> {
@@ -134,6 +177,14 @@ impl TmuxControlConnection {
 
     pub fn subscribe(&self) -> broadcast::Receiver<TmuxControlEvent> {
         self.0.events.subscribe()
+    }
+
+    pub(crate) fn can_run_commands(&self) -> bool {
+        self.0.access == Access::Commands
+    }
+
+    pub(crate) fn remote_viewport(&self) -> bool {
+        self.0.access == Access::RemoteViewport
     }
 
     pub fn close(&self) {
@@ -176,7 +227,28 @@ impl TmuxControlConnection {
         timeout: Duration,
         epoch: Option<TmuxControlEpoch>,
     ) -> TmuxResult<ControlReply> {
-        let command = commands
+        self.reject_raw_remote_operation()?;
+        self.command_text_guarded(Self::encode(commands), timeout, epoch).await
+    }
+
+    pub(crate) async fn viewport(
+        &self,
+        command: crate::terminal_attach::GuardedViewport,
+        timeout: Duration,
+    ) -> TmuxResult<ControlReply> {
+        let (args, epoch) = command.into_parts();
+        self.command_text_guarded(Self::encode(&[args]), timeout, Some(epoch)).await
+    }
+
+    fn reject_raw_remote_operation(&self) -> TmuxResult<()> {
+        if self.remote_viewport() {
+            return Err(TmuxError::invalid_input("SSH observer allows only guarded terminal geometry"));
+        }
+        Ok(())
+    }
+
+    fn encode(commands: &[Vec<String>]) -> String {
+        commands
             .iter()
             .map(|args| {
                 // -N is CLI connection policy, not an in-server command.
@@ -191,8 +263,7 @@ impl TmuxControlConnection {
                     .join(" ")
             })
             .collect::<Vec<_>>()
-            .join(" ; ");
-        self.command_text_guarded(command, timeout, epoch).await
+            .join(" ; ")
     }
 
     /// Already encoded native tmux syntax, used for the existing subscriptions.
@@ -201,6 +272,7 @@ impl TmuxControlConnection {
         command: String,
         timeout: Duration,
     ) -> TmuxResult<ControlReply> {
+        self.reject_raw_remote_operation()?;
         self.command_text_guarded(command, timeout, None).await
     }
 
@@ -259,8 +331,8 @@ struct Pending {
 }
 
 async fn run(
-    mut input: tokio::process::ChildStdin,
-    output: tokio::process::ChildStdout,
+    mut input: impl AsyncWrite + Unpin,
+    output: impl AsyncRead + Unpin,
     mut requests: mpsc::Receiver<Request>,
     events: &broadcast::Sender<TmuxControlEvent>,
     mut stopped: watch::Receiver<bool>,
@@ -336,6 +408,11 @@ async fn run(
                     }
                     if let Some(active) = &mut pending {
                         active.failed |= failed;
+                        if failed && active.output.lines().any(|line| line == "client is read-only") {
+                            let active = pending.take().unwrap();
+                            let _ = active.request.reply.send(Ok(ControlReply { output: active.output, failed: true }));
+                            return Ok(());
+                        }
                         if active.marker_seen {
                             let active = pending.take().unwrap();
                             tracing::info!(target: "polar_station_operation", parent: &active.request.trace, component="Tmux", event="control_command_replied");
@@ -370,7 +447,7 @@ async fn run(
 }
 
 async fn read_line_bounded(
-    reader: &mut BufReader<tokio::process::ChildStdout>,
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
     buffer: &mut Vec<u8>,
 ) -> std::io::Result<usize> {
     loop {

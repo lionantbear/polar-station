@@ -1,9 +1,7 @@
 //! Native control observations only; Rust Settings owns edit protection and CAS.
 const std = @import("std");
-const c = @cImport({
-    @cInclude("polar_station_desktop_client.h");
-});
-pub const Section = enum { appearance, attention, monitoring, session_summary, voice, voice_retention, imessage };
+const c = @import("polar_station_c");
+pub const Section = enum { appearance, attention, monitoring, session_summary, voice, voice_retention, voice_terms, voice_context, imessage, tmux_status_bar };
 pub const Lease = struct {
     allocator: std.mem.Allocator,
     handle: ?*c.SettingsEditHandle,
@@ -19,6 +17,7 @@ pub const Lease = struct {
     pub fn observe(self: *Lease, revision: u64) void {
         self.send(.{ .type = "observe", .revision = revision });
     }
+    pub fn discard(self: *Lease, section: Section) void { self.send(.{ .type="discard", .section=section }); }
     pub fn edit(self: *Lease, section: Section) void {
         self.send(.{ .type = "edit", .section = section });
     }

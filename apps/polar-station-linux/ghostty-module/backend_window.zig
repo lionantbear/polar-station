@@ -3,9 +3,7 @@
 const std = @import("std");
 const gtk = @import("gtk");
 const adw = @import("adw");
-const c = @cImport({
-    @cInclude("polar_station_desktop_client.h");
-});
+const c = @import("polar_station_c");
 const transfer = @import("workspace_transfer_window.zig");
 const Value = std.json.Value;
 const field = transfer.field;
@@ -26,6 +24,7 @@ pub const Page = struct {
     target: ?[]u8 = null,
     message: ?[]u8 = null,
     catalog: ?std.json.Parsed(Value) = null,
+    protection: ?std.json.Parsed(Value) = null,
     prepared: ?std.json.Parsed(Value) = null,
     preview: ?std.json.Parsed(Value) = null,
     pending_host: ?[]u8 = null,
@@ -43,11 +42,11 @@ pub const Page = struct {
     pub fn deinit(self: *Page) void {
         if (self.window) |w| w.destroy();
         inline for (.{ "current", "previous", "target", "message", "pending_host", "pending_backend" }) |key| if (@field(self, key)) |v| self.allocator.free(v);
-        inline for (.{ "catalog", "prepared", "preview", "polar_instances" }) |key| if (@field(self, key)) |v| v.deinit();
+        inline for (.{ "catalog", "protection", "prepared", "preview", "polar_instances" }) |key| if (@field(self, key)) |v| v.deinit();
         self.allocator.destroy(self);
     }
     fn text(self: *Page, box: *gtk.Box, value: []const u8) void {
-        const z = self.allocator.dupeZ(u8, value) catch return;
+        const z = self.allocator.dupeSentinel(u8, value, 0) catch return;
         defer self.allocator.free(z);
         const l = gtk.Label.new(z);
         l.setXalign(0);
@@ -102,7 +101,7 @@ pub const Page = struct {
             self.window = w;
         }
         if (self.target == null) {
-            const z = self.allocator.dupeZ(u8, path) catch return;
+            const z = self.allocator.dupeSentinel(u8, path, 0) catch return;
             defer self.allocator.free(z);
             self.entry.?.as(gtk.Editable).setText(z);
         }
@@ -121,7 +120,7 @@ pub const Page = struct {
             self.problem("No previous backend in this application session.");
             return;
         };
-        const z = self.allocator.dupeZ(u8, path) catch return;
+        const z = self.allocator.dupeSentinel(u8, path, 0) catch return;
         defer self.allocator.free(z);
         self.entry.?.as(gtk.Editable).setText(z);
         inspectClicked(undefined, self);
@@ -140,7 +139,10 @@ pub const Page = struct {
     fn switchClicked(_: *gtk.Button, self: *Page) callconv(.c) void {
         if (self.busy or self.preview == null) return;
         const catalog = self.catalog orelse return;
-        const bytes = std.json.Stringify.valueAlloc(self.allocator, catalog.value, .{}) catch return;
+        const bytes = if (self.protection) |plan|
+            std.json.Stringify.valueAlloc(self.allocator, .{ .base_revision = field(catalog.value, "catalog_revision"), .edit = plan.value }, .{}) catch return
+        else
+            std.json.Stringify.valueAlloc(self.allocator, .{ .base_revision = field(catalog.value, "catalog_revision"), .edit = .{ .intent = "verify" } }, .{}) catch return;
         defer self.allocator.free(bytes);
         self.busy = true;
         self.setMessage("Saving Workspaces before switching…");
@@ -165,6 +167,8 @@ pub const Page = struct {
         };
         if (self.catalog) |v| v.deinit();
         self.catalog = parsed;
+        if (self.protection) |v| v.deinit();
+        self.protection = null;
         const prepared = self.local(.{ .action = "prepare_catalog", .catalog = parsed.value }) orelse return;
         if (self.prepared) |v| v.deinit();
         self.prepared = prepared;
@@ -178,7 +182,7 @@ pub const Page = struct {
     }
     fn host(self: *Page, request: anytype) void {
         if (self.pending_host != null) return;
-        const id = std.fmt.allocPrint(self.allocator, "backend-host-{x}", .{std.crypto.random.int(u64)}) catch return;
+        const id = std.fmt.allocPrint(self.allocator, "backend-host-{x}", .{@import("station_random.zig").int(u64)}) catch return;
         self.pending_host = id;
         const bytes = std.json.Stringify.valueAlloc(self.allocator, .{ .type = "application_request", .request = .{ .protocol_version = @as(u32, 1), .api = "control_center_v1", .request_id = id, .frontend_session_id = "backend-selection", .expected_control_revision = @as(?u64, null), .command = .{ .type = "host_transfer", .request = request } } }, .{}) catch return;
         defer self.allocator.free(bytes);
@@ -193,13 +197,13 @@ pub const Page = struct {
     }
     fn sendBackend(self: *Page, command: anytype) void {
         if (self.pending_backend != null) return;
-        const id = std.fmt.allocPrint(self.allocator, "backend-{x}", .{std.crypto.random.int(u64)}) catch return;
+        const id = std.fmt.allocPrint(self.allocator, "backend-{x}", .{@import("station_random.zig").int(u64)}) catch return;
         self.pending_backend = id;
         const raw = std.json.Stringify.valueAlloc(self.allocator, command, .{}) catch return;
         defer self.allocator.free(raw);
         var parsed = std.json.parseFromSlice(Value, self.allocator, raw, .{}) catch return;
         defer parsed.deinit();
-        parsed.value.object.put("request_id", .{ .string = id }) catch return;
+        parsed.value.object.put(parsed.arena.allocator(), "request_id", .{ .string = id }) catch return;
         const bytes = std.json.Stringify.valueAlloc(self.allocator, parsed.value, .{}) catch return;
         defer self.allocator.free(bytes);
         self.dispatch(self.context, "backend", bytes);
@@ -250,14 +254,19 @@ pub const Page = struct {
         const value = field(result, "result");
         const catalog = self.catalog orelse return true;
         if (std.mem.eql(u8, string(value, "type"), "content_exported")) {
+            const inputs = std.json.Stringify.valueAlloc(self.allocator, .{ .intent = "protect_catalog", .bundle = field(value,"bundle"), .sources = field(value,"sources") }, .{}) catch return true;
+            defer self.allocator.free(inputs);
+            self.protection = std.json.parseFromSlice(Value,self.allocator,inputs,.{ .allocate = .alloc_always }) catch return true;
             const protected = self.local(.{ .action = "protect_catalog", .catalog = catalog.value, .bundle = field(value, "bundle"), .sources = field(value, "sources") }) orelse return true;
             self.catalog.?.deinit();
             self.catalog = protected;
             self.inspect();
         } else if (std.mem.eql(u8, string(value, "type"), "resolved")) {
-            const resolved = self.local(.{ .action = "resolve_catalog", .catalog = catalog.value, .associations = field(value, "associations"), .polar_instances = if (self.polar_instances) |v| v.value else Value{ .array = std.array_list.Managed(Value).init(self.allocator) } }) orelse return true;
-            defer resolved.deinit();
-            const encoded = std.json.Stringify.valueAlloc(self.allocator, resolved.value, .{}) catch return true;
+            const encoded = std.json.Stringify.valueAlloc(self.allocator, .{
+                .base_revision = field(catalog.value, "catalog_revision"),
+                .edit = .{ .intent = "resolve_catalog", .associations = field(value, "associations"),
+                    .polar_instances = if (self.polar_instances) |v| v.value else Value{ .array = std.array_list.Managed(Value).init(self.allocator) } },
+            }, .{}) catch return true;
             defer self.allocator.free(encoded);
             self.resolving = true;
             self.dispatch(self.context, "save_resolved", encoded);
@@ -330,9 +339,9 @@ pub const Page = struct {
         var input = std.json.parseFromSlice(Value, self.allocator, bytes, .{}) catch return;
         defer input.deinit();
         inline for (.{ "workspace_count", "pane_count" }) |key| if (field(input.value, key) == .null) {
-            input.value.object.put(key, .{ .integer = 0 }) catch return;
+            input.value.object.put(input.arena.allocator(), key, .{ .integer = 0 }) catch return;
         };
-        if (field(input.value, "references") == .null) input.value.object.put("references", .{ .array = std.array_list.Managed(Value).init(self.allocator) }) catch return;
+        if (field(input.value, "references") == .null) input.value.object.put(input.arena.allocator(), "references", .{ .array = std.array_list.Managed(Value).init(self.allocator) }) catch return;
         const request = std.json.Stringify.valueAlloc(self.allocator, input.value, .{}) catch return;
         defer self.allocator.free(request);
         const raw = c.polar_station_backend_view(request.ptr, request.len) orelse return;
@@ -355,7 +364,7 @@ pub const Page = struct {
                 body.append(line.as(gtk.Widget));
             };
         }
-        const message = self.allocator.dupeZ(u8, string(view.value, "message")) catch return;
+        const message = self.allocator.dupeSentinel(u8, string(view.value, "message"), 0) catch return;
         defer self.allocator.free(message);
         self.status.?.setText(message);
         const enabled = field(view.value, "can_switch");

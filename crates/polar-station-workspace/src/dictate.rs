@@ -2,7 +2,7 @@
 pub mod application;
 mod history;
 mod inspection;
-mod preview;
+pub(crate) mod preview;
 mod completion;
 pub use preview::PreviewAction;
 use serde::{Deserialize, Serialize};
@@ -25,7 +25,7 @@ pub enum ShortcutStatus {
     FnSetupRequired,
 }
 impl ShortcutStatus {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Unavailable => "Dictate shortcut is not registered",
             Self::Ready => "Dictate shortcut ready",
@@ -45,6 +45,7 @@ pub enum TargetKind {
     Editor,
     IdeaNode,
     DefaultEditor,
+    SetupTrial,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
@@ -115,6 +116,14 @@ impl Phase {
                 | Self::Submitting
         )
     }
+
+    fn capturing(self) -> bool {
+        matches!(self, Self::Starting | Self::Recording)
+    }
+}
+
+fn realtime_recording(entry: &Entry) -> bool {
+    entry.host_recording && entry.transcription_mode == Some(polar_dictate::TranscriptionMode::Realtime)
 }
 
 #[derive(Debug, Serialize)]
@@ -126,10 +135,12 @@ pub struct Presentation<'a> {
     pub cancel_id: Option<&'a str>,
     pub use_original_id: Option<&'a str>,
     pub use_available_id: Option<&'a str>,
+    pub shortcut_use_available: bool,
     pub status: std::borrow::Cow<'a, str>,
     pub saved_samples: u64,
     pub setup_required: bool,
     pub shortcut_status: &'static str,
+    pub shortcut_binding: &'a str,
     pub shortcut_hint: String,
     pub history_title: &'static str,
     pub review_label: &'static str,
@@ -154,6 +165,8 @@ pub struct Entry {
     pub reference: String,
     #[serde(default)]
     pub transcription_mode: Option<polar_dictate::TranscriptionMode>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub editing_profile: Option<(String,u64)>,
     #[serde(default)]
     pub output_mode: Option<polar_dictate::DictateOutputMode>,
     #[serde(default)]
@@ -187,6 +200,7 @@ impl Entry {
             .as_ref()
             .filter(|_| self.refined)
             .map(|text| polar_transcreation::learning::Refinement {
+                editor:self.editing_profile.clone(),
                 original: self.raw.clone(),
                 refined: text.clone(),
                 english: self.output_mode == Some(polar_dictate::DictateOutputMode::Transcreate),
@@ -376,10 +390,13 @@ pub enum Effect {
         operation_id: String,
     },
     Capture {
+        #[serde(default)]
+        microphone: String,
         project: Option<String>,
         reference: String,
         operation_id: String,
         maximum_ms: u32,
+        is_test: bool,
         context: Option<String>,
     },
     Transcribe {
@@ -428,6 +445,7 @@ pub struct Engine {
     selected_panel: Option<String>,
     preview_actions:std::collections::BTreeMap<String,completion::CompletionIntent>,
     panel_interaction:std::collections::BTreeSet<String>,
+    waiting_to_insert: std::collections::BTreeMap<String, Effect>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -466,14 +484,14 @@ impl Engine {
             .collect()
     }
     pub fn presentation(&self) -> Presentation<'_> {
-        let active = self.entries.iter().find(|e| e.phase.active());
-        let recording =
-            active.is_some_and(|e| matches!(e.phase, Phase::Starting | Phase::Recording));
+        let active = self.active_entry();
+        let recording = active.is_some_and(|e| e.phase.capturing());
+        let blocked = self.capture_blocked();
         let latest = active.or_else(|| self.entries.last());
         Presentation {
             action: if recording {
                 "stop"
-            } else if active.is_some() {
+            } else if blocked {
                 "wait"
             } else {
                 "start"
@@ -483,7 +501,7 @@ impl Engine {
             } else {
                 "Start Dictate"
             },
-            enabled: recording || active.is_none(),
+            enabled: recording || !blocked,
             operation_id: active.map(|e| e.operation_id.as_str()),
             cancel_id: active
                 .filter(|e| !matches!(e.phase,Phase::Delivering|Phase::Submitting))
@@ -510,6 +528,8 @@ impl Engine {
             use_available_id: active
                 .filter(|e| matches!(e.phase, Phase::Transcribing | Phase::Rewriting))
                 .map(|e| e.operation_id.as_str()),
+            shortcut_use_available: blocked && !recording && active
+                .is_some_and(|e| matches!(e.phase, Phase::Transcribing | Phase::Rewriting)),
             status: if let Some(entry) = latest {
                 if entry.phase == Phase::Recording {
                     format!(
@@ -527,7 +547,8 @@ impl Engine {
             },
             saved_samples: latest.map_or(0, |entry| entry.saved_samples),
             shortcut_status: self.shortcut_status.label(),
-            shortcut_hint: if active.is_some_and(|e| matches!(e.phase, Phase::Transcribing | Phase::Rewriting)) {
+            shortcut_binding: &self.shortcut_trigger,
+            shortcut_hint: if blocked && active.is_some_and(|e| matches!(e.phase, Phase::Transcribing | Phase::Rewriting)) {
                 "Press the Dictate shortcut to stop processing and insert available text".into()
             } else if self.shortcut_trigger.is_empty() {
                 "Configure Dictate shortcut in Voice settings".into()
@@ -542,6 +563,39 @@ impl Engine {
             cancel_label: "Cancel",
         }
     }
+    fn active_entry(&self) -> Option<&Entry> {
+        self.entries.iter().find(|entry| entry.phase.capturing())
+            .or_else(|| self.entries.iter().rev().find(|entry| entry.phase.active()))
+    }
+
+    fn capture_blocked(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            entry.phase.active() && (entry.phase.capturing() || !realtime_recording(entry))
+        })
+    }
+
+    fn order_insertions(&mut self, mut effects: Vec<Effect>) -> Vec<Effect> {
+        effects.retain(|effect| {
+            if let Effect::InsertCurrent { operation_id, .. } = effect {
+                if self.entries.iter().any(|entry| entry.operation_id == *operation_id && realtime_recording(entry)) {
+                    self.waiting_to_insert.insert(operation_id.clone(), effect.clone());
+                    return false;
+                }
+            }
+            true
+        });
+        self.waiting_to_insert.retain(|id, _| {
+            self.entries.iter().any(|entry| entry.operation_id == *id && entry.phase == Phase::Delivering)
+        });
+        // Current-focus insertions resolve their target at delivery. Admit them
+        // in capture order, one receipt at a time, so their focus can coincide.
+        if let Some(entry) = self.entries.iter().find(|entry| realtime_recording(entry) && entry.phase.active()) {
+            if let Some(next) = self.waiting_to_insert.remove(&entry.operation_id) {
+                effects.push(next);
+            }
+        }
+        effects
+    }
     pub fn set_recording_mode(&mut self, id: &str, mode: polar_dictate::TranscriptionMode) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.operation_id == id) {
             entry.transcription_mode = Some(mode);
@@ -552,22 +606,24 @@ impl Engine {
             .selected_panel
             .as_ref()
             .and_then(|id| self.entries.iter().find(|entry| &entry.operation_id == id))
-            .or_else(|| self.entries.iter().find(|e| e.phase.active()))
+            .or_else(|| self.active_entry())
             .or_else(|| self.entries.last())
         else {
             return serde_json::Value::Null;
         };
-        let timeout = entry.error.as_deref()
+        let failure = entry.error.as_deref()
             .filter(|_| entry.phase == Phase::Failed)
-            .and_then(preview::timeout_copy);
-        let can_retry = entry.phase == Phase::Failed && entry.host_recording && entry.saved_samples > 0;
+            .and_then(preview::failure_copy);
+        let stuck = entry.error.as_deref() == Some("voice.input_signal_stuck");
+        let can_retry = !stuck && entry.phase == Phase::Failed && entry.host_recording && entry.saved_samples > 0;
         if self.hidden_panel.as_deref() == Some(&entry.operation_id)
             || matches!(entry.phase, Phase::Cancelled | Phase::Copied | Phase::Delivering | Phase::Delivered)
-            || (entry.phase == Phase::Failed && timeout.is_none() && entry.saved_samples == 0 && entry.text.is_empty())
+            || (entry.phase == Phase::Failed && failure.is_none() && entry.saved_samples == 0 && entry.text.is_empty())
         {
             return serde_json::Value::Null;
         }
         let active = entry.phase.active();
+        let setup_trial = entry.target.as_ref().is_some_and(|target| target.kind == TargetKind::SetupTrial);
         let mode = match entry.transcription_mode {
             Some(polar_dictate::TranscriptionMode::Realtime) => "Realtime",
             Some(polar_dictate::TranscriptionMode::Segmented) => "Dictate",
@@ -586,8 +642,8 @@ impl Engine {
         } else {
             heading
         };
-        let heading = timeout.map_or(heading, |(title, _)| title.into());
-        let failure_notice = timeout.map(|(_, detail)| {
+        let heading = failure.map_or(heading, |(title, _)| title.into());
+        let failure_notice = failure.map(|(_, detail)| {
             if can_retry { format!("{detail}\nYour recording is saved.") } else { detail.into() }
         });
         let status = if entry.phase == Phase::Recording {
@@ -601,14 +657,16 @@ impl Engine {
             "heading":heading,"failure_notice":failure_notice,"output_mode":entry.output_mode,"transcription_mode":entry.transcription_mode,"reference":entry.reference,"copy_text":entry.delivery_text(),
             "operation_id":entry.operation_id,"phase":entry.phase,"text":entry.text,
             "status":status,
-            "can_stop":false,
+            "setup_trial":setup_trial,
+            "can_stop":setup_trial && entry.phase == Phase::Recording,
             "can_cancel":active && !matches!(entry.phase,Phase::Delivering|Phase::Submitting),
             "can_copy":!entry.text.is_empty(),
             "can_edit":!active && entry.phase != Phase::Delivered && !entry.raw.is_empty(),
             "can_insert":!active && !matches!(entry.phase,Phase::Delivered|Phase::Unknown|Phase::Failed) && !entry.inserted && valid_text(&entry.text),
+            "can_listen":entry.phase == Phase::Failed && entry.host_recording && entry.saved_samples > 0, "listen_label":"Listen",
             "can_retry":can_retry,
             "can_available":matches!(entry.phase,Phase::Transcribing|Phase::Rewriting),
-            "actions":preview::actions(entry,self.preview_actions.get(&entry.operation_id).map(|c|c.refine_mode),self.completion_available(entry)),
+            "actions":if setup_trial {serde_json::json!([])} else {preview::actions(entry,self.preview_actions.get(&entry.operation_id).map(|c|c.refine_mode),self.completion_available(entry))},
             "can_history":entry.phase==Phase::Failed && entry.saved_samples>0,"history_label":"History",
             "hide_after_ms":if preview::dismissible(entry) && !self.panel_interaction.contains(&entry.operation_id) {5000}else{0},"can_view_inputs":true,"inputs_label":"View inputs",
             "title":"Dictate","stop_label":"Stop","cancel_label":"Cancel",
@@ -632,7 +690,7 @@ impl Engine {
             .collect();
         self.entries.retain(|entry| entry.operation_id != id);
         self.preview_actions.remove(id);self.panel_interaction.remove(id);
-        effects
+        self.order_insertions(effects)
     }
     /// Project an authoritative saved recording without running any effect.
     /// The next explicit Focus reuses the normal rewrite/delivery path.
@@ -678,6 +736,7 @@ impl Engine {
             output_mode: Some(recording.output_mode()),
             reference: recording.reference.clone(),
             transcription_mode: Some(recording.transcription_mode),
+            editing_profile:recording.editing_profile(),
             created_at_ms: Some(recording.created_at_ms),
             host_recording: true,
             edited: was_edited,
@@ -720,6 +779,7 @@ impl Engine {
                 output_mode: Some(record.output_mode()),
                 reference: record.reference.clone(),
                 transcription_mode: Some(record.transcription_mode),
+            editing_profile:record.editing_profile(),
                 created_at_ms: Some(record.created_at_ms),
                 operation_id: record.id.clone(),
                 phase: Phase::Review,
@@ -755,6 +815,7 @@ impl Engine {
                     created_at_ms: record.created_at_ms,
                     reference: String::new(),
                     transcription_mode: None,
+                    editing_profile:None,
                     output_mode: Some(if record.mode == polar_transcreation::RefineMode::English {
                         polar_dictate::DictateOutputMode::Transcreate
                     } else {
@@ -800,6 +861,7 @@ impl Engine {
             output_mode: None,
             reference: record.reference.clone(),
             transcription_mode: Some(record.transcription_mode),
+            editing_profile:record.editing_profile(),
             operation_id: record.id.clone(),
             phase: Phase::Failed,
             target: None,
@@ -819,6 +881,11 @@ impl Engine {
         Ok(())
     }
     pub fn dispatch(&mut self, input: Input) -> Result<Vec<Effect>, String> {
+        let effects = self.dispatch_inner(input)?;
+        Ok(self.order_insertions(effects))
+    }
+
+    fn dispatch_inner(&mut self, input: Input) -> Result<Vec<Effect>, String> {
         let mut effects = Vec::new();
         match input {
             Input::UseAvailable { operation_id } => {
@@ -970,6 +1037,7 @@ impl Engine {
                 if let Some(entry) = self.entries.iter_mut().find(|e| {
                     e.operation_id == operation_id
                         && e.phase == Phase::Failed
+                        && e.error.as_deref() != Some("voice.input_signal_stuck")
                         && e.saved_samples > 0
                         && e.host_recording
                 }) {
@@ -1116,6 +1184,7 @@ impl Engine {
                     output_mode: Some(polar_dictate::DictateOutputMode::Refine),
                     reference: String::new(),
                     transcription_mode: None,
+                    editing_profile:None,
                     created_at_ms: None,
                     operation_id,
                     target: Some(target),
@@ -1149,7 +1218,7 @@ impl Engine {
                 if conversation_context.as_ref().is_some_and(|s| s.len()>8192 || s.contains('\0')) {
                     return Err("Invalid conversation reference".into());
                 }
-                effects = self.dispatch(Input::Start {
+                effects = self.dispatch_inner(Input::Start {
                     reference,
                     operation_id,
                     targets,
@@ -1185,16 +1254,7 @@ impl Engine {
                 if targets.len() > 16 {
                     return Err("Too many Dictate targets".into());
                 }
-                if self.entries.iter().any(|e| {
-                    matches!(
-                        e.phase,
-                        Phase::Starting
-                            | Phase::Recording
-                            | Phase::Transcribing
-                            | Phase::Rewriting
-                            | Phase::Delivering
-                    )
-                }) {
+                if self.capture_blocked() {
                     return Err("Dictate is already active".into());
                 }
                 let protected_focus = targets
@@ -1207,7 +1267,7 @@ impl Engine {
                         .into_iter()
                         .filter(Target::usable)
                         .min_by_key(|t| match t.kind {
-                            TargetKind::Editor => 0,
+                            TargetKind::Editor | TargetKind::SetupTrial => 0,
                             TargetKind::IdeaNode => 1,
                             TargetKind::DefaultEditor => 2,
                         })
@@ -1217,10 +1277,12 @@ impl Engine {
                 }
                 self.selected_panel = None;
                 effects.push(Effect::Capture {
+                    microphone: String::new(),
                     project: None,
                     reference: reference.clone(),
                     operation_id: operation_id.clone(),
                     maximum_ms: MAX_RECORDING_MS,
+                    is_test: target.as_ref().is_some_and(|target| target.kind == TargetKind::SetupTrial),
                     context: target.as_ref().map(|t| t.context.clone()),
                 });
                 self.entries.push(Entry {
@@ -1228,6 +1290,7 @@ impl Engine {
                     output_mode: None,
                     reference,
                     transcription_mode: None,
+                    editing_profile:None,
                     created_at_ms: None,
                     host_recording: true,
                     edited: false,
@@ -1391,6 +1454,14 @@ impl Engine {
                         }
                     }
                     Input::Delivery { outcome, .. } if entry.phase == Phase::Delivering => {
+                        if matches!(outcome, DeliveryOutcome::Applied)
+                            && entry.target.as_ref().is_some_and(|target| target.kind == TargetKind::SetupTrial)
+                        {
+                            self.entries.retain(|entry| entry.operation_id != *id);
+                            self.preview_actions.remove(id);
+                            self.panel_interaction.remove(id);
+                            return Ok(effects);
+                        }
                         entry.phase = match outcome {
                             DeliveryOutcome::NoTarget => {
                                 entry.target = None;
@@ -1494,6 +1565,10 @@ impl Engine {
                 target.context.clear();
             }
             entry.phase = match entry.phase {
+                Phase::Pending => {
+                    entry.target = None;
+                    Phase::Review
+                }
                 Phase::Delivering | Phase::Submitting => Phase::Unknown,
                 Phase::Copying => {
                     if valid_text(&entry.raw) {

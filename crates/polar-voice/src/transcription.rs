@@ -66,7 +66,8 @@ impl PcmOpusEncoder {
     }
     pub fn append(&mut self, pcm: &[u8], finish: bool) -> Result<Vec<crate::VoiceOpusPacket>, crate::VoiceError> {
         if !pcm.len().is_multiple_of(2) { return Err(crate::VoiceError::InvalidAudio); }
-        self.pending.extend(pcm.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])));
+        let (samples, _) = pcm.as_chunks::<2>();
+        self.pending.extend(samples.iter().copied().map(i16::from_le_bytes));
         if finish && !self.pending.is_empty() {
             self.pending.resize(self.pending.len().div_ceil(320) * 320, 0);
         }
@@ -76,7 +77,7 @@ impl PcmOpusEncoder {
         }
         let count = self.pending.len() / 320 * 320;
         let mut packets = Vec::new();
-        for frame in self.pending[..count].chunks_exact(320) {
+        for frame in self.pending[..count].as_chunks::<320>().0 {
             let mut encoded = [0; crate::MAXIMUM_OPUS_PACKET_BYTES];
             let size = self.encoder.encode(frame, &mut encoded).map_err(|_| crate::VoiceError::InvalidAudio)?;
             packets.push(crate::VoiceOpusPacket::new(self.sequence, encoded[..size].to_vec()));

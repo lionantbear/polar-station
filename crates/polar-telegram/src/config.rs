@@ -1,16 +1,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TelegramClientProvider {
     BotApi,
-    Grammers,
-    Mock,
 }
 
 impl TelegramClientProvider {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::BotApi => "bot_api",
-            Self::Grammers => "grammers",
-            Self::Mock => "mock",
         }
     }
 }

@@ -127,35 +127,64 @@ public enum ConnectionRouteV1: String, Codable, Equatable, Sendable {
     case wan
 }
 
-public struct WorkspaceSSHTargetRouteProfileV1:
-    Codable, Equatable, Sendable
-{
-    public let lanAddress: String
-    public let lanPort: UInt16
-    public let wanHost: String
-    public let wanPort: UInt16
-    public let dohProviders: [String]
-
-    public init(
-        lanAddress: String,
-        lanPort: UInt16,
-        wanHost: String,
-        wanPort: UInt16,
-        dohProviders: [String]
-    ) {
-        self.lanAddress = lanAddress
-        self.lanPort = lanPort
-        self.wanHost = wanHost
-        self.wanPort = wanPort
-        self.dohProviders = dohProviders
+public struct SSHAddressV2: Codable, Equatable, Sendable {
+    public var host: String
+    public var port: UInt16
+    public var lanOnly: Bool
+    public var jumpHostID: String?
+    public init(host: String, port: UInt16, lanOnly: Bool, jumpHostID: String? = nil) {
+        self.host = host; self.port = port; self.lanOnly = lanOnly; self.jumpHostID = jumpHostID
     }
+    enum CodingKeys: String, CodingKey { case host, port, lanOnly = "lan_only", jumpHostID = "jump_host_id" }
+}
 
+public struct WorkspaceSSHTargetRouteProfileV1: Codable, Equatable, Sendable {
+    public enum Selection: String, Codable, Sendable {
+        case firstReady = "first_ready", preferRank = "prefer_rank"
+    }
+    public let addresses: [SSHAddressV2]
+    public let selection: Selection
+    public let dohProviders: [String]
+    public let managedHostKey: String?
+    public let legacy: Bool
+    public var lanAddress: String { legacy ? addresses[0].host : "" }
+    public var lanPort: UInt16 { legacy ? addresses[0].port : 22 }
+    public var wanHost: String { legacy ? addresses[1].host : "" }
+    public var wanPort: UInt16 { legacy ? addresses[1].port : 22 }
+
+    public init(lanAddress: String, lanPort: UInt16, wanHost: String, wanPort: UInt16, dohProviders: [String]) {
+        addresses = [.init(host: lanAddress, port: lanPort, lanOnly: true), .init(host: wanHost, port: wanPort, lanOnly: false)]
+        selection = .firstReady; legacy = true; self.dohProviders = dohProviders; managedHostKey = nil
+    }
+    public init(addresses: [SSHAddressV2], selection: Selection, dohProviders: [String], managedHostKey: String? = nil) {
+        self.addresses = addresses; self.selection = selection; self.dohProviders = dohProviders
+        self.managedHostKey = managedHostKey; legacy = false
+    }
     enum CodingKeys: String, CodingKey {
-        case lanAddress = "lan_address"
-        case lanPort = "lan_port"
-        case wanHost = "wan_host"
-        case wanPort = "wan_port"
-        case dohProviders = "doh_providers"
+        case addresses, selection, lanAddress = "lan_address", lanPort = "lan_port", wanHost = "wan_host", wanPort = "wan_port", dohProviders = "doh_providers", managedHostKey = "managed_host_key"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let dns = try c.decode([String].self, forKey: .dohProviders)
+        if c.contains(.addresses) {
+            try self.init(addresses: c.decode([SSHAddressV2].self, forKey: .addresses),
+                          selection: c.decodeIfPresent(Selection.self, forKey: .selection) ?? .firstReady, dohProviders: dns,
+                          managedHostKey: c.decodeIfPresent(String.self, forKey: .managedHostKey))
+        } else {
+            try self.init(lanAddress: c.decode(String.self, forKey: .lanAddress), lanPort: c.decode(UInt16.self, forKey: .lanPort),
+                          wanHost: c.decode(String.self, forKey: .wanHost), wanPort: c.decode(UInt16.self, forKey: .wanPort), dohProviders: dns)
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(dohProviders, forKey: .dohProviders)
+        if legacy {
+            try c.encode(lanAddress, forKey: .lanAddress); try c.encode(lanPort, forKey: .lanPort)
+            try c.encode(wanHost, forKey: .wanHost); try c.encode(wanPort, forKey: .wanPort)
+        } else {
+            try c.encode(addresses, forKey: .addresses); try c.encode(selection, forKey: .selection)
+            try c.encodeIfPresent(managedHostKey, forKey: .managedHostKey)
+        }
     }
 }
 
@@ -295,13 +324,16 @@ public struct SessionRowProjectionV1:
     /// Non-terminal agent identities are listed separately; these are only CLI planes.
     public enum SessionKind: String, Codable, Equatable, Sendable {
         case terminal
+        case command
         case codexPlane = "codex_plane"
         case claudePlane = "claude_plane"
     }
 
     public let identity: Identity
     public let sessionKind: SessionKind?
+    public let registration: SessionReplacementV1?
     public let originalAgentID: String?
+    public let canRestartCodex: Bool?
     public let displayName: String
     public let detailLabel: String?
     public let targetLabel: String
@@ -329,7 +361,9 @@ public struct SessionRowProjectionV1:
     public init(
         identity: Identity,
         sessionKind: SessionKind? = nil,
+        registration: SessionReplacementV1? = nil,
         originalAgentID: String? = nil,
+        canRestartCodex: Bool? = nil,
         displayName: String,
         detailLabel: String? = nil,
         targetLabel: String,
@@ -348,7 +382,9 @@ public struct SessionRowProjectionV1:
     ) {
         self.identity = identity
         self.sessionKind = sessionKind
+        self.registration = registration
         self.originalAgentID = originalAgentID
+        self.canRestartCodex = canRestartCodex
         self.displayName = displayName
         self.detailLabel = detailLabel
         self.targetLabel = targetLabel
@@ -369,7 +405,9 @@ public struct SessionRowProjectionV1:
     enum CodingKeys: String, CodingKey {
         case identity
         case sessionKind = "session_kind"
+        case registration
         case originalAgentID = "original_agent_id"
+        case canRestartCodex = "can_restart_codex"
         case displayName = "display_name"
         case detailLabel = "detail_label"
         case targetLabel = "target_label"
@@ -535,6 +573,7 @@ public enum SessionAttentionSourceV1: String, Codable, Equatable, Sendable {
     case paneTitle = "pane_title"
     case agentHook = "agent_hook"
     case aiClassification = "ai_classification"
+    case programStatus = "program_status"
 }
 
 public enum SessionAttentionConfidenceV1: String, Codable, Equatable, Sendable {
@@ -938,6 +977,7 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
     public enum Kind: String, Codable, Sendable {
         case lgpText = "lgp_text", ideaTree = "idea_tree"
         case localDiagnostics = "local_diagnostics", remoteHosts = "remote_hosts"
+        case settingsPane = "settings_pane", fileBrowser = "file_browser"
         case settingsText = "settings_text", toolSetup = "tool_setup", unavailable
     }
     public let kind: Kind
@@ -950,6 +990,12 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
     public private(set) var setupID = ""
     public private(set) var executionTargetID = ""
     public private(set) var reference: PortableContentV1? = nil
+    public struct FileBrowserLocation: Codable, Equatable, Sendable {
+        public let target_id: String
+        public let path: String
+        public init(targetID: String, path: String) { self.target_id = targetID; self.path = path }
+    }
+    public private(set) var location: FileBrowserLocation?
     public let settingsField: String
     public init(targetID: String, nodeID: String, owner: String, thread: String, actor: String) {
         self.settingsField = ""
@@ -974,6 +1020,12 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
         self.init(diagnosticsKind:.toolSetup)
         self.setupID=setupID;self.executionTargetID=executionTargetID
     }
+    public init(location: FileBrowserLocation?) {
+        self.init(diagnosticsKind: .fileBrowser)
+        self.location = location
+    }
+    public static let fileBrowser = StationPaneContentV1(location: nil)
+    public static let settingsPane = StationPaneContentV1(diagnosticsKind: .settingsPane)
     public static let localDiagnostics = StationPaneContentV1(diagnosticsKind: .localDiagnostics)
     public static let remoteHosts = StationPaneContentV1(diagnosticsKind: .remoteHosts)
     public var fingerprintComponents: [String] {
@@ -984,20 +1036,26 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
         case .ideaTree: identity = [viewID]
         case .settingsText: identity = [settingsField]
         case .lgpText: identity = [targetID, nodeID, owner, thread, actor]
-        case .localDiagnostics, .remoteHosts: identity = []
+        case .fileBrowser: identity = location.map { [$0.target_id, $0.path] } ?? []
+        case .localDiagnostics, .remoteHosts, .settingsPane: identity = []
         }
         return ["polar-station-pane-content-v1", kind.rawValue] + identity
     }
     public var isValid: Bool {
         if kind == .unavailable { return reference != nil }
-        if kind == .settingsText && !["cleanup","english"].contains(settingsField) {return false}
+        if kind == .settingsText && !["cleanup", "english", "realtime", "columbus_review"].contains(settingsField) {return false}
+        if let location {
+            return kind == .fileBrowser && !location.target_id.isEmpty
+                && location.target_id.utf8.count <= 256 && location.path.hasPrefix("/") && location.path.utf8.count <= 4_096
+                && !location.path.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
+        }
         let identity = Array(fingerprintComponents.dropFirst(2))
         return identity.allSatisfy {
             !$0.isEmpty && $0.utf8.count <= 256 && !$0.unicodeScalars.contains { $0.value < 32 || $0.value == 127 }
         }
     }
     enum CodingKeys: String, CodingKey {
-        case kind, owner, thread, actor, reference
+        case kind, owner, thread, actor, reference, location
         case setupID = "setup_id", executionTargetID = "execution_target_id", command
         case targetID = "target_id", nodeID = "node_id", viewID = "view_id", settingsField = "field"
     }
@@ -1008,7 +1066,18 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
         if kind != .toolSetup && (values.contains(.setupID) || values.contains(.executionTargetID)) {
             throw DecodingError.dataCorruptedError(forKey:.setupID,in:values,debugDescription:"Only setup content owns an attempt identity")
         }
+        if kind != .fileBrowser && values.contains(.location) {
+            throw DecodingError.dataCorruptedError(forKey: .location, in: values, debugDescription: "Only File Browser has a directory")
+        }
         switch kind {
+        case .fileBrowser:
+            for key: CodingKeys in [.targetID, .nodeID, .owner, .thread, .actor, .viewID, .settingsField, .reference] where values.contains(key) {
+                throw DecodingError.dataCorruptedError(forKey: key, in: values, debugDescription: "File Browser has only a remote directory")
+            }
+            self.init(location: try values.decodeIfPresent(FileBrowserLocation.self, forKey: .location))
+            guard isValid else {
+                throw DecodingError.dataCorruptedError(forKey: .location, in: values, debugDescription: "Invalid remote directory")
+            }
         case .unavailable:
             self.init(diagnosticsKind:.unavailable)
             self.reference=try values.decode(PortableContentV1.self,forKey:.reference)
@@ -1018,7 +1087,7 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
             }
             self.init(setupID:try values.decode(String.self,forKey:.setupID),executionTargetID:try values.decode(String.self,forKey:.executionTargetID))
             guard isValid else {throw DecodingError.dataCorruptedError(forKey:.setupID,in:values,debugDescription:"Invalid setup identity")}
-        case .localDiagnostics, .remoteHosts:
+        case .localDiagnostics, .remoteHosts, .settingsPane:
             for key: CodingKeys in [.targetID, .nodeID, .owner, .thread, .actor, .viewID, .settingsField] where values.contains(key) {
                 throw DecodingError.dataCorruptedError(forKey: key, in: values, debugDescription: "Diagnostics has no terminal or conversation identity")
             }
@@ -1033,10 +1102,10 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
                 throw DecodingError.dataCorruptedError(forKey:key,in:values,debugDescription:"Settings text has only a typed field identity")
             }
             let field=try values.decode(String.self,forKey:.settingsField)
-            guard ["cleanup","english"].contains(field) else {
+            self.init(settingsField:field)
+            guard isValid else {
                 throw DecodingError.dataCorruptedError(forKey:.settingsField,in:values,debugDescription:"Unknown Voice prompt field")
             }
-            self.init(settingsField:field)
         case .lgpText:
             guard !values.contains(.viewID), !values.contains(.settingsField) else {
                 throw DecodingError.dataCorruptedError(forKey: .viewID, in: values, debugDescription: "Conversation has no Idea Tree identity")
@@ -1052,7 +1121,8 @@ public struct StationPaneContentV1: Codable, Equatable, Sendable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(kind, forKey: .kind)
         if kind == .unavailable {try values.encode(reference,forKey:.reference);return}
-        if kind == .localDiagnostics || kind == .remoteHosts { return }
+        if kind == .fileBrowser { try values.encodeIfPresent(location, forKey: .location); return }
+        if kind == .localDiagnostics || kind == .remoteHosts || kind == .settingsPane { return }
         if kind == .toolSetup {
             try values.encode(setupID,forKey:.setupID);try values.encode(executionTargetID,forKey:.executionTargetID);return
         }
@@ -1374,8 +1444,19 @@ public struct CodexThreadMetadataV1: Codable, Equatable, Sendable {
     public let agent_nickname: String?
 }
 
+public struct SessionTerminalAliasV1: Codable, Equatable, Sendable {
+    public let session: SessionRowProjectionV1.Identity
+    public let runtime_tmux_session_id: String
+
+    public var runtimeIdentity: SessionRowProjectionV1.Identity {
+        .init(executionTargetID: session.executionTargetID, tmuxSessionID: runtime_tmux_session_id)
+    }
+}
+
 public struct AgentSessionCatalogRowV1: Codable, Equatable, Sendable, Identifiable {
+    public let live_terminals: [SessionRowProjectionV1.Identity]?
     public let terminals: [SessionRowProjectionV1.Identity]?
+    public let terminal_aliases: [SessionTerminalAliasV1]?
     public let metadata: CodexThreadMetadataV1?
     public let execution_target_id: String
     public let owner_host_id: String
@@ -1384,10 +1465,18 @@ public struct AgentSessionCatalogRowV1: Codable, Equatable, Sendable, Identifiab
     public let display_name: String
     public let status: String
     public let loaded: Bool
+
+    public var terminalLocations: [SessionRowProjectionV1.Identity] {
+        terminals ?? []
+    }
     public var id: String { "\(owner_host_id)/\(endpoint_id)/\(thread_id)" }
 }
 
 public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
+    // Local only. Never decoded from the Host.
+    public internal(set) var workspaceSource: StationWorkspaceSource?
+    public let terminalAliases: [SessionTerminalAliasV1]
+    public let checkSessionStructure: Bool
     public let targetToolsInspection: Bool
     public let codexEndpointStates: [String: String]
     public let agentSessions: [AgentSessionCatalogRowV1]
@@ -1419,9 +1508,13 @@ public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
         codexEndpoints: [CodexEndpointSettingsV1] = [],
         agentSessions: [AgentSessionCatalogRowV1] = [],
         codexEndpointStates: [String: String] = [:],
-        targetToolsInspection: Bool = false
+        checkSessionStructure: Bool = false,
+        targetToolsInspection: Bool = false,
+        terminalAliases: [SessionTerminalAliasV1] = []
     ) {
+        self.checkSessionStructure = checkSessionStructure
         self.targetToolsInspection = targetToolsInspection
+        self.terminalAliases = terminalAliases
         self.codexEndpointStates = codexEndpointStates
         self.agentSessions = agentSessions
         self.codexEndpoints = codexEndpoints
@@ -1439,6 +1532,8 @@ public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case terminalAliases = "terminal_aliases"
+        case checkSessionStructure = "check_session_structure"
         case targetToolsInspection = "target_tools_inspection"
         case connections
         case codexEndpointStates = "codex_endpoint_states"
@@ -1500,7 +1595,9 @@ public struct ControlCenterProjectionV1: Codable, Equatable, Sendable {
             codexEndpoints: try container.decodeIfPresent([CodexEndpointSettingsV1].self, forKey: .codexEndpoints) ?? [],
             agentSessions: try container.decodeIfPresent([AgentSessionCatalogRowV1].self, forKey: .agentSessions) ?? [],
             codexEndpointStates: try container.decodeIfPresent([String: String].self, forKey: .codexEndpointStates) ?? [:],
-            targetToolsInspection: try container.decodeIfPresent(Bool.self, forKey: .targetToolsInspection) ?? false
+            checkSessionStructure: try container.decode(Bool.self, forKey: .checkSessionStructure),
+            targetToolsInspection: try container.decodeIfPresent(Bool.self, forKey: .targetToolsInspection) ?? false,
+            terminalAliases: try container.decodeIfPresent([SessionTerminalAliasV1].self, forKey: .terminalAliases) ?? []
         )
     }
 }
@@ -1531,6 +1628,31 @@ public struct WorkspaceSSHTargetEditorProjectionV1:
     }
 }
 
+public struct NativeTabGroupPlacement: Equatable, Sendable {
+    public let neighbor: String
+    public let after: Bool
+
+    public init(neighbor: String, after: Bool) {
+        self.neighbor = neighbor
+        self.after = after
+    }
+}
+
+public enum NativeTabGroupOperation: String, Equatable, Sendable {
+    case fold, restore, toggle, previous, next
+}
+
+public struct CodexRestartActionV1: Codable, Equatable, Sendable {
+    public let execution_target_id: String
+    public let tmux_session_id: String
+    public let endpoint_id: String
+    public let thread_id: String
+    public let confirmation_id: String
+    public let server_confirmation_id: String?
+    public let interrupt: Bool
+    public let options: CodexRunOptionsV1?
+}
+
 public enum ControlCenterIntentOperationV1: Equatable, Sendable {
     case checkConnection(targetID: String, polar: Bool)
     case updateConnection(expectedRevision: String, change: ConnectionChangeV1)
@@ -1556,6 +1678,8 @@ public enum ControlCenterIntentOperationV1: Equatable, Sendable {
         replacementTabID: String? = nil
     )
     case reorderTab(tabID: String, toIndex: Int)
+    case setPaneHidden(tabID: String, paneID: String, hidden: Bool)
+    case nativeTabGroup(NativeTabGroupOperation, tabID: String?, placement: NativeTabGroupPlacement? = nil)
     case reorderPane(tabID: String, paneID: String, toIndex: Int)
     case movePane(
         paneID: String,
@@ -1572,8 +1696,8 @@ public enum ControlCenterIntentOperationV1: Equatable, Sendable {
         tabID: String? = nil,
         paneID: String? = nil
     )
-    case createCodexSession(executionTargetID: String, endpointID: String, name: String, workingDirectory: String?, yolo: Bool = false)
-    case createAgentSession(executionTargetID: String, provider: String, mode: String, name: String, workingDirectory: String?, endpointID: String?, sessionID: String?, yolo: Bool = false, openLocalCLI: Bool = false, sessionIDs: [String] = [])
+    case createCodexSession(executionTargetID: String, endpointID: String, name: String, workingDirectory: String?, yolo: Bool = false, codexOptions: CodexRunOptionsV1? = nil)
+    case createAgentSession(executionTargetID: String, provider: String, mode: String, name: String, workingDirectory: String?, endpointID: String?, sessionID: String?, yolo: Bool = false, openLocalCLI: Bool = false, sessionIDs: [String] = [], codexOptions: CodexRunOptionsV1? = nil)
     case createSession(
         executionTargetID: String,
         name: String,
@@ -1581,6 +1705,7 @@ public enum ControlCenterIntentOperationV1: Equatable, Sendable {
         command: String?,
         autoRestart: Bool = false
     )
+    case restartCodex(CodexRestartActionV1)
     case endAgentSession(ownerHostID: String, endpointID: String, threadID: String, confirmationID: String)
     case renameAgentSession(ownerHostID: String, endpointID: String, threadID: String, name: String)
     case renameSession(
@@ -1623,6 +1748,7 @@ extension ControlCenterIntentOperationV1: Codable {
         case sessionIDs = "session_ids"
         case sessions
         case openTerminal = "open_terminal"
+        case codexOptions = "codex_options"
         case workingDirectory = "working_directory"
         case yolo
         case command
@@ -1671,6 +1797,7 @@ extension ControlCenterIntentOperationV1: Codable {
         case createSession = "create_session"
         case endAgentSession = "end_agent_session"
         case renameAgentSession = "rename_agent_session"
+        case restartCodex = "restart_codex"
         case renameSession = "rename_session"
         case killSession = "kill_session"
         case selectPane = "select_pane"
@@ -1828,9 +1955,9 @@ extension ControlCenterIntentOperationV1: Codable {
                 )
             )
         case .createCodexSession:
-            self = .createCodexSession(executionTargetID: try container.decode(String.self, forKey: .executionTargetID), endpointID: try container.decode(String.self, forKey: .endpointID), name: try container.decode(String.self, forKey: .name), workingDirectory: try container.decodeIfPresent(String.self, forKey: .workingDirectory), yolo: try container.decodeIfPresent(Bool.self, forKey: .yolo) ?? false)
+            self = .createCodexSession(executionTargetID: try container.decode(String.self, forKey: .executionTargetID), endpointID: try container.decode(String.self, forKey: .endpointID), name: try container.decode(String.self, forKey: .name), workingDirectory: try container.decodeIfPresent(String.self, forKey: .workingDirectory), yolo: try container.decodeIfPresent(Bool.self, forKey: .yolo) ?? false, codexOptions: try container.decodeIfPresent(CodexRunOptionsV1.self, forKey: .codexOptions))
         case .createAgentSession:
-            self = .createAgentSession(executionTargetID: try container.decode(String.self, forKey: .executionTargetID), provider: try container.decode(String.self, forKey: .provider), mode: try container.decode(String.self, forKey: .mode), name: try container.decode(String.self, forKey: .name), workingDirectory: try container.decodeIfPresent(String.self, forKey: .workingDirectory), endpointID: try container.decodeIfPresent(String.self, forKey: .endpointID), sessionID: try container.decodeIfPresent(String.self, forKey: .sessionID), yolo: try container.decodeIfPresent(Bool.self, forKey: .yolo) ?? false, openLocalCLI: try container.decodeIfPresent(Bool.self, forKey: .openLocalCLI) ?? false, sessionIDs: try container.decodeIfPresent([String].self, forKey: .sessionIDs) ?? [])
+            self = .createAgentSession(executionTargetID: try container.decode(String.self, forKey: .executionTargetID), provider: try container.decode(String.self, forKey: .provider), mode: try container.decode(String.self, forKey: .mode), name: try container.decode(String.self, forKey: .name), workingDirectory: try container.decodeIfPresent(String.self, forKey: .workingDirectory), endpointID: try container.decodeIfPresent(String.self, forKey: .endpointID), sessionID: try container.decodeIfPresent(String.self, forKey: .sessionID), yolo: try container.decodeIfPresent(Bool.self, forKey: .yolo) ?? false, openLocalCLI: try container.decodeIfPresent(Bool.self, forKey: .openLocalCLI) ?? false, sessionIDs: try container.decodeIfPresent([String].self, forKey: .sessionIDs) ?? [], codexOptions: try container.decodeIfPresent(CodexRunOptionsV1.self, forKey: .codexOptions))
         case .createSession:
             self = .createSession(
                 executionTargetID: try container.decode(
@@ -1848,6 +1975,8 @@ extension ControlCenterIntentOperationV1: Codable {
                 ),
                 autoRestart: try container.decodeIfPresent(Bool.self, forKey: .autoRestart) ?? false
             )
+        case .restartCodex:
+            self = try .restartCodex(CodexRestartActionV1(from: decoder))
         case .endAgentSession:
             self = .endAgentSession(ownerHostID: try container.decode(String.self, forKey: .ownerHostID), endpointID: try container.decode(String.self, forKey: .endpointID), threadID: try container.decode(String.self, forKey: .threadID), confirmationID: try container.decode(String.self, forKey: .confirmationID))
         case .renameAgentSession:
@@ -1982,6 +2111,8 @@ extension ControlCenterIntentOperationV1: Codable {
                 replacementTabID,
                 forKey: .replacementTabID
             )
+        case .nativeTabGroup, .setPaneHidden:
+            throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath, debugDescription: "Tab group actions are local to the native Workspace"))
         case .reorderTab(let tabID, let toIndex):
             try container.encode(Kind.reorderTab, forKey: .type)
             try container.encode(tabID, forKey: .tabID)
@@ -2014,14 +2145,16 @@ extension ControlCenterIntentOperationV1: Codable {
             try container.encode(identity, forKey: .identity)
             try container.encodeIfPresent(tabID, forKey: .tabID)
             try container.encodeIfPresent(paneID, forKey: .paneID)
-        case let .createCodexSession(target, endpoint, name, directory, yolo):
+        case let .createCodexSession(target, endpoint, name, directory, yolo, codexOptions):
             try container.encode(yolo, forKey: .yolo)
+            try container.encodeIfPresent(codexOptions, forKey: .codexOptions)
             try container.encode(Kind.createCodexSession, forKey: .type)
             try container.encode(target, forKey: .executionTargetID)
             try container.encode(endpoint, forKey: .endpointID)
             try container.encode(name, forKey: .name)
             try container.encodeIfPresent(directory, forKey: .workingDirectory)
-        case let .createAgentSession(target, provider, mode, name, directory, endpoint, sessionID, yolo, openLocalCLI, sessionIDs):
+        case let .createAgentSession(target, provider, mode, name, directory, endpoint, sessionID, yolo, openLocalCLI, sessionIDs, codexOptions):
+            try container.encodeIfPresent(codexOptions, forKey: .codexOptions)
             try container.encode(Kind.createAgentSession, forKey: .type)
             try container.encode(target, forKey: .executionTargetID)
             try container.encode(provider, forKey: .provider)
@@ -2056,6 +2189,9 @@ extension ControlCenterIntentOperationV1: Codable {
             try container.encode(endpoint, forKey: .endpointID)
             try container.encode(thread, forKey: .threadID)
             try container.encode(confirmation, forKey: .confirmationID)
+        case .restartCodex(let action):
+            try container.encode(Kind.restartCodex, forKey: .type)
+            try action.encode(to: encoder)
         case let .renameAgentSession(owner, endpoint, thread, name):
             try container.encode(Kind.renameAgentSession, forKey: .type)
             try container.encode(owner, forKey: .ownerHostID)
@@ -2136,11 +2272,12 @@ public enum ControlCenterHostIntentV1: Encodable, Equatable, Sendable {
     case quickCreateSession(executionTargetID: String, sourceSessionID: String?, kind: QuickSessionKindV1)
     case refreshSessions
     case setSSHTarget(targetID: String, targetRevision: UInt64, destination: String, routeProfile: WorkspaceSSHTargetRouteProfileV1?)
-    case createCodexSession(executionTargetID: String, endpointID: String, name: String, workingDirectory: String?, yolo: Bool = false)
-    case createAgentSession(executionTargetID: String, provider: String, mode: String, name: String, workingDirectory: String?, endpointID: String?, sessionID: String?, yolo: Bool = false, openLocalCLI: Bool = false, sessionIDs: [String] = [])
+    case createCodexSession(executionTargetID: String, endpointID: String, name: String, workingDirectory: String?, yolo: Bool = false, codexOptions: CodexRunOptionsV1? = nil)
+    case createAgentSession(executionTargetID: String, provider: String, mode: String, name: String, workingDirectory: String?, endpointID: String?, sessionID: String?, yolo: Bool = false, openLocalCLI: Bool = false, sessionIDs: [String] = [], codexOptions: CodexRunOptionsV1? = nil)
     case createSession(executionTargetID: String, name: String, workingDirectory: String?, command: String?, autoRestart: Bool = false)
     case useExistingSession(identity: SessionRowProjectionV1.Identity, replacement: SessionReplacementV1, confirmationID: String, retire: Bool)
     case restartSession(identity: SessionRowProjectionV1.Identity)
+    case restartCodex(CodexRestartActionV1)
     case endAgentSession(ownerHostID: String, endpointID: String, threadID: String, confirmationID: String)
     case renameAgentSession(ownerHostID: String, endpointID: String, threadID: String, name: String)
     case renameSession(identity: SessionRowProjectionV1.Identity, name: String)
@@ -2162,6 +2299,7 @@ public enum ControlCenterHostIntentV1: Encodable, Equatable, Sendable {
         case openLocalCLI = "open_local_cli"
         case sessionIDs = "session_ids"
         case openTerminal = "open_terminal"
+        case codexOptions = "codex_options"
         case workingDirectory = "working_directory"
         case yolo, autoRestart = "auto_restart"
         case confirmationID = "confirmation_id", summaryRevision = "summary_revision"
@@ -2190,14 +2328,16 @@ public enum ControlCenterHostIntentV1: Encodable, Equatable, Sendable {
             try c.encode(revision, forKey: .targetRevision)
             try c.encode(destination, forKey: .destination)
             try c.encode(profile, forKey: .routeProfile)
-        case let .createCodexSession(target, endpoint, name, directory, yolo):
+        case let .createCodexSession(target, endpoint, name, directory, yolo, codexOptions):
+            try c.encodeIfPresent(codexOptions, forKey: .codexOptions)
             try c.encode(yolo, forKey: .yolo)
             try c.encode("create_codex_session", forKey: .intent)
             try c.encode(target, forKey: .executionTargetID)
             try c.encode(endpoint, forKey: .endpointID)
             try c.encode(name, forKey: .name)
             try c.encodeIfPresent(directory, forKey: .workingDirectory)
-        case let .createAgentSession(target, provider, mode, name, directory, endpoint, sessionID, yolo, openLocalCLI, sessionIDs):
+        case let .createAgentSession(target, provider, mode, name, directory, endpoint, sessionID, yolo, openLocalCLI, sessionIDs, codexOptions):
+            try c.encodeIfPresent(codexOptions, forKey: .codexOptions)
             try c.encode("create_agent_session", forKey: .intent)
             try c.encode(target, forKey: .executionTargetID)
             try c.encode(provider, forKey: .provider)
@@ -2223,6 +2363,9 @@ public enum ControlCenterHostIntentV1: Encodable, Equatable, Sendable {
             try c.encode(replacement, forKey: .replacement)
             try c.encode(confirmation, forKey: .confirmationID)
             try c.encode(retire, forKey: .retire)
+        case .restartCodex(let action):
+            try c.encode("restart_codex", forKey: .intent)
+            try action.encode(to: encoder)
         case let .restartSession(identity):
             try c.encode("restart_session", forKey: .intent)
             try encode(identity, into: &c)
@@ -2271,14 +2414,16 @@ public extension ControlCenterIntentOperationV1 {
             return .updateConnection(expectedRevision: revision, change: change)
         case let .setWorkspaceSSHTarget(id, revision, destination, profile):
             return .setSSHTarget(targetID: id, targetRevision: revision, destination: destination, routeProfile: profile)
-        case let .createCodexSession(target, endpoint, name, directory, yolo):
-            return .createCodexSession(executionTargetID: target, endpointID: endpoint, name: name, workingDirectory: directory, yolo: yolo)
-        case let .createAgentSession(target, provider, mode, name, directory, endpoint, sessionID, yolo, openLocalCLI, sessionIDs):
-            return .createAgentSession(executionTargetID: target, provider: provider, mode: mode, name: name, workingDirectory: directory, endpointID: endpoint, sessionID: sessionID, yolo: yolo, openLocalCLI: openLocalCLI, sessionIDs: sessionIDs)
+        case let .createCodexSession(target, endpoint, name, directory, yolo, codexOptions):
+            return .createCodexSession(executionTargetID: target, endpointID: endpoint, name: name, workingDirectory: directory, yolo: yolo, codexOptions: codexOptions)
+        case let .createAgentSession(target, provider, mode, name, directory, endpoint, sessionID, yolo, openLocalCLI, sessionIDs, codexOptions):
+            return .createAgentSession(executionTargetID: target, provider: provider, mode: mode, name: name, workingDirectory: directory, endpointID: endpoint, sessionID: sessionID, yolo: yolo, openLocalCLI: openLocalCLI, sessionIDs: sessionIDs, codexOptions: codexOptions)
         case let .createSession(target, name, directory, command, autoRestart):
             return .createSession(executionTargetID: target, name: name, workingDirectory: directory, command: command, autoRestart: autoRestart)
         case let .endAgentSession(owner, endpoint, thread, confirmation):
             return .endAgentSession(ownerHostID: owner, endpointID: endpoint, threadID: thread, confirmationID: confirmation)
+        case .restartCodex(let action):
+            return .restartCodex(action)
         case let .renameAgentSession(owner, endpoint, thread, name):
             return .renameAgentSession(ownerHostID: owner, endpointID: endpoint, threadID: thread, name: name)
         case let .renameSession(identity, name):
@@ -2294,6 +2439,7 @@ public extension ControlCenterIntentOperationV1 {
 
 public enum ControlCenterCommandV1: Encodable, Equatable, Sendable {
     case hostTransfer(HostTransferRequestV1)
+    case prepareSessionPlacements([SessionReplacementV1])
     case getProjection
     case sessionEditor(SessionEditorRequestV1)
     case submitIntent(ControlCenterHostIntentV1)
@@ -2302,12 +2448,16 @@ public enum ControlCenterCommandV1: Encodable, Equatable, Sendable {
         case type
         case intent
         case request
+        case sessions
         case candidate
     }
 
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .prepareSessionPlacements(let sessions):
+            try container.encode("prepare_session_placements", forKey: .type)
+            try container.encode(sessions, forKey: .sessions)
         case .getProjection:
             try container.encode("get_projection", forKey: .type)
         case .hostTransfer(let request):

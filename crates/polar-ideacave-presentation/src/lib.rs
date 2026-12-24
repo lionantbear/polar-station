@@ -3,6 +3,7 @@
 pub mod controls;
 pub mod browsing_configuration;
 pub mod perspectives;
+pub mod result_page;
 use polar_ideacave::{
     composition::{IdeaGraph, OccurrencePath},
     NodeRef, Reference, Result,

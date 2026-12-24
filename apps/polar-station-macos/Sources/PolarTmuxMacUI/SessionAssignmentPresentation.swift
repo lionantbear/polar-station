@@ -49,7 +49,7 @@ public enum SessionAssignmentPresentation: Equatable, Sendable {
         case .available:
             return policy.add
         case .assignedHere:
-            return policy.assignedElsewhere
+            return policy.remove
         case .assignedElsewhere:
             return policy.assignedElsewhere
         case .tabFull:

@@ -19,24 +19,19 @@ static func apply(workspace: Control, theme_id: String, resource_path: String = 
 	trim.apply_visual_theme(visual)
 	# One redraw of existing render targets; no relayout or animation preference.
 	for field in ["canvas", "tree_view", "graph_view"]:
-		var view = _property(workspace, field)
+		var view = workspace.get(field)
 		if view != null:_redraw_view(view)
-	var depth = _property(workspace, "depth_browser")
+	var depth = workspace.get("depth_browser")
 	if depth != null:
 		if depth.has_method("apply_visual_theme"):depth.apply_visual_theme(visual)
-		var forest = _property(depth, "forest")
+		var forest = depth.get("forest")
 		if forest != null:_redraw_view(forest)
-		var detail = _property(depth, "detail_sheet")
+		var detail = depth.get("detail_sheet")
 		if detail != null:
-			var viewport = _property(detail, "viewport")
+			var viewport = detail.get("viewport")
 			if viewport is SubViewport and workspace.is_visible_in_tree() and depth.is_visible_in_tree() and detail.visible:viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	workspace.queue_redraw()
 	return true
-
-static func _property(object: Object, name: String):
-	for entry in object.get_property_list():
-		if entry.name == name:return object.get(name)
-	return null
 
 static func _original(object: Object, key: String, value):
 	var originals: Dictionary = object.get_meta(ORIGINAL, {})
@@ -44,13 +39,14 @@ static func _original(object: Object, key: String, value):
 	return originals[key]
 
 static func _set_token(object: Object, property: String, value, is_default: bool) -> void:
+	if is_default and not object.has_meta(ORIGINAL):return
 	var baseline = _original(object, property, object.get(property))
 	object.set(property, baseline if is_default else value)
 
 static func _apply_node(node: Node, visual: Resource) -> void:
 	var is_default: bool = visual.id == "default"
 	if node.has_method("apply_visual_theme"):node.apply_visual_theme(visual)
-	if node is Control:_control(node, visual)
+	if node is Control and (not is_default or node.has_meta(ORIGINAL)):_control(node, visual)
 	if node is ColorRect and node.color.get_luminance() < .3:
 		_set_token(node, "color", Color(visual.background, node.color.a), is_default)
 	if node is WorldEnvironment and node.environment != null:
@@ -64,8 +60,9 @@ static func _apply_node(node: Node, visual: Resource) -> void:
 			_set_token(environment.sky.sky_material, "sky_top_color", visual.sky_top, is_default)
 			_set_token(environment.sky.sky_material, "sky_horizon_color", visual.sky_horizon, is_default)
 	if node is Light3D:_set_token(node, "light_color", visual.key_light if node is DirectionalLight3D else visual.fill_light, is_default)
-	if node is MeshInstance3D:_mesh(node, visual)
-	if node is MultiMeshInstance3D and node.material_override is StandardMaterial3D:
+	var style_material := not is_default or node.has_meta("polar_visual_theme_material")
+	if style_material and node is MeshInstance3D:_mesh(node, visual)
+	if style_material and node is MultiMeshInstance3D and node.material_override is StandardMaterial3D:
 		# Keep per-instance source colors intact; only frost the existing solid.
 		var material: StandardMaterial3D = _owned_material(node)
 		_set_token(material, "roughness", visual.surface_roughness, is_default)
@@ -112,6 +109,6 @@ static func _owned_material(node: GeometryInstance3D) -> Material:
 	return material
 
 static func _redraw_view(view: Control) -> void:
-	var viewport = _property(view, "viewport_3d")
+	var viewport = view.get("viewport_3d")
 	if viewport is SubViewport and view.is_visible_in_tree():viewport.render_target_update_mode = SubViewport.UPDATE_ONCE
 	view.queue_redraw()

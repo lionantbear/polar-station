@@ -2,11 +2,9 @@ extends RefCounted
 
 ## Read-only preview, not polar-ideacave validation, CAS admission, or runtime
 ## reference resolution. These checks prevent unsafe preview traversal only.
-const MAX_VIEW_NODES := 4096
 const MAX_RELATIONS := 65536
 const MAX_COMPOSITION_DEPTH := 64
 const MAX_BYTES := 8 * 1024 * 1024
-const MAX_PROJECTION_SOURCE_BYTES := 32 * 1024 * 1024
 const I_TREE_SCHEMA := "polar.ideacave.itree.v1"
 var records: Dictionary = {}
 var ordered_ids: Array[String] = []
@@ -32,6 +30,7 @@ static var _source_events=ClassDB.instantiate("PolarGraphicsEvents")
 static var _snapshot_lock := Mutex.new()
 static var _graph_lock := Mutex.new()
 var _snapshot_leases: Array[Resource] = []
+var result_page
 var _shared_graph: Resource
 const SHARED_FIELDS = ["records", "ordered_ids", "children", "parents", "neighbors", "relation_edges", "source_roots", "root_key", "initial_selection", "source_label", "is_projection", "projection_actual_nodes", "compatibility_warnings", "_composition_by_node", "_source_nodes", "_multi_file_preview", "_snapshot_leases"]
 
@@ -44,19 +43,8 @@ static func _freeze(value: Variant) -> void:
 		value.make_read_only()
 
 
-func load_input() -> bool:
-	if not OS.get_environment("POLAR_LAB_GRAPH").is_empty():
-		return _load_projection(OS.get_environment("POLAR_LAB_GRAPH"))
-	var path := ""
-	for arg in OS.get_cmdline_user_args():
-		if arg.begins_with("--itree="):
-			path = arg.substr(8)
-	if path.is_empty():
-		error = "Open an Idea Tree file to continue."
-		return false
-	return _load_itree(path)
-
 func _reset_state() -> void:
+	result_page=null
 	_shared_graph = null
 	_snapshot_leases = []
 	records = {}
@@ -109,6 +97,9 @@ func reference_descriptor(id: String) -> Dictionary:
 		"source_sha256": record.source_sha256, "node": record.key,
 		"admitted": false, "storage_status": "local-document"
 	}
+	if str(record.source).begins_with("memory://"):
+		descriptor.kind = "memory-preview"
+		descriptor.storage_status = "in-memory"
 	if not str(record.uuid).is_empty():
 		descriptor["expected_uuid"] = record.uuid
 	if bool(record.get("external", false)):
@@ -243,28 +234,7 @@ func _add_record(id: String, key: String, source: String, fingerprint: String, o
 	if is_root:
 		source_roots.append(id)
 
-func _load_itree(path: String) -> bool:
-	_reset_state()
-	var snapshot := _read_snapshot(path)
-	if snapshot.is_empty() or not _validate_document(snapshot.document, path):
-		return false
-	var document: Dictionary = snapshot.document
-	var native_root := str(document.root)
-	var keys: Array = document.nodes.keys()
-	keys.sort()
-	keys.erase(native_root)
-	keys.push_front(native_root)
-	for key in keys:
-		_add_record(str(key), str(key), path, snapshot.sha256, document.nodes[key], str(key) == native_root, int(snapshot.size_bytes))
-	root_key = native_root
-	initial_selection = root_key
-	source_label = path
-	is_projection = true
-	projection_actual_nodes = ordered_ids.size()
-	return _build_relations()
-
-## Direct multi-file preview reuses the same record and relation projection as
-## the legacy verified projection input; no intermediate export is required.
+## Load the document snapshots used by the application preview.
 func load_files(paths: PackedStringArray) -> bool:
 	_reset_state()
 	var snapshots: Dictionary = {}
@@ -285,7 +255,7 @@ func load_files(paths: PackedStringArray) -> bool:
 		_shared_graph=resource
 		_graph_lock.unlock()
 		return true
-	if not _load_files_uncached(paths,snapshots):
+	if not _load_documents(paths,snapshots):
 		_graph_lock.unlock();return false
 	var data: Dictionary = {}
 	for field in SHARED_FIELDS:data[field]=get(field)
@@ -295,7 +265,45 @@ func load_files(paths: PackedStringArray) -> bool:
 	_graph_lock.unlock()
 	return true
 
-func _load_files_uncached(paths: PackedStringArray, snapshots: Dictionary) -> bool:
+## The producer owns these dictionaries until delivery. Hold their nested values by
+## reference and freeze them before the view or its workers can observe the model.
+func load_memory_documents(paths:PackedStringArray, snapshots:Dictionary)->bool:
+	_reset_state()
+	for path in paths:
+		var snapshot = snapshots.get(path)
+		if not snapshot is Dictionary or not snapshot.get("document") is Dictionary:
+			return _load_error("Invalid in-memory Idea Tree")
+	_freeze(snapshots)
+	return _load_documents(paths,snapshots)
+
+func load_result_page(page,digest:String,byte_count:int)->bool:
+	_reset_state()
+	result_page=page
+	root_key=str(page.root_key())
+	for index in page.node_count():
+		var row:Dictionary=page.layout_node(index)
+		var key:String=row.key
+		for edge:Dictionary in row.relations.values():
+			if edge.has("properties_json"):
+				edge.properties=JSON.parse_string(edge.properties_json)
+				edge.erase("properties_json")
+		row.properties={"title":row.title}
+		_add_record(key,key,"memory://explorer/results",digest,row,key==root_key,byte_count)
+	initial_selection=root_key
+	is_projection=true
+	projection_actual_nodes=ordered_ids.size()
+	source_label="Search results"
+	return _build_relations()
+
+func detail_record(id:String)->Dictionary:
+	var record:Dictionary=records.get(id,{})
+	if result_page==null or record.is_empty():return record
+	var detail:=record.duplicate()
+	detail.properties=JSON.parse_string(result_page.properties(record.key))
+	detail.description=content(detail.properties)
+	return detail
+
+func _load_documents(paths: PackedStringArray, snapshots: Dictionary) -> bool:
 	if paths.is_empty():
 		return _load_error("Choose one or more Idea Tree files")
 	var source_bytes := 0
@@ -322,92 +330,6 @@ func _load_files_uncached(paths: PackedStringArray, snapshots: Dictionary) -> bo
 	source_label = "%d files · %d nodes · Local preview" % [source_roots.size(), projection_actual_nodes]
 	return _build_relations()
 
-func _load_projection(path: String, source_byte_budget: int = MAX_PROJECTION_SOURCE_BYTES, source_node_budget: int = MAX_VIEW_NODES) -> bool:
-	_reset_state()
-	var input := _read_snapshot(path)
-	if input.is_empty():
-		return false
-	var projection: Dictionary = input.document
-	if projection.get("version", 0) != 2 or typeof(projection.get("nodes")) != TYPE_ARRAY or typeof(projection.get("sources")) != TYPE_ARRAY:
-		return _load_error("Invalid real I-tree projection")
-	var entries: Array = projection.nodes
-	if entries.is_empty() or entries.size() > MAX_VIEW_NODES:
-		return _load_error("Real I-tree projection exceeds the 4096-node preview limit")
-	# Every source needs at least its own root entry. Reject impossible source
-	# lists before opening their files, rather than only after retaining them.
-	if projection.sources.is_empty() or projection.sources.size() > entries.size():
-		return _load_error("Projection source count exceeds its available root entries")
-	# Optional budgets let small regression fixtures exercise aggregate bounds;
-	# callers may lower, but never raise, the production preview limits.
-	var byte_limit := clampi(source_byte_budget, 0, MAX_PROJECTION_SOURCE_BYTES)
-	var node_limit := clampi(source_node_budget, 0, MAX_VIEW_NODES)
-	var source_bytes := 0
-	var source_nodes := 0
-	var source_root := OS.get_environment("POLAR_LAB_SOURCE_ROOT")
-	var documents: Dictionary = {}
-	for source in projection.sources:
-		if typeof(source) != TYPE_DICTIONARY or typeof(source.get("path")) != TYPE_STRING or typeof(source.get("sha256")) != TYPE_STRING:
-			return _load_error("Invalid projection source descriptor")
-		var source_name := str(source.path)
-		if documents.has(source_name):
-			return _load_error("Duplicate projection source: " + source_name)
-		var file_path := source_root.path_join(source_name)
-		var snapshot := _read_snapshot(file_path, byte_limit - source_bytes)
-		if snapshot.is_empty():
-			return false
-		if snapshot.sha256 != source.sha256:
-			return _load_error("I-tree changed during loading; relaunch: " + file_path)
-		if not _validate_document(snapshot.document, file_path, true):
-			return false
-		source_nodes += snapshot.document.nodes.size()
-		if source_nodes > node_limit:
-			return _load_error("Projection sources exceed the aggregate node budget (%d nodes)" % node_limit)
-		source_bytes += int(snapshot.size_bytes)
-		documents[source_name] = snapshot
-	for entry in entries:
-		if typeof(entry) != TYPE_DICTIONARY or not entry.has("id"):
-			return _load_error("Invalid projection node entry")
-		if typeof(entry.id) not in [TYPE_INT, TYPE_FLOAT] or not is_finite(float(entry.id)) or float(entry.id) < 0 or float(entry.id) != floor(float(entry.id)):
-			return _load_error("Projection node ID must be a nonnegative integer")
-		var id := "g%d" % int(entry.id)
-		if records.has(id):
-			return _load_error("Duplicate projection node ID: " + id)
-		var key := str(entry.get("key", ""))
-		var source := str(entry.get("source", ""))
-		if bool(entry.get("external", false)):
-			if _source_nodes.get(path, {}).has(key):
-				return _load_error("Duplicate unresolved projection reference: " + key)
-			_add_record(id, key, path, input.sha256, {"type": "external", "uuid": key, "properties": {"name": str(entry.get("title", "Unloaded reference"))}, "relations": {}}, false)
-			records[id]["external"] = true
-			records[id]["subtitle"] = "Unloaded reference"
-			records[id]["reference"] = {"kind": "object", "uuid": key}
-			records[id]["reason"] = "Logical object reference has no runtime-selected version."
-		else:
-			if not documents.has(source) or not documents[source].document.nodes.has(key):
-				return _load_error("Projection node missing from its exact source: " + source + ":" + key)
-			if _source_nodes.get(source, {}).has(key):
-				return _load_error("Duplicate projected source node: " + source + ":" + key)
-			var snapshot: Dictionary = documents[source]
-			_add_record(id, key, source, snapshot.sha256, snapshot.document.nodes[key], key == snapshot.document.root, int(snapshot.size_bytes))
-			projection_actual_nodes += 1
-	if source_roots.size() != documents.size() or source_roots.is_empty():
-		return _load_error("Projection source roots are incomplete")
-	for source in documents:
-		for key in documents[source].document.nodes:
-			if not _source_nodes.get(source, {}).has(key):
-				return _load_error("Projection omits original source nodes; rebuild the projection: " + str(source))
-	root_key = source_roots[0]
-	initial_selection = root_key
-	is_projection = true
-	source_label = "%d real I-tree files · %d nodes · %d unloaded placeholders" % [documents.size(), projection_actual_nodes, entries.size() - projection_actual_nodes]
-	_multi_file_preview = true
-	# Recover typed relations from original slots, not the lossy layout edge list.
-	# A legacy projector's UUID candidate does not establish a selected version.
-	if not _build_relations():
-		return false
-	print("MINDMAP_SOURCES files=%d actual=%d placeholders=%d relations=%d" % [documents.size(), projection_actual_nodes, entries.size() - projection_actual_nodes, relation_edges.size()])
-	return true
-
 func _build_relations() -> bool:
 	var uuid_candidates: Dictionary = {}
 	var placeholders: Dictionary = {}
@@ -425,7 +347,7 @@ func _build_relations() -> bool:
 		slots.sort()
 		for slot in slots:
 			var relation: Dictionary = record.relations[slot]
-			var reference: Dictionary = relation.target.duplicate(true)
+			var reference: Dictionary = relation.target
 			var kind := str(reference.kind)
 			var target := ""
 			var reason := ""
@@ -463,7 +385,7 @@ func _build_relations() -> bool:
 			var edge := {
 				"from": id, "to": target, "slot": str(slot), "type": str(relation.relation),
 				"target_kind": kind, "reference": reference,
-				"properties": relation.get("properties", {}).duplicate(true),
+				"properties": relation.get("properties", {}),
 				"composition": str(relation.relation) in ["polar.contains.v1", "polar.fs.entry.v1"],
 				"resolved": not target.is_empty() and not records[target].external, "reason": reason
 			}

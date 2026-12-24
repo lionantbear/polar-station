@@ -23,86 +23,7 @@ pub struct LocalSource {
     pub(crate) dir: Arc<Dir>,
 }
 impl LocalSource {
-    /// Explicit Host directory capability; does not register a source or imply
-    /// immutability. Used to observe a kernel-paused merged workspace root.
-    #[cfg(feature = "tree-ingest")]
-    pub fn from_directory_capability(file: std::fs::File) -> Result<Self> {
-        if !file.metadata()?.is_dir() {
-            return Err(Error::Invalid("directory capability required".into()));
-        }
-        Ok(Self {
-            dir: Arc::new(Dir::from_std_file(file)),
-        })
-    }
-    /// No empty-path locator loophole: root observation is a distinct API.
-    #[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-    pub fn observe_root(
-        &self,
-        limits: crate::observe::ObservationLimits,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<crate::observe::ObservedLocalTree> {
-        crate::observe::ObservedLocalTree::open_confined(&self.dir, "", limits, cancel)
-    }
 
-    /// Prepare exactly one declared regular file without scanning its siblings.
-    #[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-    pub fn observe_file(
-        &self,
-        locator: &SourceLocator,
-        access: Option<&OpaqueAccessRef>,
-    ) -> Result<crate::observe::ObservedLocalFile> {
-        validate(locator, access)?;
-        crate::observe::ObservedLocalFile::open(&self.dir, &locator.key)
-    }
-    /// Observe a confined input scope once. Does not publish Source/Tree/Pack
-    /// records; use on a blocking worker and revalidate before publication.
-    #[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-    pub fn observe_tree(
-        &self,
-        locator: &SourceLocator,
-        access: Option<&OpaqueAccessRef>,
-        limits: crate::observe::ObservationLimits,
-        cancelled: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<crate::observe::ObservedLocalTree> {
-        validate(locator, access)?;
-        crate::observe::ObservedLocalTree::open_confined(&self.dir, &locator.key, limits, cancelled)
-    }
-    /// Explicit sealing/admission preparation, never called by projection.
-    /// An unsupported filesystem or missing host privilege fails closed.
-    #[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-    pub fn lock_tree(
-        &self,
-        locator: &SourceLocator,
-        limits: crate::observe::ObservationLimits,
-        cancel: Arc<std::sync::atomic::AtomicBool>,
-        policy: crate::locked_tree::DirectorySealPolicy,
-    ) -> std::result::Result<
-        crate::locked_tree::LockedDirectory,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        validate(locator, None)?;
-        let observed = crate::observe::ObservedLocalTree::open_confined(
-            &self.dir,
-            &locator.key,
-            limits,
-            cancel,
-        )?;
-        Ok(crate::locked_tree::LockedDirectory::from_observation(
-            observed, policy,
-        )?)
-    }
-    #[cfg(all(feature = "tree-ingest", target_os = "linux"))]
-    pub fn matches_locked_tree(
-        &self,
-        locked: &crate::locked_tree::LockedDirectory,
-        locator: &SourceLocator,
-    ) -> Result<()> {
-        validate(locator, None)?;
-        if !locked.bound_to(self, &locator.key) {
-            return Err(Error::Conflict);
-        }
-        locked.revalidate()
-    }
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         if !root.as_ref().is_absolute() {
             return Err(Error::Invalid(
@@ -271,32 +192,65 @@ impl LocalCas {
         locator: &SourceLocator,
         staging: VerifiedStaging,
     ) -> Result<ReplicaCommit> {
-        if staging.content().reference(&content.id)? != *content {
-            return Err(Error::Integrity);
-        }
         let store = self.clone();
         let content = content.clone();
         let locator = locator.clone();
-        tokio::task::spawn_blocking(move || {
-            let reused = store.publish_file(&content, &locator.key, staging.path())?;
-            Ok(ReplicaCommit {
-                content: staging.content().clone(),
-                evidence_kind: if reused
-                    && matches!(store.key_layout, ObjectKeyLayout::SharedContent)
-                {
-                    ReplicaEvidenceKind::TrustedLocal
-                } else if reused {
-                    ReplicaEvidenceKind::VerifiedRead
-                } else {
-                    ReplicaEvidenceKind::VerifiedWrite
-                },
-                locator,
-                evidence: [("completion".into(), "file-and-parent-fsync".into())].into(),
-                reused,
-            })
+        tokio::task::spawn_blocking(move || store.commit_staging(&content, locator, staging))
+            .await
+            .map_err(|_| Error::OutcomeUncertain)?
+    }
+
+    fn commit_staging(
+        &self,
+        content: &ContentRef,
+        locator: SourceLocator,
+        staging: VerifiedStaging,
+    ) -> Result<ReplicaCommit> {
+        if staging.content().reference(&content.id)? != *content {
+            return Err(Error::Integrity);
+        }
+        let reused = self.publish_file(content, &locator.key, staging.path())?;
+        Ok(ReplicaCommit {
+            content: staging.content().clone(),
+            evidence_kind: if reused && matches!(self.key_layout, ObjectKeyLayout::SharedContent) {
+                ReplicaEvidenceKind::TrustedLocal
+            } else if reused {
+                ReplicaEvidenceKind::VerifiedRead
+            } else {
+                ReplicaEvidenceKind::VerifiedWrite
+            },
+            locator,
+            evidence: [("completion".into(), "file-and-parent-fsync".into())].into(),
+            reused,
         })
-        .await
-        .map_err(|_| Error::OutcomeUncertain)?
+    }
+
+    /// Stream into owned staging and publish through the regular replica commit.
+    pub fn publish_shared_reader(&self, mut input: impl Read) -> Result<ContentRef> {
+        use std::io::Write;
+        if !matches!(self.key_layout, ObjectKeyLayout::SharedContent) {
+            return Err(Error::UnsupportedCapability);
+        }
+        let mut tmp = tempfile::NamedTempFile::new_in(self.root())?;
+        let mut verify = ContentVerifier::default();
+        let mut buf = [0; 64 * 1024];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            verify.update(&buf[..n])?;
+            tmp.write_all(&buf[..n])?;
+        }
+        tmp.as_file().sync_all()?;
+        let verified = verify.finish();
+        let content = verified.preferred();
+        let owner = tmp.into_temp_path();
+        let staging = VerifiedStaging::from_owned_staging(owner.to_path_buf(), verified, owner);
+        self.commit_staging(&content, self.locator(&content)?, staging)?;
+        #[cfg(unix)]
+        self.record_shared_save(&content)?;
+        Ok(content)
     }
 
     async fn inspect_file(

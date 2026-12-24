@@ -5,14 +5,14 @@ const gtk = @import("gtk");
 const gobject = @import("gobject");
 const Application = @import("../class/application.zig").Application;
 const codex = @import("codex.zig");
-const Connector = struct { id: []const u8 = "", host_id: []const u8 = "", provider: []const u8 = "telegram", connection_ref: ?[]const u8 = null, enabled: bool = true, allowed_source_hosts: []const []const u8 = &.{} };
-const Route = struct { endpoint_id: []const u8 = "", thread_id: ?[]const u8 = null, connector_id: []const u8 = "", destination_ref: []const u8 = "current", enabled: bool = true };
+const Connector = struct { id: []const u8 = "", host_id: []const u8 = "", provider: []const u8 = "telegram", connection_ref: ?[]const u8 = null, enabled: bool = false, allowed_source_hosts: []const []const u8 = &.{} };
+const Route = struct { endpoint_id: []const u8 = "", thread_id: ?[]const u8 = null, connector_id: []const u8 = "", destination_ref: []const u8 = "current", enabled: bool = false };
 const Settings = struct { revision: u64 = 0, connectors: []const Connector = &.{}, routes: []const Route = &.{}, disabled_monitors: []const []const u8 = &.{} };
 const Stream = struct { id: []const u8, connector_id: []const u8, thread_id: []const u8, title: []const u8, return_host_id: []const u8, return_endpoint_id: []const u8, status: []const u8, error_code: ?[]const u8 = null };
 const Frame = struct { type: []const u8, response: struct { api: []const u8, request_id: []const u8, result: struct { kind: []const u8, code: ?[]const u8 = null, result: ?struct { kind: []const u8, host_id: ?[]const u8 = null, settings: ?Settings = null, streams: ?[]const Stream = null, code: ?[]const u8 = null } = null } } };
 const ConnectorFields = struct { id: *gtk.Entry, host: *gtk.ComboBoxText, provider: *gtk.ComboBoxText, enabled: *gtk.CheckButton, sources: *gtk.Entry, remove: *gtk.CheckButton };
 const RouteFields = struct { endpoint: *gtk.Entry, thread: *gtk.Entry, connector: *gtk.Entry, destination: *gtk.Entry, enabled: *gtk.CheckButton, remove: *gtk.CheckButton };
-const Monitor = struct { id: []const u8, enabled: *gtk.CheckButton };
+const Monitor = struct { id: []const u8, enabled: *gtk.CheckButton, selected: ?*gtk.CheckButton = null };
 const Phase = enum { settings, sources, save, streams, return_route };
 pub const Send = *const fn (?*anyopaque, []const u8) anyerror!void;
 pub const Panel = struct {
@@ -23,6 +23,9 @@ pub const Panel = struct {
     content: ?*gtk.Box = null,
     body: ?*gtk.Box = null,
     connector_box: ?*gtk.Box = null,
+    batch_connector: ?*gtk.Entry = null,
+    batch_destination: ?*gtk.Entry = null,
+    batch_enabled: ?*gtk.CheckButton = null,
     route_box: ?*gtk.Box = null,
     status: ?*gtk.Label = null,
     save: ?*gtk.Button = null,
@@ -46,7 +49,7 @@ pub const Panel = struct {
     sequence: u64 = 0,
     nonce: u64,
     pub fn init(a: std.mem.Allocator, app: *Application, send: Send, context: ?*anyopaque) Panel {
-        return .{ .allocator = a, .app = app, .send = send, .context = context, .strings = std.heap.ArenaAllocator.init(a), .nonce = std.crypto.random.int(u64) };
+        return .{ .allocator = a, .app = app, .send = send, .context = context, .strings = std.heap.ArenaAllocator.init(a), .nonce = @import("station_random.zig").int(u64) };
     }
     pub fn deinit(self: *Panel) void {
         self.clearPending();
@@ -82,7 +85,7 @@ pub const Panel = struct {
         return auxiliary.ContentLease.borrow(self.content.?.as(gtk.Widget));
     }
     fn z(self: *Panel, s: []const u8) [:0]const u8 {
-        return self.strings.allocator().dupeZ(u8, s) catch "";
+        return self.strings.allocator().dupeSentinel(u8, s, 0) catch "";
     }
     fn message(self: *Panel, s: []const u8) void {
         if (self.status) |l| l.setLabel(self.z(s));
@@ -268,6 +271,17 @@ pub const Panel = struct {
         const add = gtk.Button.newWithLabel("Add connector");
         connect(add, addConnectorClicked, self);
         body.append(add.as(gtk.Widget));
+        self.label(body, "Apply to selected endpoints");
+        self.label(body, "Direct Telegram replies use the original message for 24 hours. Topic replies return to the linked session. Unknown deliveries are never retried automatically.");
+        if (!self.sources().telegram.enabled) self.label(body, "Telegram is off on this Host. Check Telegram setup for the sender and allowed accounts.");
+        for (self.monitors.items) |*monitor| monitor.selected = self.check(body, monitor.id, false);
+        self.batch_connector = self.entry(body, "Connector name", "");
+        self.batch_destination = self.entry(body, "Destination name", "");
+        self.batch_enabled = self.check(body, "Send completions", false);
+        const apply = gtk.Button.newWithLabel("Apply to draft");
+        connect(apply, applyBatchClicked, self);
+        body.append(apply.as(gtk.Widget));
+        self.label(body, "Only endpoint defaults change. Session overrides stay in place. Save to apply the draft.");
         self.label(body, "Routes — leave session ID empty for all sessions");
         self.route_box = gtk.Box.new(.vertical, 12);
         body.append(self.route_box.?.as(gtk.Widget));
@@ -409,6 +423,32 @@ fn saveClicked(_: *gtk.Button, w: *Panel) callconv(.c) void {
 }
 fn addConnectorClicked(_: *gtk.Button, w: *Panel) callconv(.c) void {
     w.addConnector(.{});
+}
+fn applyBatchClicked(_: *gtk.Button, w: *Panel) callconv(.c) void {
+    const connector = text(w.batch_connector.?);
+    const destination = text(w.batch_destination.?);
+    const enabled = w.batch_enabled.?.getActive() != 0;
+    if (connector.len == 0 or destination.len == 0) return w.message("Choose a connector and destination first.");
+    for (w.connectors.items) |c| {
+        if (c.remove.getActive() == 0 and std.mem.eql(u8, text(c.id), connector)) break;
+    } else return w.message("Choose an existing connector.");
+    var applied = false;
+    for (w.monitors.items) |monitor| {
+        const selected = monitor.selected orelse continue;
+        if (selected.getActive() == 0) continue;
+        for (w.routes.items) |r| {
+            if (text(r.thread).len != 0 or !std.mem.eql(u8, text(r.endpoint), monitor.id) or
+                !std.mem.eql(u8, text(r.connector), connector) or !std.mem.eql(u8, text(r.destination), destination)) continue;
+            r.enabled.setActive(@intFromBool(enabled));
+            r.remove.setActive(0);
+            break;
+        } else w.addRoute(.{ .endpoint_id = monitor.id, .connector_id = connector, .destination_ref = destination, .enabled = enabled });
+        selected.setActive(0);
+        applied = true;
+    }
+    if (!applied) return w.message("Select at least one endpoint.");
+    w.batch_enabled.?.setActive(0);
+    w.message("Endpoint defaults updated in draft. Save to apply.");
 }
 fn addRouteClicked(_: *gtk.Button, w: *Panel) callconv(.c) void {
     w.addRoute(.{});

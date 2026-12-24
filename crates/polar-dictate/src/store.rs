@@ -14,6 +14,7 @@ pub trait DictateStore: Send + Sync {
     }
     async fn create(&self, recording: Recording) -> Result<Recording>;
     async fn get(&self, id: &str) -> Result<Recording>;
+    async fn setup_trial_verified(&self) -> Result<bool>;
     async fn usage(&self) -> Result<crate::StorageUsage>;
     async fn list(&self, offset: u32, limit: u32) -> Result<Vec<Recording>>;
     async fn append(&self, block: AudioBlock) -> Result<SaveReceipt>;

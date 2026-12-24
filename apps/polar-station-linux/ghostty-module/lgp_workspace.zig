@@ -2,6 +2,8 @@
 //! state, network loop, terminal application, or screen-scraping lives here.
 //! The executor owns DisplaySurface; this adapter only borrows it until the
 //! matching physical retirement callback and owns native inputs/browsers.
+
+const global = @import("../../../global.zig");
 const std = @import("std");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
@@ -18,9 +20,7 @@ const graphics = @import("graphics_surface.zig");
 const dictate_module = @import("dictate.zig");
 const Content = @import("station_content.zig").Content;
 const Hooks = @import("native_content_hooks.zig").Hooks;
-const c = @cImport({
-    @cInclude("polar_station_desktop_client.h");
-});
+const c = @import("polar_station_c");
 const Value = std.json.Value;
 const Composer = @import("input_bar.zig").InputBar;
 const Browser = @import("input_bar.zig").Browser;
@@ -31,9 +31,12 @@ pub const EnsureTerminalFn = *const fn (?*anyopaque,*NativeWindow,[]const u8,[]c
 pub const TerminalStateFn = *const fn (?*anyopaque,*NativeWindow,[]const u8,[]const u8,[]const u8) TerminalViewState;
 pub const OpenFn = *const fn (?*anyopaque, *NativeWindow, Content, ?[]const u8) anyerror!void;
 
+const composer_reserved_height = 40;
+
 /// Called by native Window.init before any GLArea or terminal is created.
 /// The content root must never be unparented from a Surface render callback.
 pub fn prepareWindow(host: *NativeWindow) void {
+    host.setExpandedWorkspaceLayout(null);
     @import("main.zig").installNativeResizeObserver(host);
     const main = host.as(adw.ApplicationWindow);
     const content = main.getContent() orelse return;
@@ -45,12 +48,35 @@ pub fn prepareWindow(host: *NativeWindow) void {
     content.as(gobject.Object).unref();
     // The editor grows over content, never resizing the terminal and its selection.
     const reservation = gtk.Box.new(.vertical, 0);
-    reservation.as(gtk.Widget).setSizeRequest(-1,40);
+    reservation.as(gtk.Widget).setSizeRequest(-1, composer_reserved_height);
     column.append(reservation.as(gtk.Widget));
     const overlay = gtk.Overlay.new();
     overlay.setChild(column.as(gtk.Widget));
     main.setContent(overlay.as(gtk.Widget));
-    host.as(gobject.Object).setData("polar-station-composer-host", overlay);
+    const composers = gtk.Overlay.new();
+    composers.as(gtk.Widget).setValign(.end);
+    overlay.addOverlay(composers.as(gtk.Widget));
+    overlay.setMeasureOverlay(composers.as(gtk.Widget), 0);
+    host.as(gobject.Object).setData("polar-station-composer-host", composers);
+    host.as(gobject.Object).setData("polar-station-composer-reservation", reservation);
+}
+
+pub fn coveredContentHeight(host: *NativeWindow) c_int {
+    const content = host.getTabView().as(gtk.Widget);
+    const ptr = host.as(gobject.Object).getData("polar-station-composer-reservation") orelse return content.getHeight();
+    const reservation: *gtk.Widget = @ptrCast(@alignCast(ptr));
+    return content.getHeight() + if (reservation.getVisible() != 0) reservation.getHeight() else content.getMarginBottom();
+}
+
+pub fn coverWindowComposer(host: *NativeWindow, covered: bool) void {
+    // The full-height overlay can use the composer's space. Keep the underlying
+    // Tab at its normal size so a hidden terminal never publishes a taller grid.
+    host.getTabView().as(gtk.Widget).setMarginBottom(if (covered) composer_reserved_height else 0);
+    for ([_][:0]const u8{ "polar-station-composer-host", "polar-station-composer-reservation" }) |key| {
+        const ptr = host.as(gobject.Object).getData(key.ptr) orelse continue;
+        const widget: *gtk.Widget = @ptrCast(@alignCast(ptr));
+        widget.setVisible(@intFromBool(!covered));
+    }
 }
 
 pub const Workspace = struct {
@@ -83,20 +109,20 @@ pub const Workspace = struct {
     flush_timer: c_uint = 0,
     draft_timer: c_uint = 0,
     draft_persistence_failed:bool=false,
-    clock: std.time.Timer,
+    clock: std.Io.Clock.Timestamp,
     dictate_submit_editor:?*gtk.TextView=null,
 
 
     pub fn portableIdeaSources(self:*Workspace,a:std.mem.Allocator) !Value {
-        var map=std.json.ObjectMap.init(a);
+        var map=std.json.ObjectMap{};
         var iterator=self.panes.valueIterator();
-        while(iterator.next())|entry|if(entry.*.portable_sources)|paths|{try map.put(entry.*.content.view_id,paths.value);};
+        while(iterator.next())|entry|if(entry.*.portable_sources)|paths|{try map.put(a, entry.*.content.view_id,paths.value);};
         return .{.object=map};
     }
     pub fn create(allocator: std.mem.Allocator, app: *Application, send: SendFn, open: OpenFn, context: ?*anyopaque) !*Workspace {
         const self = try allocator.create(Workspace);
         errdefer allocator.destroy(self);
-        const clock = try std.time.Timer.start();
+        const clock = std.Io.Clock.Timestamp.now(global.io(), .awake);
         const engine = c.polar_station_input_new() orelse return error.LgpEngineUnavailable;
         errdefer c.polar_station_input_free(engine);
         const dictate = try dictate_module.Controller.create();
@@ -280,6 +306,11 @@ pub const Workspace = struct {
         var composers = self.composers.valueIterator();
         while (composers.next()) |composer| composer.*.refreshDictate();
     }
+    pub fn refreshPaneLabels(self: *Workspace) void {
+        var panels = self.composers.valueIterator();
+        while (panels.next()) |panel| panel.*.refreshPaneLabel();
+    }
+
     pub fn windowRemoved(self: *Workspace, window: *NativeWindow) void {
         // Executor retires Pane observers first; only then unmount its editor.
         while (true) {
@@ -308,7 +339,7 @@ pub const Workspace = struct {
         while (it.next()) |composer| composer.*.setSendMode(modified);
     }
     pub fn hooks(self: *Workspace) Hooks {
-        return .{ .context = self, .on_created = paneCreated, .on_retired = paneRetired, .on_selected = paneSelected, .on_activated = paneActivated, .on_deselected = paneDeselected, .on_non_input = nonInputSelected };
+        return .{ .context = self, .on_created = paneCreated, .on_retired = paneRetired, .on_selected = paneSelected, .on_activated = paneActivated, .on_deselected = paneDeselected, .on_seed_file = seedFile, .on_non_input = nonInputSelected };
     }
     pub fn disconnected(self: *Workspace, generation: u64) void {
         if (generation < self.generation) return;
@@ -334,6 +365,7 @@ pub const Workspace = struct {
             return false; // Existing Codex surfaces also observe these frames.
         }
         if (!std.mem.eql(u8, kind, "extension_event") and !std.mem.eql(u8, kind, "extension_response")) return false;
+        if (std.mem.eql(u8, string(field(parsed.value, "response") orelse .null, "extension") orelse "", "polar.station.workspace-tabs")) return true;
         var composers = self.composers.valueIterator();
         while (composers.next()) |composer| composer.*.inquiryEnvironment();
         self.input(.{ .type = "frame", .generation = generation, .frame = parsed.value });
@@ -354,6 +386,11 @@ pub const Workspace = struct {
         errdefer composer.destroy();
         try self.composers.put(self.allocator, composer.id, composer);
         return composer;
+    }
+    pub fn applyColumbus(self:*Workspace,pane:[]const u8,payload:[:0]const u8) bool {
+        const entry=self.panes.get(pane) orelse return false;
+        const widget=entry.display.graphics_widget orelse return false;
+        graphics.command(widget,"open_columbus",payload);return true;
     }
     pub fn ideaInstruction(self:*Workspace,host:*NativeWindow,edit:bool) bool {
         var it=self.composers.valueIterator();
@@ -390,7 +427,7 @@ pub const Workspace = struct {
         const window = self.app.as(gtk.Application).getActiveWindow() orelse return;
         const host = gobject.ext.cast(NativeWindow, window.as(gobject.Object)) orelse return;
         const composer = self.ensureWindow(host) catch return;
-        Composer.chooseClicked(composer.target, composer);
+        composer.presentChat(null);
     }
     fn paneDeselected(context: ?*anyopaque, host: *NativeWindow, pane: []const u8, target: []const u8, session: []const u8) void {
         const self: *Workspace = @ptrCast(@alignCast(context orelse return));
@@ -398,14 +435,23 @@ pub const Workspace = struct {
         composer.commitDraft();
         self.input(.{ .type="select_terminal", .window_id=composer.id, .pane_id=pane, .target_id=target, .session_id=session });
     }
+    fn seedFile(context: ?*anyopaque, host: *NativeWindow, pane: []const u8) void {
+        const self: *Workspace = @ptrCast(@alignCast(context orelse return));
+        const bar = self.ensureWindow(host) catch return;
+        const lease = field((bar.metadata orelse return).value, "generic_lease") orelse return;
+        self.input(.{ .type = "seed_file", .window_id = bar.id, .pane_id = pane, .lease = lease });
+    }
     fn nonInputSelected(context: ?*anyopaque, host: *NativeWindow, pane: []const u8) void {
         const self: *Workspace = @ptrCast(@alignCast(context orelse return));
         const composer = self.ensureWindow(host) catch return;
         composer.commitDraft();
-        self.input(.{ .type="select_non_input", .window_id=composer.id, .pane_id=pane });
+        if (@import("main.zig").filePane(host,pane)) |file| {
+            self.input(.{ .type="select_file", .window_id=composer.id, .pane_id=pane,
+                .mode=file.barMode(), .host=file.hostID(), .origin=if(file.historyActive()) file.origin() else null });
+        } else self.input(.{ .type="select_non_input", .window_id=composer.id, .pane_id=pane });
     }
     fn paneCreated(context: ?*anyopaque, pane: []const u8, window: []const u8, host: *NativeWindow, content: Content, display: *DisplaySurface) void {
-        if (content.kind == .local_diagnostics or content.kind == .remote_hosts or content.kind == .settings_text) return;
+        if (content.kind == .local_diagnostics or content.kind == .remote_hosts or content.kind == .settings_text or content.kind == .settings_pane) return;
         const self: *Workspace = @ptrCast(@alignCast(context orelse return));
         if (self.panes.get(pane)) |previous| paneRetired(context, pane, previous.display);
         const entry = Entry.create(self, pane, window, host, content, display) catch {
@@ -483,7 +529,7 @@ pub const Workspace = struct {
         while (self.queue.items.len > 0) {
             const next = self.queue.orderedRemove(0);
             defer self.allocator.free(next);
-            const response = c.polar_station_input_dispatch_at(self.engine, next.ptr, next.len, self.clock.read() / std.time.ns_per_ms) orelse {
+            const response = c.polar_station_input_dispatch_at(self.engine, next.ptr, next.len, @as(u64, @intCast(self.clock.untilNow(global.io()).raw.toMilliseconds()))) orelse {
                 self.showError("LGP state unavailable");
                 continue;
             };
@@ -513,7 +559,7 @@ pub const Workspace = struct {
             for(effects) |effect| if(!std.mem.eql(u8,string(effect,"type") orelse "","inquiry")) {self.consume(effect);};
             if (self.timer != 0) { _ = glib.Source.remove(self.timer); self.timer = 0; }
             if (field(parsed.value, "next_deadline_ms")) |deadline| if (deadline == .integer) {
-                const now = self.clock.read() / std.time.ns_per_ms;
+                const now = @as(u64, @intCast(self.clock.untilNow(global.io()).raw.toMilliseconds()));
                 const due: u64 = @intCast(@max(0, deadline.integer));
                 self.timer = glib.timeoutAdd(@intCast(@min(std.math.maxInt(c_uint), @max(1, due -| now))), maintenance, self);
             };
@@ -521,7 +567,10 @@ pub const Workspace = struct {
     }
     fn consume(self: *Workspace, effect: Value) void {
         const kind = string(effect, "type") orelse return;
-        if (std.mem.eql(u8, kind, "insert_text")) {
+        if (std.mem.eql(u8, kind, "copy_send_text")) {
+            const composer = self.composers.get(string(effect, "window_id") orelse return) orelse return;
+            composer.copySendText(string(effect, "text") orelse return);
+        } else if (std.mem.eql(u8, kind, "insert_text")) {
             const lease=field(effect,"lease") orelse return;
             const composer=self.composers.get(string(lease,"window") orelse return) orelse return;
             composer.insertQuotedText(lease,string(effect,"text") orelse return);
@@ -577,7 +626,7 @@ pub const Workspace = struct {
             const entry = self.panes.get(string(effect, "pane_id") orelse return) orelse return;
             entry.hint_retry = boolean(effect, "retry");
             if (entry.reading_hint) |button| {
-                const label = self.allocator.dupeZ(u8, string(effect, "label") orelse "Back to latest") catch return;
+                const label = self.allocator.dupeSentinel(u8, string(effect, "label") orelse "Back to latest", 0) catch return;
                 defer self.allocator.free(label);
                 button.setLabel(label);
                 button.as(gtk.Widget).setVisible(@intFromBool(boolean(effect, "visible")));
@@ -593,11 +642,11 @@ pub const Workspace = struct {
         } else if (std.mem.eql(u8, kind, "idea_command") or std.mem.eql(u8,kind,"idea_locate_reference")) {
             const entry = self.panes.get(string(effect, "pane_id") orelse return) orelse return;
             if (entry.content.kind != .idea_tree or !std.mem.eql(u8, entry.content.view_id, string(effect, "view_id") orelse return)) return;
-            const action = self.allocator.dupeZ(u8, string(effect, "action") orelse "locate_reference") catch return;
+            const action = self.allocator.dupeSentinel(u8, string(effect, "action") orelse "locate_reference", 0) catch return;
             defer self.allocator.free(action);
             const reference_json = if (field(effect,"reference")) |ref| std.json.Stringify.valueAlloc(self.allocator,ref,.{}) catch return else null;
             defer if (reference_json) |bytes| self.allocator.free(bytes);
-            const query = self.allocator.dupeZ(u8, reference_json orelse string(effect, "query") orelse "") catch return;
+            const query = self.allocator.dupeSentinel(u8, reference_json orelse string(effect, "query") orelse "", 0) catch return;
             defer self.allocator.free(query);
             if (entry.display.graphics_widget) |widget| graphics.command(widget, action, query);
         } else if (std.mem.eql(u8, kind, "input_bar")) {
@@ -635,7 +684,7 @@ pub const Workspace = struct {
             const id=string(effect,"window_id") orelse return;
             self.markComposerTarget(id,null);
             if (self.composers.get(id)) |composer| composer.clearSelection();
-        } else if (std.mem.eql(u8, kind, "targets") or std.mem.eql(u8, kind, "channels") or std.mem.eql(u8, kind, "threads")) {
+        } else if (std.mem.eql(u8, kind, "chat_picker_ready") or std.mem.eql(u8, kind, "targets") or std.mem.eql(u8, kind, "channels") or std.mem.eql(u8, kind, "threads")) {
             if (self.browser) |browser| browser.consume(effect);
             var it = self.composers.valueIterator();
             while (it.next()) |composer| if (composer.*.picker) |picker| picker.consume(effect);
@@ -655,7 +704,7 @@ pub const Workspace = struct {
             self.open(self.context, composer.host, content, null) catch self.showError("Cannot open reference Thread");
         } else if (std.mem.eql(u8, kind, "copy_source")) {
             const entry = self.panes.get(string(effect, "pane_id") orelse return) orelse return;
-            const text = self.allocator.dupeZ(u8, string(effect, "text") orelse return) catch return;
+            const text = self.allocator.dupeSentinel(u8, string(effect, "text") orelse return, 0) catch return;
             defer self.allocator.free(text);
             entry.display.surface.as(gtk.Widget).getClipboard().setText(text);
         } else if (std.mem.eql(u8, kind, "activity")) {
@@ -692,7 +741,7 @@ pub const Workspace = struct {
         const self: *Workspace = @ptrCast(@alignCast(context orelse return 0));
         if (self.stopped) return 0;
         self.timer = 0;
-        self.input(.{ .type = "tick", .now_ms = self.clock.read() / std.time.ns_per_ms });
+        self.input(.{ .type = "tick", .now_ms = @as(u64, @intCast(self.clock.untilNow(global.io()).raw.toMilliseconds())) });
         return 0;
     }
     fn flush(context: ?*anyopaque) callconv(.c) c_int {
@@ -723,9 +772,9 @@ pub const Workspace = struct {
         return 0;
     }
     fn draftPath(self: *Workspace) ![]u8 {
-        const base = std.process.getEnvVarOwned(self.allocator, "XDG_STATE_HOME") catch |err| switch (err) {
-            error.EnvironmentVariableNotFound => blk: {
-                const home = try std.process.getEnvVarOwned(self.allocator, "HOME");
+        const base = global.environ().getAlloc(self.allocator, "XDG_STATE_HOME") catch |err| switch (err) {
+            error.EnvironmentVariableMissing => blk: {
+                const home = try global.environ().getAlloc(self.allocator, "HOME");
                 defer self.allocator.free(home);
                 break :blk try std.fs.path.join(self.allocator, &.{ home, ".local", "state" });
             },
@@ -751,23 +800,21 @@ pub const Workspace = struct {
         const path = try self.draftPath();
         defer self.allocator.free(path);
         const parent = std.fs.path.dirname(path) orelse return error.InvalidStateDirectory;
-        try std.fs.cwd().makePath(parent);
+        try std.Io.Dir.cwd().createDirPath(global.io(), parent);
         // Unique exclusive temporary file, never a predictable shared '.tmp'.
-        const tmp = try std.fmt.allocPrint(self.allocator, "{s}.{x}.tmp", .{ path, std.crypto.random.int(u64) });
+        const tmp = try std.fmt.allocPrint(self.allocator, "{s}.{x}.tmp", .{ path, @import("station_random.zig").int(u64) });
         defer self.allocator.free(tmp);
-        var file = try std.fs.createFileAbsolute(tmp, .{ .exclusive = true, .mode = 0o600 });
-        defer file.close();
-        errdefer std.fs.deleteFileAbsolute(tmp) catch {};
-        try file.writeAll(bytes);
-        try file.sync();
-        try std.fs.renameAbsolute(tmp, path);
+        const file = try std.Io.Dir.createFileAbsolute(global.io(), tmp, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer file.close(global.io());
+        errdefer std.Io.Dir.deleteFileAbsolute(global.io(), tmp) catch {};
+        try file.writeStreamingAll(global.io(), bytes);
+        try file.sync(global.io());
+        try std.Io.Dir.renameAbsolute(tmp, path, global.io());
     }
     fn restoreDrafts(self: *Workspace) void {
         const path = self.draftPath() catch return;
         defer self.allocator.free(path);
-        var file = std.fs.openFileAbsolute(path, .{}) catch return;
-        defer file.close();
-        const bytes = file.readToEndAlloc(self.allocator, 1024 * 1024) catch return;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(global.io(), path, self.allocator, .limited(1024 * 1024)) catch return;
         defer self.allocator.free(bytes);
         var parsed = std.json.parseFromSlice(Value, self.allocator, bytes, .{}) catch return;
         defer parsed.deinit();
@@ -1004,7 +1051,7 @@ pub const Entry = struct {
         } else if (std.mem.eql(u8, string(parsed.value, "kind") orelse "", "open_source")) {
             const path=string(parsed.value,"path") orelse return;
             if (!std.fs.path.isAbsolute(path)) return;
-            const filename=self.allocator.dupeZ(u8,path) catch return;
+            const filename=self.allocator.dupeSentinel(u8,path, 0) catch return;
             defer self.allocator.free(filename);
             const file=gio.File.newForPath(filename);defer file.as(gobject.Object).unref();
             const uri=file.getUri();defer glib.free(uri);
@@ -1131,7 +1178,7 @@ pub fn array(v: ?Value) []const Value {
     return if (x == .array) x.array.items else &.{};
 }
 pub fn setLabel(allocator: std.mem.Allocator, label: *gtk.Label, text: []const u8) void {
-    const z = allocator.dupeZ(u8, text) catch return;
+    const z = allocator.dupeSentinel(u8, text, 0) catch return;
     defer allocator.free(z);
     label.setLabel(z);
 }

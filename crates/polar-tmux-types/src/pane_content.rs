@@ -42,6 +42,7 @@ pub enum PaneContentCommandV1 {
     ObserveRecovery,
     UnobserveRecovery,
     ProbeRecovery,
+    Recover { action: crate::TerminalRecoveryActionV1 },
     Focus {
         focused: bool,
         sequence: u64,
@@ -91,6 +92,7 @@ impl PaneContentCommandV1 {
             | Self::Retire
             | Self::ObserveRecovery
             | Self::UnobserveRecovery
+            | Self::Recover { .. }
             | Self::ProbeRecovery
             | Self::DismissRecovery => Ok(()),
         }

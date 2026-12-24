@@ -31,10 +31,31 @@ pub struct CodexCompletion {
     pub origin: CodexCompletionOrigin,
     pub status: CodexCompletionStatus,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_title: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_verified: bool,
     pub created_at_ms: u64,
 }
 
 impl CodexCompletion {
+    /// Older records stored the outbound provider body as the Inbox summary.
+    pub fn notification_summary(&self) -> &str {
+        if self.summary.starts_with("Polar Station · ") && self.summary.contains("\nID：") {
+            match self.summary.split_once("\n\n").map(|(_, answer)| answer) {
+                Some("本轮已完成，未取得最终答复。") => {
+                    "The turn finished without a final reply."
+                }
+                Some("本轮执行失败，请在原会话查看详情。") => "The turn failed.",
+                Some("本轮执行已中断。") => "The turn was interrupted.",
+                Some(answer) => answer,
+                None => "",
+            }
+        } else {
+            &self.summary
+        }
+    }
+
     pub fn validate(&self) -> Result<(), InboxError> {
         validate_text(self.id.as_str(), 1, 128)?;
         let o = &self.origin;

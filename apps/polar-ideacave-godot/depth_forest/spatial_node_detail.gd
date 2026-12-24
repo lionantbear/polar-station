@@ -16,7 +16,6 @@ var base_points: Dictionary={}
 var base_bounds: Dictionary={}
 var base_edges: Array=[]
 var base_atlas_points:Dictionary={}
-var base_cache: Dictionary={}
 var effect: Tween
 const PIXELS_PER_UNIT:=44.0
 var dimensions:=DIMENSIONS
@@ -86,6 +85,8 @@ func setup(owner_app) -> void:
 	var close: Button=column.get_child(0)
 	for connection in close.pressed.get_connections():close.pressed.disconnect(connection.callable)
 	close.hide()
+
+func _build_detail_surfaces() -> void:
 	shell=Plaque.new();shell.dimensions=DIMENSIONS;shell.title="";add_child(shell)
 	shell.title_label.hide();shell.glyph_label.hide();shell.skin.rotation=Vector3.ZERO
 	shell.set_selected(true,true)
@@ -120,6 +121,15 @@ func setup(owner_app) -> void:
 	attachment=MeshInstance3D.new();forest.world.add_child(attachment);attachment.hide()
 	attachment_material=StandardMaterial3D.new();attachment_material.shading_mode=BaseMaterial3D.SHADING_MODE_UNSHADED;attachment_material.albedo_color=Color("73c7d4");attachment_material.no_depth_test=false;attachment.material_override=attachment_material
 
+	# Components created after a theme change inherit the current browser appearance.
+	var owner_node: Node = app
+	while owner_node != null and not owner_node.has_meta("polar_visual_theme_state"):
+		owner_node = owner_node.get_parent()
+	if owner_node != null:
+		var visual = owner_node.get_meta("polar_visual_theme_state")
+		for branch in [shell,surface,departing_surface,annotations,attachment]:
+			preload("res://itree_theme_adapter.gd")._apply_node(branch,visual)
+
 func _escape(value: String) -> String:
 	return value.replace("[","[lb]")
 
@@ -137,6 +147,9 @@ func _property_text(value) -> String:
 var _rendered_id := ""
 
 func _content(record: Dictionary) -> void:
+	if app.model.has_method("detail_record"):
+		var detail:Dictionary=app.model.detail_record(focus_id)
+		if not detail.is_empty():record=detail
 	var saved_scroll: float=app.reader_text.get_v_scroll_bar().value if _rendered_id==focus_id else 0.0
 	_rendered_id=focus_id
 	var title:=_escape(str(record.title));var description:=str(record.get("description",""))
@@ -160,7 +173,7 @@ func _content(record: Dictionary) -> void:
 
 func _restore_geometry() -> void:
 	if base_points.is_empty():return
-	forest.points=base_points.duplicate();forest.bounds=base_bounds.duplicate();forest.edge_paths=base_edges.duplicate(true);forest._route_cache=base_cache.duplicate(true)
+	forest.points=base_points.duplicate();forest.bounds=base_bounds.duplicate();forest.edge_paths=base_edges.duplicate(true)
 	forest.visible_nodes.clear()
 	for id in forest.plaques_3d:
 		var card=forest.plaques_3d[id]
@@ -439,6 +452,7 @@ func _refresh_camera() -> void:
 
 func present(id: String,animate: bool=true) -> void:
 	if not forest.points.has(id):return
+	if shell == null:_build_detail_surfaces()
 	if active and id==focus_id and animating():return
 	var opening:=not active;var changed:=id!=focus_id
 	var departing_id:=focus_id
@@ -451,7 +465,7 @@ func present(id: String,animate: bool=true) -> void:
 	if changed or opening:last_navigation_ms=Time.get_ticks_msec()
 	if effect and effect.is_valid():effect.kill()
 	if opening:
-		base_points=forest.points.duplicate();base_bounds=forest.bounds.duplicate();base_edges=forest.edge_paths.duplicate(true);base_cache=forest._route_cache.duplicate(true);base_atlas_points=forest.star_atlas.world_points;saved_direction=forest.view_direction;layout_key=""
+		base_points=forest.points.duplicate();base_bounds=forest.bounds.duplicate();base_edges=forest.edge_paths.duplicate(true);base_atlas_points=forest.star_atlas.world_points;saved_direction=forest.view_direction;layout_key=""
 
 	active=true;forest.detail_active=true;focus_id=id;forest.overview_mode=false;forest.relation_mode=false;forest.relation_overlay.hide();tooltip.hide()
 	var fresh:=_build_context()
@@ -567,7 +581,7 @@ func present(id: String,animate: bool=true) -> void:
 		# Tween runs after Node processing. Install the initial detail visibility
 		# now, so the next render does not rebuild/draw the entire restored forest.
 		frame.call(0.0)
-		effect=create_tween().set_trans(Tween.TRANS_LINEAR);effect.tween_method(frame,0.0,1.0,.09 if rapid else .18);effect.finished.connect(app._trace_state)
+		effect=create_tween().set_trans(Tween.TRANS_LINEAR);effect.tween_method(frame,0.0,1.0,.09 if rapid else .18);effect.finished.connect(app._publish_browser_state)
 
 func _settle() -> void:
 	if effect and effect.is_valid() and effect.is_running():effect.custom_step(10)

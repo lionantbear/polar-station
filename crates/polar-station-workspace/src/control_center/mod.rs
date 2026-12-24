@@ -1,5 +1,5 @@
 mod action;
-mod native_action;
+pub(crate) mod native_action;
 mod attention;
 mod intent;
 mod projection;
@@ -22,7 +22,7 @@ pub use projection::{
     WorkspaceMapProjection, WorkspaceSshTargetEditorProjection, CONTROL_CENTER_SCHEMA_VERSION,
 };
 pub use session_library::{
-    project_agent_catalog, AgentCatalogInput, AgentCatalogRow,
+    project_agent_catalog, project_session_list, AgentCatalogInput, AgentCatalogRow, SessionListInput,
     PaneSessionPresence, SessionAssignmentActions, SessionDiscoveryStatus, SessionFact, SessionKind,
     SessionLibraryProjection, SessionRowProjection, SessionSection, SessionSectionProjection,
     SessionSectionState, SessionTargetFact,
@@ -47,6 +47,8 @@ pub use tool_preparation::{ToolSetupCopy,tool_setup_copy};
 pub mod diagnostics_engine;
 
 mod settings_navigation;
+mod voice_menu;
+pub use voice_menu::VoiceMenuFacts;
 pub mod workspace_manager;
 pub use settings_navigation::{SettingsNavigation, SettingsNavigationInput, SettingsNavigationView, SettingsRoute};
 

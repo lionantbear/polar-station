@@ -9,15 +9,25 @@ publish = false
 crate-type = ["rlib"]
 
 [features]
-test-support = []
 default = ["codex-control", "telegram-channel"]
-codex-control = ["dep:codex-app-server-client", "dep:codex-app-server-protocol"]
-telegram-channel = ["codex-control", "dep:polar-telegram", "dep:polar-vault"]
+codex-control = ["dep:lru", "dep:caseless", "dep:codex-app-server-protocol"]
+telegram-channel = ["codex-control", "dep:polar-connector-runtime", "dep:polar-telegram", "dep:polar-vault"]
 
 [dependencies]
+lru = { workspace = true, optional = true }
+polar-backend-profile.workspace = true
+polar-voice-provider-openai-compatible.workspace = true
+polar-voice-profile.workspace = true
+polar-inhouse-model.workspace = true
+polar-connector-runtime = { path = "../polar-connector-runtime", default-features = false, features = ["notify"], optional = true }
+polar-station-codex-inputs.workspace = true
+uuid.workspace = true
+polar-ideacave.workspace = true
+polar-ideacave-ledger.workspace = true
+polar-inhouse-backend-codex.workspace = true
 polar-ssh = { workspace = true, features = ["runtime"] }
 polar-identity.workspace = true
-polar-station-client.workspace = true
+polar-station-client = { workspace = true, features = ["desktop"] }
 polar-station-session.workspace = true
 time.workspace = true
 polar-local-access-runtime.workspace = true
@@ -28,9 +38,10 @@ async-trait.workspace = true
 polar-vault = { workspace = true, optional = true }
 axum.workspace = true
 base64 = "0.22"
+caseless = { version = "0.2.2", optional = true }
 clap.workspace = true
-codex-app-server-client = { workspace = true, optional = true }
 codex-app-server-protocol = { workspace = true, optional = true }
+dirs = "6"
 futures-util = "0.3"
 mdns-sd = "0.20.2"
 rand_core.workspace = true
@@ -51,6 +62,7 @@ polar-dictate = { workspace = true, features = ["runtime"] }
 polar-dictate-store-sqlite.workspace = true
 polar-transcreation.workspace = true
 polar-inhouse-contract.workspace = true
+polar-inhouse-prompt.workspace = true
 polar-inhouse-backend-adam.workspace = true
 codex-login.workspace = true
 codex-config.workspace = true
@@ -82,5 +94,9 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
 
 [target.'cfg(unix)'.dependencies]
+polar-ideacave-runtime = { path = "../polar-ideacave-runtime", default-features = false }
+polar-cas.workspace = true
 libc = "0.2"
+
+polar-ideacave-presentation.workspace = true
 

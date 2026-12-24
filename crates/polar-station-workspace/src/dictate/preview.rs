@@ -19,11 +19,28 @@ impl PreviewAction {
     }
 }
 
-pub(super) fn timeout_copy(code: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn failure_copy(code: &str) -> Option<(&'static str, &'static str)> {
+    use polar_dictate::CaptureInterruption;
+    let code = code.split(':').next().unwrap_or(code);
+    if let Some(reason) = CaptureInterruption::from_code(code) {
+        let detail = match reason {
+            CaptureInterruption::Disconnected => "The microphone disconnected during recording.",
+            CaptureInterruption::RecoveryFailed => "The microphone could not resume after an audio device change.",
+            CaptureInterruption::CaptureFailed => "Audio input stopped before recording finished.",
+        };
+        return Some(("Recording interrupted", detail));
+    }
     match code {
+        "voice.input_device_missing" => Some(("Microphone unavailable", "Connect the selected microphone or change the input device.")),
+        "voice.input_signal_stuck" => Some(("Input signal abnormal", "The input stayed at one level. Check the microphone and record again.")),
+        "voice.transcription_empty" => Some(("No transcript returned", "The service returned no words for this recording.")),
         "voice.audio_connection_timeout" => Some((
             "Audio connection timed out",
             "The audio connection could not be established.",
+        )),
+        "voice.audio_connection_lost" => Some((
+            "Audio connection closed",
+            "The audio connection closed before the recording was sent.",
         )),
         "voice.final_transcript_timeout" => Some((
             "Final transcript timed out",

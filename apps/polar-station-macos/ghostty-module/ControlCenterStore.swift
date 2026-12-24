@@ -1,6 +1,7 @@
 import AppKit
 import CPolarStationDesktopClient
 import Combine
+import CryptoKit
 import Foundation
 import PolarTmuxHostClient
 import PolarTmuxMacUI
@@ -9,9 +10,10 @@ import UserNotifications
 @MainActor
 struct SessionCreationContext {
     let validate: (Int) -> String?
-    let complete: ([SessionRowProjectionV1.Identity]) -> Void
+    let complete: ([SessionRowProjectionV1.Identity], Bool) async -> String?
     let release: () -> Void
     var contains: (SessionRowProjectionV1.Identity) -> Bool = { _ in false }
+
 }
 
 /// Thin application state for the native Control Center renderer.
@@ -23,16 +25,19 @@ final class ControlCenterStore: ObservableObject {
     let resourceEditor = ResourceEditorInteraction()
     @Published var sessionCreationRecovery: AgentSessionResumeV1?
     private var creationRequestIDs: [Data: String] = [:]
-    func prepareSessionEditor() -> SessionCreationSubmit {
-        let captured = prepareSessionCreation?()
-        creationRequestIDs.removeAll()
+    func prepareSessionEditor(workspaceID: String?, tabID: String?) -> SessionCreationSubmit {
+        let captured = prepareSessionCreation?(workspaceID, tabID)
         return { [weak self] intent, completion in
+            guard let captured else {
+                completion("The Tab that opened Add Session is unavailable.", [])
+                return
+            }
             var completed: [String] = []
             self?.submitHostIntent(intent.operation, completion: { error in completion(error, completed) },
                 preparedCreation: captured, completedThreads: { completed.append(contentsOf: $0) })
         }
     }
-    var prepareSessionCreation: (@MainActor () -> SessionCreationContext?)?
+    var prepareSessionCreation: (@MainActor (String?, String?) -> SessionCreationContext?)?
     typealias IntentSink =
         @MainActor (ControlCenterIntentV1) -> Void
     typealias ProjectionSink =
@@ -45,7 +50,7 @@ final class ControlCenterStore: ObservableObject {
         @MainActor (PolarTmuxSessionFeedUpdate) -> Void
     typealias WorkspaceRelaySink =
         @MainActor (PolarTmuxJSONValue) async -> PolarTmuxJSONValue
-    typealias SettingsProjectionSink = @MainActor (SettingsProjectionV1) -> Void
+    typealias SettingsProjectionSink = @MainActor (SettingsProjectionV1, SettingsProjectionV1?) -> Void
     typealias InboxPageSink = @MainActor (InboxPageV1) -> Void
     typealias InboxDeliverySink = @MainActor (
         TerminalOriginHandleV1,
@@ -73,6 +78,7 @@ final class ControlCenterStore: ObservableObject {
     @Published private(set) var isResourcesLoading = false
     @Published private(set) var resourcesError: String?
     @Published private(set) var resourceLogTail: ResourceLogTailV1?
+    @Published private(set) var columbusRevision: UInt64 = 0
     @Published private(set) var codexStateRevision: UInt64 = 0
     @Published private(set) var messagesSettings: ImessageSenderSettingsV1?
     @Published private(set) var messagesStatus: NotificationSenderStatusV1?
@@ -80,17 +86,23 @@ final class ControlCenterStore: ObservableObject {
     @Published private(set) var isMessagesLoading = false
     @Published private(set) var settingsProjection: SettingsProjectionV1? = .init()
     @Published private(set) var settingsError: String?
+    @Published private(set) var tmuxStatusWarning: String?
     @Published private(set) var settingsProviderTestResult: String?
     @Published private(set) var codexNotifyStatus: CodexNotifyConfigStateV1?
-    @Published private(set) var inboxPage: InboxPageV1 = .init(
-        messages: [],
-        nextBeforeCreatedAtMilliseconds: nil,
-        unreadCount: 0
-    )
+    @Published private(set) var inboxMessages: [InboxMessageProjectionV1] = []
     @Published private(set) var inboxError: String?
-    @Published private(set) var focusedInboxMessageID: String?
-    @Published private(set) var isInboxLoading = false
-    @Published private(set) var isSettingsLoading = false
+    @Published private var pendingNoticeIDs: Set<String> = []
+    @Published private var editingNotice = false
+    var isInboxLoading: Bool { editingNotice || !pendingNoticeIDs.isEmpty }
+    var openNoticeIDs: @MainActor () -> Set<String> = { [] }
+    private var pendingMapWidth: UInt16?
+    @Published private(set) var isSettingsLoading = false {
+        didSet {
+            guard !isSettingsLoading, let width = pendingMapWidth else { return }
+            pendingMapWidth = nil
+            saveMapWidth(width)
+        }
+    }
     @Published private(set) var backendAvailability:
         PolarStationBackendAvailability = .starting
 
@@ -117,11 +129,12 @@ final class ControlCenterStore: ObservableObject {
     private let frontendSessionID: String
     private var intentSink: IntentSink
     private var projectionSink: ProjectionSink = { _ in }
+    var replaceLostBindings: (@MainActor (SessionReplacementSelectionV1) async throws -> Bool)?
     private var nativeIntentSink: NativeIntentSink = { _, completion in
         completion?("The native Workspace runtime is not ready.")
     }
     private var sessionFeedSink: SessionFeedSink = { _ in }
-    private var settingsProjectionSink: SettingsProjectionSink = { _ in }
+    private var settingsProjectionSink: SettingsProjectionSink = { _, _ in }
     private var inboxPageSink: InboxPageSink = { _ in }
     private var inboxDeliverySink: InboxDeliverySink = { _, _, _, completion in
         completion("The native Pane runtime is not ready.")
@@ -135,10 +148,12 @@ final class ControlCenterStore: ObservableObject {
 
     private var backendSessionStarted = false
     private var hostIsReady: Bool
+    // The app has one shared store, even with multiple workspace windows.
+    private var handledStartupKeys = false
+    private var startupNotification: Task<Void, Never>?
     private var projectionLoadInFlight = false
     private var reloadAfterCurrentProjectionLoad = false
     private var reloadAfterCurrentResourcesLoad = false
-    private var reloadAfterCurrentInboxLoad = false
     private var resourcesLoadRequested = false
     private var backendSessionHandlersInstalled = false
     private var lastApplicationStateRevisions:
@@ -174,13 +189,20 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    private var lastTabLayout: (id: String, revision: UInt64)?
+
+    func publishTabLayout(id: String, revision: UInt64) {
+        guard lastTabLayout?.id != id || lastTabLayout?.revision != revision else { return }
+        lastTabLayout = (id, revision)
+        Task { [backendSession] in await backendSession.workspaceTabsChanged(id: id, revision: revision) }
+    }
+
     func setNativeLayoutView(
         _ view: NativeWorkspaceLayoutView?
     ) {
         guard nativeLayoutView != view else { return }
         nativeLayoutView = view
-        let update = PolarTmuxSessionFeedUpdate.snapshot(.init(epoch: "native-layout", revision: 0, sessions: Array(sessionRuntime.values)))
-        if shouldSynchronizeInbox(for: update) { loadInbox() }
+        observeInboxAttention()
     }
 
     func setNativeIntentSink(
@@ -200,7 +222,7 @@ final class ControlCenterStore: ObservableObject {
     ) {
         self.settingsProjectionSink = settingsProjectionSink
         if let settingsProjection {
-            settingsProjectionSink(settingsProjection)
+            settingsProjectionSink(settingsProjection, nil)
         }
     }
 
@@ -210,11 +232,6 @@ final class ControlCenterStore: ObservableObject {
 
     func setInboxPageSink(_ sink: @escaping InboxPageSink) {
         inboxPageSink = sink
-        sink(inboxPage)
-    }
-
-    func focusInboxMessage(_ messageID: String?) {
-        focusedInboxMessageID = messageID
     }
 
     func setWorkspaceRelaySink(
@@ -319,6 +336,7 @@ final class ControlCenterStore: ObservableObject {
 
     @Published var resourceFilePrefill:ResourceFileAccessV1?
     var requestFileMapping:(()->Void)?
+    var requestRemoteDirectory: ((StationPaneContentV1.FileBrowserLocation) -> Void)?
     private let resourceFileFlow = SharedResourceFileOpen()
     private let resourceFilePresentation = PolarStationFileOpenPresentation()
     func bindResourceFileWindow(_ window:NSWindow) {
@@ -360,6 +378,11 @@ final class ControlCenterStore: ObservableObject {
                         }catch{fileOpenInput(["type":"failed","request_id":id,"message":error.localizedDescription])}
                     }
                 }catch{fileOpenInput(["type":"failed","request_id":id,"message":error.localizedDescription])}
+            case "browse_remote_directory":
+                if let location = effect["location"] as? [String: String],
+                   let target = location["target_id"], let path = location["path"] {
+                    requestRemoteDirectory?(.init(targetID: target, path: path))
+                }
             case "start_resource":if let id=effect["resource_id"] as? String{restartResource(id)}
             case "create_mapping":
                 if let access=effect["access"],let data=try? JSONSerialization.data(withJSONObject:access),let prefill=try? JSONDecoder().decode(ResourceFileAccessV1.self,from:data){resourceEditor.prefill(requestID:effect["request_id"] as? String ?? "",access:prefill);resourceFilePrefill=prefill;requestFileMapping?()}
@@ -490,32 +513,35 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
-    func loadInbox() {
-        guard hostIsReady else { return }
-        guard !isInboxLoading else {
-            reloadAfterCurrentInboxLoad = true
-            return
-        }
-        isInboxLoading = true
+    func loadInboxMessage(_ id: String) {
+        guard hostIsReady, pendingNoticeIDs.insert(id).inserted else { return }
+        let socket = selectedBackendSocket
+        let open = openNoticeIDs()
+        inboxMessages.removeAll { $0.id.rawValue == id || !open.contains($0.id.rawValue) }
         inboxError = nil
         Task {
-            defer { finishInboxLoad() }
+            defer { pendingNoticeIDs.remove(id) }
             do {
                 let response = try await backendSession.requestInbox(.init(
-                    requestID: requestID(),
-                    command: .getPage(before: nil, limit: 100)
+                    requestID: requestID(), command: .getMessage(messageID: InboxMessageIDV1(id))
                 ))
+                guard selectedBackendSocket == socket, openNoticeIDs().contains(id) else { return }
+                if case .message(let message) = response.result, message.id.rawValue != id { return }
                 acceptInbox(response)
-            } catch { inboxError = error.localizedDescription }
+            } catch {
+                if selectedBackendSocket == socket, openNoticeIDs().contains(id) {
+                    inboxError = error.localizedDescription
+                }
+            }
         }
     }
 
     func replyToInboxMessage(_ message: InboxMessageProjectionV1, reply: String) {
         guard hostIsReady, !isInboxLoading else { return }
-        isInboxLoading = true
+        editingNotice = true
         inboxError = nil
         Task {
-            defer { finishInboxLoad() }
+            defer { editingNotice = false }
             do {
                 acceptInbox(try await backendSession.requestInbox(.init(
                     requestID: requestID(),
@@ -525,20 +551,20 @@ final class ControlCenterStore: ObservableObject {
                         reply: reply
                     )
                 )))
-                loadInbox()
             } catch { inboxError = error.localizedDescription }
         }
     }
 
     func approveInboxMessage(_ message: InboxMessageProjectionV1) {
         guard hostIsReady, !isInboxLoading, message.draftStatus == .ready else { return }
-        isInboxLoading = true
+        editingNotice = true
         inboxError = nil
+        let socket = selectedBackendSocket
         let mode = settingsProjection?.appearance.terminalDeliveryMode ?? .insert
         Task {
-            defer { finishInboxLoad() }
+            defer { editingNotice = false }
             do {
-                acceptInbox(try await backendSession.requestInbox(.init(
+                let response = try await backendSession.requestInbox(.init(
                     requestID: requestID(),
                     command: .approve(
                         messageID: message.id,
@@ -546,17 +572,19 @@ final class ControlCenterStore: ObservableObject {
                         deliveryMode: mode,
                         approvalNonce: "approval-\(UUID().uuidString.lowercased())"
                     )
-                )))
+                ))
+                guard selectedBackendSocket == socket else { return }
+                acceptInbox(response, approval: message)
             } catch { inboxError = error.localizedDescription }
         }
     }
 
     func editInboxDraft(_ message: InboxMessageProjectionV1, draft: String) {
         guard hostIsReady, !isInboxLoading, message.draftStatus == .ready else { return }
-        isInboxLoading = true
+        editingNotice = true
         inboxError = nil
         Task {
-            defer { finishInboxLoad() }
+            defer { editingNotice = false }
             do {
                 acceptInbox(try await backendSession.requestInbox(.init(
                     requestID: requestID(),
@@ -566,13 +594,20 @@ final class ControlCenterStore: ObservableObject {
                         draft: draft
                     )
                 )))
-                loadInbox()
             } catch { inboxError = error.localizedDescription }
         }
     }
 
-    func updateAppearanceSettings(_ value: AppearanceSettingsV1,editLease:SettingsEditInteraction?=nil) {
-        sendSettings(.updateAppearance(value),editLease:editLease,section:.appearance)
+    // A drag can finish during another settings request. Only retain the
+    // last committed width, and submit against the resulting revision.
+    func saveMapWidth(_ width: UInt16) {
+        if isSettingsLoading { pendingMapWidth = width; return }
+        guard settingsProjection?.appearance.layoutMapWidth != width else { return }
+        updateAppearanceSettings(.layoutMapWidth(width))
+    }
+
+    func updateAppearanceSettings(_ value: AppearancePatchV1,editLease:SettingsEditInteraction?=nil) {
+        sendSettings(.patchAppearance(value),editLease:editLease,section:.appearance)
     }
 
     func updateAttentionSettings(_ value: AttentionSettingsV1,editLease:SettingsEditInteraction?=nil) {
@@ -605,6 +640,27 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    func updateTmuxStatusBar(_ fields: [String], workspaceSessions: [PolarTmuxPaneContentBinding], workspaceName: String?, purpose: TmuxStatusPurposeEditV1?, editLease: SettingsEditInteraction) {
+        tmuxStatusWarning = nil
+        sendSettings(.updateTmuxStatusBar(fields, workspaceSessions: workspaceSessions, workspaceName: workspaceName, purpose: purpose), editLease: editLease, section: .tmuxStatusBar)
+    }
+
+    func readTmuxStatusFacts(_ binding: PolarTmuxPaneContentBinding, workspaceName: String?) async -> [String: String]? {
+        let request = SettingsRequestEnvelopeV1(requestID: requestID(), command: .previewTmuxStatusBar(binding, workspaceName: workspaceName))
+        guard let response = try? await backendSession.requestSettings(request),
+              case .projection(let projection) = response.result else { return nil }
+        return projection.tmuxStatusFacts
+    }
+
+    func columbusPrompt(_ value: ColumbusPromptSettings?) async throws -> ColumbusPromptProjection {
+        let command: SettingsCommandV1 = value.map { .updateColumbusPrompt($0.instruction) } ?? .getColumbusPrompt
+        let reply = try await backendSession.requestSettings(.init(requestID: UUID().uuidString.lowercased(), expectedRevision: value?.revision, command: command))
+        switch reply.result {
+        case .columbusPrompt(let projection): return projection
+        case .error(let error, _): throw NSError(domain:"Columbus",code:1,userInfo:[NSLocalizedDescriptionKey:error.message])
+        default: throw NSError(domain:"Columbus",code:2,userInfo:[NSLocalizedDescriptionKey:"Unexpected prompt response"])
+        }
+    }
     func updateSessionSummarySettings(_ value: SessionSummarySettingsV1,editLease:SettingsEditInteraction?=nil) {
         sendSettings(.updateSessionSummary(value),editLease:editLease,section:.sessionSummary)
     }
@@ -636,16 +692,53 @@ final class ControlCenterStore: ObservableObject {
         return result
     }
 
+    func columbusProjection(_ query: String, sources: [ColumbusHit.Source]?, viewID: String?, revision: ColumbusTreeSource? = nil, resultPage: Bool) async throws -> (action: String, payload: String, digest: String?) {
+        let endpoint = await backendSession.backendSocket()
+        let page = try await backendSession.requestColumbus(revision.map { .init(openTree: $0, resultPage: endpoint != nil) } ?? viewID.map { .init(explorerView: $0, resultPage: resultPage && endpoint != nil) } ?? .init(query: query, offset: 0, kind: "explorer", sources: sources ?? [])).result
+        if page.kind == "result_page" {
+            guard let endpoint, let ticket = page.ticket, let size = page.size, let digest = page.digest,
+                  await backendSession.backendSocket() == endpoint else { throw CocoaError(.fileReadCorruptFile) }
+            let bytes = try JSONSerialization.data(withJSONObject: ["socket": endpoint.path, "ticket": ticket.uuidString, "size": size, "digest": digest])
+            return ("open_result_page", String(decoding: bytes, as: UTF8.self), digest)
+        }
+        return ("open_columbus", try await columbusTransfer(page), nil)
+    }
+
+    private func columbusTransfer(_ first: ColumbusResponse.Result) async throws -> String {
+        var page = first
+        guard let digest = page.digest else { throw CocoaError(.fileReadCorruptFile) }
+        var data = Data()
+        while true {
+            try Task.checkCancellation()
+            guard page.kind == "chunk", page.digest == digest, page.offset == data.count, let text = page.content else { throw CocoaError(.fileReadCorruptFile) }
+            data.append(contentsOf: text.utf8)
+            guard let next = page.next else { break }
+            guard next == data.count, !text.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            page = try await backendSession.requestColumbus(.init(digest: digest, offset: next)).result
+        }
+        guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest, let value = String(data: data, encoding: .utf8) else { throw CocoaError(.fileReadCorruptFile) }
+        return value
+    }
+
+    func columbusResult(_ request: ColumbusRequest) async throws -> ColumbusResponse.Result {
+        let result = try await backendSession.requestColumbus(request).result
+        if let error = result.code { throw NSError(domain: "Columbus", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+        return result
+    }
+
+    func searchColumbus(_ request: ColumbusRequest) async throws -> ColumbusResponse.Result {
+        let result = try await backendSession.requestColumbus(request).result
+        guard result.kind == "chunk" else { return result }
+        let text = try await columbusTransfer(result)
+        return try JSONDecoder().decode(ColumbusResponse.Result.self, from: Data(text.utf8))
+    }
+
     func requestCodex(owner: String?, command: CodexCommandV1) async throws -> CodexResponseEnvelopeV1 {
         try await backendSession.requestCodex(ownerHostID: owner, command: command)
     }
 
     func inspectCodexNotify() {
         requestCodexNotify(.getCodexNotifyStatus(executionTargetID: "local"))
-    }
-
-    func configureCodexNotify() {
-        requestCodexNotify(.configureCodexNotify(executionTargetID: "local"))
     }
 
     private func requestCodexNotify(_ command: SettingsCommandV1) {
@@ -659,6 +752,23 @@ final class ControlCenterStore: ObservableObject {
                     .init(requestID: requestID(), command: command)
                 ))
             } catch { settingsError = error.localizedDescription }
+        }
+    }
+
+    func requestFileBrowser(_ command: PolarTmuxJSONValue) async throws -> PolarTmuxJSONValue {
+        try await ensureBackendSession()
+        let response = try await backendSession.requestResources(.init(
+            requestID: requestID(), expectedRevision: nil, command: .fileBrowser(command)
+        ))
+        switch response.result {
+        case .fileBrowser(let result, let enabled):
+            guard case .object(var fields) = result, fields["kind"] == .string("hosts") else { return result }
+            fields["transfers_enabled"] = .bool(enabled)
+            return .object(fields)
+        case .error(let error, _): throw NSError(domain: "PolarStation.FileBrowser", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: error.message])
+        default: throw NSError(domain: "PolarStation.FileBrowser", code: 2,
+            userInfo: [NSLocalizedDescriptionKey: "Update Station Host to browse files."])
         }
     }
 
@@ -708,6 +818,17 @@ final class ControlCenterStore: ObservableObject {
         self.projection = projection
         loadError = nil
         projectionSink(projection)
+        guard hostIsReady, !handledStartupKeys else { return }
+        handledStartupKeys = true
+        startupNotification = Task { @MainActor [weak self] in
+            if !NSApp.isActive {
+                for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
+                    break
+                }
+            }
+            guard !Task.isCancelled, let self, self.hostIsReady, NSApp.isActive else { return }
+            _ = try? await self.readSessionEditor(.beginSshStartup)
+        }
     }
 
     /// Re-stamps a renderer-produced operation with the latest authoritative
@@ -717,7 +838,10 @@ final class ControlCenterStore: ObservableObject {
         _ intent: ControlCenterIntentV1,
         created: @escaping @MainActor (SessionRowProjectionV1.Identity) -> Void
     ) {
-        submitHostIntent(intent.operation, preparedCreation: SessionCreationContext(validate: { _ in nil }, complete: { sessions in if let session = sessions.first { created(session) } }, release: {} ))
+        submitHostIntent(intent.operation, preparedCreation: SessionCreationContext(validate: { _ in nil }, complete: { sessions, _ in
+            if let session = sessions.first { created(session) }
+            return nil
+        }, release: {}))
     }
 
     func send(_ intent: ControlCenterIntentV1) {
@@ -740,7 +864,7 @@ final class ControlCenterStore: ObservableObject {
                     operation: hydrated
                 )
             }
-            nativeIntentSink(hydrated, nil)
+            placeOrDispatch(hydrated, completion: nil)
             return
         }
         guard let projection else { return }
@@ -806,7 +930,7 @@ final class ControlCenterStore: ObservableObject {
                     operation: hydratedOperation
                 )
             }
-            nativeIntentSink(hydratedOperation, completion)
+            placeOrDispatch(hydratedOperation, completion: completion)
             return
         }
         guard let projection else {
@@ -826,6 +950,82 @@ final class ControlCenterStore: ObservableObject {
             currentIntent.operation,
             completion: completion
         )
+    }
+
+    private func placeOrDispatch(
+        _ operation: ControlCenterIntentOperationV1,
+        completion: (@MainActor (String?) -> Void)?
+    ) {
+        let tabID: String
+        var sessions: [SessionRowProjectionV1.Identity]
+        switch operation {
+        case .addSessionAssignments(let tab, let selected):
+            tabID = tab
+            sessions = selected
+        case .toggleSessionAssignment(let id, let tab?, _):
+            // A removal must still work if the original terminal is gone.
+            if nativeLayoutView?.tab(tab)?.panes.contains(where: {
+                $0.executionTargetID == id.executionTargetID && $0.tmuxSessionID == id.tmuxSessionID
+            }) == true {
+                nativeIntentSink(operation, completion)
+                return
+            }
+            tabID = tab
+            sessions = [id]
+        default:
+            nativeIntentSink(operation, completion)
+            return
+        }
+        func fail(_ message: String) {
+            loadError = message
+            completion?(message)
+        }
+        var indices: [Int] = []
+        var registrations: [SessionReplacementV1] = []
+        for (index, session) in sessions.enumerated() {
+            if let selection = projection?.sessions.rows.first(where: { $0.identity == session })?.registration {
+                indices.append(index)
+                registrations.append(selection)
+            } else if session.tmuxSessionID.hasPrefix("$") {
+                fail("This terminal is no longer available. Refresh Sessions.")
+                return
+            }
+        }
+        guard !registrations.isEmpty else {
+            nativeIntentSink(operation, completion)
+            return
+        }
+        let workspace = nativeLayoutView?.workspaceID
+        Task {
+            do {
+                try await ensureBackendSession()
+                let response = try await backendSession.requestControlCenter(.init(
+                    requestID: requestID(), frontendSessionID: frontendSessionID,
+                    expectedControlRevision: nil, command: .prepareSessionPlacements(registrations)))
+                if case .error(let error, _) = response.result { throw error }
+                guard case .sessionBatchCreated(let updated, let items) = response.result,
+                      items.count == indices.count else {
+                    fail("The Host did not confirm the selected Sessions.")
+                    return
+                }
+                accept(updated)
+                for (index, item) in zip(indices, items) {
+                    guard let session = item.session, session.executionTargetID == sessions[index].executionTargetID,
+                          session.tmuxSessionID.hasPrefix("station-session-") else {
+                        fail(item.error?.message ?? "The selected terminal changed. Refresh Sessions.")
+                        return
+                    }
+                    sessions[index] = session
+                }
+                guard let view = nativeLayoutView, view.workspaceID == workspace, view.tab(tabID) != nil else {
+                    fail("The destination Tab changed. Add the Session again.")
+                    return
+                }
+                nativeIntentSink(.addSessionAssignments(tabID: tabID, sessions: sessions), completion)
+            } catch {
+                fail(error.localizedDescription)
+            }
+        }
     }
 
     private func replacementFailure(_ result: PolarStationBackendMutationResult<ControlCenterResponseEnvelopeV1>) -> String {
@@ -859,19 +1059,31 @@ final class ControlCenterStore: ObservableObject {
                 }
             }
             let validated = await request(false)
+            let placement: SessionReplacementSelectionV1
             switch validated {
             case .accepted(let response):
-                do { accept(try projection(from: response)) }
-                catch { loadError = error.localizedDescription; completion(loadError); return }
+                guard case .sessionCreated(let updated, let stable) = response.result,
+                      stable.executionTargetID == selection.identity.executionTargetID,
+                      stable.tmuxSessionID.hasPrefix("station-session-") else {
+                    loadError = "The Host did not register the replacement. Refresh Sessions."
+                    completion(loadError)
+                    return
+                }
+                accept(updated)
+                placement = .init(identity: selection.identity, replacement: .init(
+                    executionTargetID: stable.executionTargetID, tmuxSessionID: stable.tmuxSessionID,
+                    serverGeneration: selection.replacement.serverGeneration,
+                    createdUnixSeconds: selection.replacement.createdUnixSeconds),
+                    workspaceID: selection.workspaceID, confirmationID: selection.confirmationID)
             default:
                 // Reuse ordinary Host error handling below through the result helper.
                 loadError = replacementFailure(validated)
                 completion(loadError); return
             }
-            let nativeError: String? = await withCheckedContinuation { continuation in
-                nativeIntentSink(.useExistingSession(selection: selection)) { error in continuation.resume(returning: error) }
-            }
-            if let nativeError { loadError = nativeError; completion(nativeError); return }
+            do {
+                guard let replaceLostBindings else { throw ControlCenterStoreError.controlCenterNotReady }
+                guard try await replaceLostBindings(placement) else { completion(nil); return }
+            } catch { loadError = error.localizedDescription; completion(loadError); return }
             let retired = await request(true)
             switch retired {
             case .accepted(let response):
@@ -895,7 +1107,23 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    func sessionsBecameVisible() {
+        // The existing projection subscription delivers any new rows.
+        guard projection?.checkSessionStructure == true else { return }
+        Task { _ = try? await readSessionEditor(.sessionsVisible) }
+    }
+
     func readSessionEditor(_ editor: SessionEditorRequestV1) async throws -> SessionEditorResultV1 {
+        defer {
+            switch editor {
+            case .releaseSshKey, .lockPivCard: load()
+            default: break
+            }
+        }
+        return try await requestEditor(editor)
+    }
+
+    private func requestEditor(_ editor: SessionEditorRequestV1) async throws -> SessionEditorResultV1 {
         try await ensureBackendSession()
         let response = try await backendSession.requestControlCenter(.init(
             requestID: requestID(), frontendSessionID: frontendSessionID,
@@ -911,7 +1139,8 @@ final class ControlCenterStore: ObservableObject {
         _ operation: ControlCenterIntentOperationV1,
         completion: (@MainActor (String?) -> Void)? = nil,
         preparedCreation: SessionCreationContext? = nil,
-        completedThreads: (@MainActor ([String]) -> Void)? = nil
+        completedThreads: (@MainActor ([String]) -> Void)? = nil,
+        resumeChecked: Bool = false
     ) {
         if case .closeAuxiliary = operation {
             guard let projection else { return }
@@ -942,28 +1171,86 @@ final class ControlCenterStore: ObservableObject {
         }
         let createdSession: SessionCreationContext?
         switch operation {
-        case .createSession, .createCodexSession, .createAgentSession: createdSession = preparedCreation ?? prepareSessionCreation?()
+        case .createSession, .createCodexSession, .createAgentSession: createdSession = preparedCreation ?? prepareSessionCreation?(nil, nil)
         default: createdSession = nil
         }
+        var knownResumeSessions: [SessionRowProjectionV1.Identity] = []
+        var knownResumeThreads: [String] = []
+        let resumes: Bool
+        if case let .createAgentSession(_, _, mode, _, _, _, _, _, _, _, _) = hostIntent {
+            resumes = mode == "resume"
+        } else {
+            resumes = false
+        }
         if let createdSession {
-            if case let .createAgentSession(target, provider, mode, name, directory, endpoint, selectedID, yolo, localCLI, ids) = hostIntent,
-               provider == "codex", mode == "resume" {
-                let chosen = ids.isEmpty ? selectedID.map { [$0] } ?? [] : ids
-                let remaining = chosen.filter { id in
-                    !(projection?.agentSessions ?? []).contains { agent in
-                        agent.execution_target_id == target && agent.endpoint_id == endpoint && agent.thread_id == id
-                            && (agent.terminals ?? []).contains(where: createdSession.contains)
+            var count = 1
+            if case let .createAgentSession(target, provider, mode, name, directory, endpoint, selectedID, yolo, localCLI, ids, codexOptions) = hostIntent {
+                count = max(1, ids.count)
+                if mode == "resume", !localCLI, codexOptions == nil {
+                    let chosen = ids.isEmpty ? selectedID.map { [$0] } ?? [] : ids
+                    var seen = Set<String>()
+                    let remaining = chosen.filter { id in
+                        guard seen.insert(id).inserted else { return false }
+                        let terminal: SessionRowProjectionV1.Identity?
+                        if provider == "codex" {
+                            let agent = self.projection?.agentSessions.first(where: {
+                                $0.execution_target_id == target && $0.endpoint_id == endpoint
+                                && $0.thread_id == id && $0.terminals?.count == 1
+                            })
+                            terminal = (agent?.terminals?.first).flatMap { identity in
+                                guard self.projection?.sessions.rows.contains(where: {
+                                    $0.identity == identity && $0.transportStatus == .online
+                                    && $0.registration == nil && $0.originalAgentID == id
+                                    && identity.tmuxSessionID.hasPrefix("station-session-")
+                                }) == true else { return nil }
+                                return identity
+                            }
+                        } else if provider == "claude" {
+                            terminal = self.projection?.sessions.rows.first(where: {
+                                $0.identity.executionTargetID == target && $0.originalAgentID == id
+                                && $0.registration == nil && $0.identity.tmuxSessionID.hasPrefix("station-session-")
+                                && $0.sessionKind == .claudePlane && $0.transportStatus == .online
+                            })?.identity
+                        } else {
+                            terminal = nil
+                        }
+                        guard let terminal else { return true }
+                        knownResumeThreads.append(id)
+                        if !knownResumeSessions.contains(terminal) { knownResumeSessions.append(terminal) }
+                        return false
                     }
-                }
-                completedThreads?(chosen.filter { !remaining.contains($0) })
-                if remaining.isEmpty { completion?(nil); return }
-                hostIntent = .createAgentSession(executionTargetID: target, provider: provider, mode: mode, name: name,
-                    workingDirectory: directory, endpointID: endpoint, sessionID: remaining[0], yolo: yolo,
-                    openLocalCLI: localCLI, sessionIDs: remaining)
-            }
-            let count: Int
-            if case let .createAgentSession(_, _, _, _, _, _, _, _, _, ids) = hostIntent { count = max(1, ids.count) } else { count = 1 }
-            if let error = createdSession.validate(count) { completion?(error); return }
+                    if !remaining.isEmpty && !resumeChecked {
+                        Task {
+                            do {
+                                try await ensureBackendSession()
+                                let response = try await backendSession.requestControlCenter(
+                                    ControlCenterRequestEnvelopeV1(requestID: requestID(), frontendSessionID: frontendSessionID,
+                                        expectedControlRevision: nil, command: .getProjection))
+                                try accept(projection(from: response))
+                                submitHostIntent(operation, completion: completion, preparedCreation: createdSession,
+                                    completedThreads: completedThreads, resumeChecked: true)
+                            } catch {
+                                completion?(error.localizedDescription)
+                            }
+                        }
+                        return
+                    }
+                    count = remaining.count + knownResumeSessions.filter { !createdSession.contains($0) }.count
+                    if let error = createdSession.validate(count) { completion?(error); return }
+                    if let first = remaining.first {
+                        hostIntent = .createAgentSession(executionTargetID: target, provider: provider, mode: mode, name: name,
+                            workingDirectory: directory, endpointID: endpoint, sessionID: first, yolo: yolo,
+                            openLocalCLI: localCLI, sessionIDs: remaining, codexOptions: codexOptions)
+                    } else if !knownResumeSessions.isEmpty {
+                        Task {
+                            let failure = await createdSession.complete(knownResumeSessions, chosen.count == 1)
+                            if failure == nil { completedThreads?(knownResumeThreads) }
+                            completion?(failure)
+                        }
+                        return
+                    }
+                } else if let error = createdSession.validate(count) { completion?(error); return }
+            } else if let error = createdSession.validate(count) { completion?(error); return }
         }
         loadError = nil
         sessionCreationRecovery = nil
@@ -1000,12 +1287,33 @@ final class ControlCenterStore: ObservableObject {
                     if case .createSession = operation { StationOperationTrace.record(47, identity: response.requestID, generation: response.controlRevision) }
                     if case .error(let failure, _) = response.result { sessionCreationRecovery = failure.resume }
                     let acceptedProjection = try projection(from: response)
-                    if let creationKey { creationRequestIDs.removeValue(forKey: creationKey) }
-                    accept(acceptedProjection)
-                    if case let .sessionCreated(_, session) = response.result { createdSession?.complete([session]) }
+                    let unresolved: Bool
                     if case let .sessionBatchCreated(_, items) = response.result {
-                        createdSession?.complete(items.compactMap(\.session))
-                        completedThreads?(items.filter { $0.session != nil }.map(\.thread_id))
+                        unresolved = items.contains { $0.error != nil }
+                    } else {
+                        unresolved = false
+                    }
+                    if let creationKey, !unresolved { creationRequestIDs.removeValue(forKey: creationKey) }
+                    accept(acceptedProjection)
+
+                    if case let .sessionCreated(_, session) = response.result {
+                        if let createdSession {
+                            if let failure = await createdSession.complete(knownResumeSessions + [session], resumes && knownResumeSessions.isEmpty) {
+                                completion?(failure)
+                                return
+                            }
+                        }
+                        completedThreads?(knownResumeThreads)
+                    }
+                    if case let .sessionBatchCreated(_, items) = response.result {
+                        if let createdSession {
+                            let placements = items.compactMap(\.session)
+                            if let failure = await createdSession.complete(knownResumeSessions + placements, resumes && knownResumeSessions.count + items.count == 1) {
+                                completion?(failure)
+                                return
+                            }
+                        }
+                        completedThreads?(knownResumeThreads + items.filter { $0.session != nil }.map(\.thread_id))
                         let failures = items.compactMap { item in item.error.map { "\(item.thread_id): \($0.message)" } }
                         if !failures.isEmpty { completion?(failures.joined(separator: "\n")); return }
                     }
@@ -1125,13 +1433,16 @@ final class ControlCenterStore: ObservableObject {
     private func backendAvailabilityChanged(
         _ availability: PolarStationBackendAvailability
     ) async {
+        startupNotification?.cancel()
+        startupNotification = nil
+        handledStartupKeys = false
         backendAvailability = availability
         if let message = availability.failureMessage { backendUnavailable?(message) }
         if case .ready = availability {
             let selected = await backendSession.backendSocket()
             if selectedBackendSocket != selected {
                 projection = nil; resourcesProjection = nil; sessionRuntime = [:]
-                inboxPage = .init(messages:[],nextBeforeCreatedAtMilliseconds:nil,unreadCount:0)
+                inboxMessages.removeAll()
             }
             selectedBackendSocket = selected
             await backendReady?()
@@ -1141,7 +1452,6 @@ final class ControlCenterStore: ObservableObject {
             backendSessionStarted = true
             load()
             loadSettings()
-            loadInbox()
             if resourcesLoadRequested {
                 loadResources()
             }
@@ -1151,8 +1461,10 @@ final class ControlCenterStore: ObservableObject {
     private func sessionFeedChanged(
         _ update: PolarTmuxSessionFeedUpdate
     ) {
+        var observe = false
         switch update {
         case .snapshot(let snapshot):
+            observe = true
             sessionRuntime = Dictionary(
                 uniqueKeysWithValues: snapshot.sessions.map { ($0.key, $0) }
             )
@@ -1161,24 +1473,22 @@ final class ControlCenterStore: ObservableObject {
             for change in event.changes {
                 switch change {
                 case .upsert(let session):
+                    if let prior = next[session.key]?.attention, prior.primarySource != .programStatus { observe = true }
+                    if let current = session.attention, current.primarySource != .programStatus { observe = true }
                     next[session.key] = session
                 case .remove(let key):
-                    next.removeValue(forKey: key)
+                    if let prior = next.removeValue(forKey: key)?.attention, prior.primarySource != .programStatus { observe = true }
                 }
             }
             sessionRuntime = next
         }
         sessionFeedSink(update)
-        if shouldSynchronizeInbox(for: update) {
-            loadInbox()
-        }
+        if observe { observeInboxAttention() }
     }
 
-    private func shouldSynchronizeInbox(
-        for update: PolarTmuxSessionFeedUpdate
-    ) -> Bool {
+    private func observeInboxAttention() {
         let observations = sessionRuntime.values.flatMap { session -> [AttentionInteraction.Observation] in
-            guard let attention = session.attention else { return [] }
+            guard let attention = session.attention, attention.primarySource != .programStatus else { return [] }
             return (inboxOriginSource?(session.key) ?? []).map { .init(origin: $0, attention: attention) }
         }
         let origins = attentionInteraction.observe(observations)
@@ -1190,7 +1500,6 @@ final class ControlCenterStore: ObservableObject {
                 } catch { inboxError = error.localizedDescription }
             }
         }
-        return !origins.isEmpty
     }
 
     private func updateInboxNotifications(_ page: InboxPageV1) {
@@ -1316,6 +1625,7 @@ final class ControlCenterStore: ObservableObject {
         case .controlCenterV1:
             load()
         case .resourcesV1:
+            NotificationCenter.default.post(name: FileBrowserPane.transfersChanged, object: nil)
             guard resourcesProjection != nil
                 || isResourcesLoading
             else {
@@ -1325,14 +1635,15 @@ final class ControlCenterStore: ObservableObject {
         case .codexV1:
             codexStateRevision = change.stateRevision
             load()
-            loadInbox()
         case .notificationV1:
             if messagesSettings != nil { loadMessagesSender() }
         case .settingsV1:
             guard settingsProjection != nil || isSettingsLoading else { return }
             loadSettings()
+        case .columbusV1:
+            columbusRevision = change.stateRevision
         case .inboxV1:
-            loadInbox()
+            break
         }
     }
 
@@ -1343,15 +1654,6 @@ final class ControlCenterStore: ObservableObject {
         }
         reloadAfterCurrentResourcesLoad = false
         loadResources()
-    }
-
-    private func finishInboxLoad() {
-        isInboxLoading = false
-        guard reloadAfterCurrentInboxLoad else {
-            return
-        }
-        reloadAfterCurrentInboxLoad = false
-        loadInbox()
     }
 
     private func sendResources(
@@ -1390,17 +1692,17 @@ final class ControlCenterStore: ObservableObject {
         switch response.result {
         case let .projection(projection),
              let .commandAccepted(projection):
-            resourceEditor.snapshot(projection.catalog)
+            resourceEditor.observe(projection)
             resourcesProjection = projection
             resourcesError = nil
             resolveResourceFile()
-        case .fileAccess, .fileOpen:break
+        case .fileAccess, .fileOpen, .fileBrowser: break
         case let .logTail(tail):
             resourceLogTail = tail
             resourcesError = nil
         case let .error(error, projection):
             if let projection {
-                resourceEditor.snapshot(projection.catalog)
+                resourceEditor.observe(projection)
                 resourcesProjection = projection
             }
             resourceEditor.send(["type":"failed","message":error.message])
@@ -1436,6 +1738,9 @@ final class ControlCenterStore: ObservableObject {
                 if case .projection(let value)=response.result {savedRevision=value.revision} else {savedRevision=nil}
                 editLease?.complete(id,accepted:accepted,revision:savedRevision)
                 acceptSettings(response)
+                if section == .tmuxStatusBar, case .projection(let saved) = response.result {
+                    tmuxStatusWarning = saved.tmuxStatusWarning
+                }
             case .rejected(let message), .outcomeUnknown(let message):
                 editLease?.complete(id,accepted:false,revision:nil)
                 settingsError = message
@@ -1443,43 +1748,54 @@ final class ControlCenterStore: ObservableObject {
         }
     }
 
+    private func publishSettings(_ projection: SettingsProjectionV1) {
+        let previous = settingsProjection
+        settingsProjection = projection
+        settingsProjectionSink(projection, previous)
+    }
+
     private func acceptSettings(_ response: SettingsResponseEnvelopeV1) {
         switch response.result {
         case .projection(let projection):
             guard settingsProjection.map({projection.revision >= $0.revision}) ?? true else{return}
-            settingsProjection = projection
-            settingsProjectionSink(projection)
+            publishSettings(projection)
             settingsError = nil
             settingsProviderTestResult = nil
         case .providerTested(let summary):
             settingsProviderTestResult = summary
             settingsError = nil
+        case .columbusPrompt: break
         case .codexNotifyStatus(_, let status):
             codexNotifyStatus = status
             settingsError = nil
         case .error(let error, let projection):
             if let projection {
-                settingsProjection = projection
-                settingsProjectionSink(projection)
+                publishSettings(projection)
             }
             settingsError = error.message
         }
     }
 
-    private func acceptInbox(_ response: InboxResponseEnvelopeV1) {
+    private func acceptInbox(_ response: InboxResponseEnvelopeV1, approval: InboxMessageProjectionV1? = nil) {
         switch response.result {
         case .page(let page):
+            // The ObserveAttention reply is independent of an open detail or draft.
             updateInboxNotifications(page)
-            inboxPage = page
-            inboxPageSink(page)
-            inboxError = nil
-        case .message:
+            if !page.messages.isEmpty { inboxPageSink(page) }
+        case .message(let message):
+            let open = openNoticeIDs()
+            guard open.contains(message.id.rawValue) else { return }
+            if let current = inboxMessages.first(where: { $0.id == message.id }),
+               current.revision > message.revision { return }
+            inboxMessages = inboxMessages.filter { open.contains($0.id.rawValue) && $0.id != message.id } + [message]
             inboxError = nil
         case .deliveryRequested(let messageID, let origin, let text, let mode, _):
+            guard let approval, approval.id == messageID else { return }
+            let approvedRevision = approval.revision + 1
+            let socket = selectedBackendSocket
             inboxDeliverySink(origin, text, mode) { [weak self] error in
-                guard let self else { return }
+                guard let self, self.selectedBackendSocket == socket else { return }
                 self.inboxError = error
-                let approvedRevision = (self.inboxPage.messages.first { $0.id == messageID }?.revision ?? 0) + 1
                 Task {
                     do {
                         _ = try await self.backendSession.requestInbox(.init(
@@ -1490,14 +1806,14 @@ final class ControlCenterStore: ObservableObject {
                                 state: error == nil ? .delivered : .failedBeforeWrite
                             )
                         ))
-                        self.loadInbox()
+                        if self.openNoticeIDs().contains(messageID.rawValue) { self.loadInboxMessage(messageID.rawValue) }
                     } catch {
                         self.inboxError = error.localizedDescription
                     }
                 }
             }
-        case .deliveryReceipt:
-            loadInbox()
+        case .deliveryReceipt(let id, _):
+            if openNoticeIDs().contains(id.rawValue) { loadInboxMessage(id.rawValue) }
         case .error(let error, _):
             inboxError = error.message
         }
@@ -1519,35 +1835,6 @@ private enum ControlCenterStoreError: LocalizedError {
 }
 
 extension ControlCenterIntentOperationV1 {
-    var requiresNativeWorkspaceMutation: Bool {
-        switch self {
-        case let .invokeConfirmedAction(actionID, _)
-            where ["workspace.restore", "workspace.archive", "workspace.unarchive"].contains(actionID):
-            true
-        case .setManagedTerminalFontSize,
-             .createWorkspace,
-             .selectWorkspace,
-             .renameWorkspace,
-             .deleteWorkspace,
-             .addTab,
-             .selectTab,
-             .renameTab,
-             .deleteTab,
-             .reorderTab,
-             .reorderPane,
-             .movePane,
-             .toggleDisplayMode,
-             .toggleSessionAssignment,
-             .addSessionAssignments,
-             .selectPane,
-             .activatePane,
-             .removePane:
-            true
-        default:
-            false
-        }
-    }
-
     var isPaneSelection: Bool {
         if case .selectPane = self { return true }
         return false

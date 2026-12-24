@@ -63,6 +63,7 @@ pub fn complete_source_file_reference(
     }
     let exact = resolve_reference_path(
         &FileReference {
+            anchor: None,
             path: fragment.into(),
             location: None,
         },

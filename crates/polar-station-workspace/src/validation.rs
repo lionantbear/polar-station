@@ -66,8 +66,8 @@ pub fn validate_catalog(catalog: &WorkspaceCatalog) -> Result<(), WorkspaceError
 
         let mut tab_ids = BTreeSet::<WorkspaceTabId>::new();
         let mut pane_ids = BTreeSet::<ManagedPaneId>::new();
-        let mut session_refs = BTreeSet::new();
         for tab in &workspace.tabs {
+            let mut session_refs = BTreeSet::new();
             if !tab_ids.insert(tab.id) {
                 return Err(WorkspaceError::new(
                     WorkspaceErrorCode::InvalidCatalog,
@@ -94,7 +94,7 @@ pub fn validate_catalog(catalog: &WorkspaceCatalog) -> Result<(), WorkspaceError
                 )) {
                     return Err(WorkspaceError::new(
                         WorkspaceErrorCode::SessionDuplicate,
-                        "a target/session pair may appear only once in a Workspace",
+                        "a target/session pair may appear only once in a tab",
                     ));
                 }
             }

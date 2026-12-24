@@ -21,8 +21,10 @@ pub enum PortableContentV1 {
         view_id: String,
         paths: Vec<String>,
     },
+    SettingsPane {},
+    FileBrowser {},
     Settings {
-        field: String,
+        field: polar_station_settings::SettingsPromptField,
     },
     ToolSetup {
         host: HostRefV1,
@@ -70,10 +72,7 @@ impl PortableContentV1 {
                 }
                 Ok(())
             }
-            Self::Settings { field } if matches!(field.as_str(), "cleanup" | "english") => Ok(()),
-            Self::Settings { .. } => {
-                Err(ProtocolValidationError::InvalidIdentifier("Settings field"))
-            }
+            Self::FileBrowser {} | Self::SettingsPane {} | Self::Settings { .. } => Ok(()),
             Self::ToolSetup { host, setup_id } => {
                 host.validate()?;
                 validate_stable_identifier(setup_id, "setup source")
@@ -81,3 +80,5 @@ impl PortableContentV1 {
         }
     }
 }
+
+

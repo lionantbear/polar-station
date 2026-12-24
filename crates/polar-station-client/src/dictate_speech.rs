@@ -1,10 +1,11 @@
 //! Bounded native capture transport. The Host owns audio, providers and results.
 use crate::dictate_client::DictateClient;
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable};
+use polar_dictate::CaptureInterruption;
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use tokio::sync::{mpsc, watch};
 
@@ -70,6 +71,7 @@ pub struct DictateSpeech {
     runtime: Option<tokio::runtime::Runtime>,
     active: Mutex<Option<SpeechWork>>,
     capture: Mutex<Option<Capture>>,
+    saving: Mutex<Vec<Capture>>,
     drains: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 struct SpeechWork {
@@ -95,8 +97,8 @@ impl CaptureWaveform {
         const BIN_SAMPLES: usize = 320;
         const QUIET_PEAK: u16 = 164;
         let mut emit = false;
-        for sample in pcm.chunks_exact(2) {
-            self.peak = self.peak.max(i16::from_le_bytes([sample[0], sample[1]]).unsigned_abs());
+        for sample in pcm.as_chunks::<2>().0 {
+            self.peak = self.peak.max(i16::from_le_bytes(*sample).unsigned_abs());
             self.samples += 1;
             if self.samples == BIN_SAMPLES {
                 let amplitude = f32::from(self.peak.saturating_sub(QUIET_PEAK))
@@ -120,6 +122,7 @@ impl CaptureWaveform {
 struct Capture {
     id: String,
     waveform: CaptureWaveform,
+    interrupted: Arc<OnceLock<CaptureInterruption>>,
     sender: Option<mpsc::Sender<Vec<u8>>>,
     pending: Arc<AtomicUsize>,
     error: Arc<Mutex<Option<String>>>,
@@ -144,6 +147,7 @@ impl DictateSpeech {
             runtime: Some(runtime),
             active: Mutex::new(None),
             capture: Mutex::new(None),
+            saving: Mutex::new(Vec::new()),
             drains: Mutex::new(Vec::new()),
         })
     }
@@ -293,14 +297,20 @@ impl DictateSpeech {
             self.set_history(Some(callback), context);
         }
         let mut capture = self.capture.lock().map_err(|_| "Voice client stopped")?;
-        if capture
-            .as_ref()
-            .is_some_and(|c| c.sender.is_none() && c.task.is_finished())
-        {
-            capture.take();
-        }
-        if capture.is_some() {
+        if capture.as_ref().is_some_and(|c| c.sender.is_some()) {
             return Err("A recording is already active".into());
+        }
+        {
+            let mut saving = self.saving.lock().map_err(|_| "Voice client stopped")?;
+            saving.retain(|c| !c.task.is_finished());
+            if saving.iter().any(|c| c.id == id)
+                || capture.as_ref().is_some_and(|c| c.id == id && !c.task.is_finished())
+            {
+                return Err("A recording with this ID is still being saved".into());
+            }
+            if let Some(previous) = capture.take().filter(|c| !c.task.is_finished()) {
+                saving.push(previous);
+            }
         }
         let (sender, mut receiver) = mpsc::channel::<Vec<u8>>(256);
         let pending = Arc::new(AtomicUsize::new(0));
@@ -309,6 +319,8 @@ impl DictateSpeech {
         let failure = error.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancelled_writer = cancelled.clone();
+        let interrupted = Arc::new(OnceLock::<CaptureInterruption>::new());
+        let interrupted_writer = interrupted.clone();
         let (done, finished) = watch::channel(false);
         let operation = id.to_owned();
         let client = self.client.snapshot().map_err(|e|e.to_string())?;
@@ -329,8 +341,14 @@ impl DictateSpeech {
                     report_progress(&progress,&operation,&response,false)?;
                     queued.fetch_sub(size,Ordering::AcqRel);
                 }
-                let operation_kind = if cancelled_writer.load(Ordering::Acquire) { "cancel" } else { "stop" };
-                let payload=if operation_kind=="cancel" { json!({"op":"cancel","id":operation}) } else {json!({"op":"stop","id":operation,"reason":null})};
+                let payload = if cancelled_writer.load(Ordering::Acquire) {
+                    json!({"op":"cancel","id":operation})
+                } else if let Some(reason) = interrupted_writer.get() {
+                    client.call(json!({"op":"pause","id":operation})).await?;
+                    json!({"op":"stop","id":operation,"reason":reason.code()})
+                } else {
+                    json!({"op":"stop","id":operation,"reason":null})
+                };
                 let stopped=client.call(payload).await?;
                 if let Ok(record)=serde_json::from_value::<polar_dictate::Recording>(stopped["recording"].clone()) {
                     report_progress(&progress,&operation,&json!({"receipt":record.receipt()}),false)?;
@@ -352,6 +370,7 @@ impl DictateSpeech {
         *capture = Some(Capture {
             id: id.into(),
             waveform: CaptureWaveform::default(),
+            interrupted,
             sender: Some(sender),
             pending,
             error,
@@ -381,7 +400,7 @@ impl DictateSpeech {
         }
         if capture
             .pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(pcm.len()).filter(|n| *n <= 64000)
             })
             .is_err()
@@ -402,15 +421,35 @@ impl DictateSpeech {
     }
     /// Close native PCM input without waiting for recognition/refinement.
     /// The existing writer drains its queue and sends Stop; subscribers own results.
-    pub fn finish(&self, id: &str) -> bool {
+    pub fn finish(&self, id: &str) -> bool { self.close_input(id, None) }
+    pub fn interrupt(&self, id: &str) -> bool {
+        self.interrupt_with_reason(id, CaptureInterruption::Disconnected)
+    }
+    pub fn interrupt_with_reason(&self, id: &str, reason: CaptureInterruption) -> bool {
+        self.close_input(id, Some(reason))
+    }
+    fn close_input(&self, id: &str, reason: Option<CaptureInterruption>) -> bool {
         let Ok(mut capture) = self.capture.lock() else {
             return false;
         };
         let Some(capture) = capture.as_mut().filter(|c| c.id == id) else {
             return false;
         };
+        if capture.sender.is_none() { return false; }
+        if let Some(reason) = reason {
+            // Publish the reason before dropping the only sender and waking the writer.
+            let _ = capture.interrupted.set(reason);
+        }
         capture.sender.take();
         true
+    }
+    fn take_capture(&self, id: &str) -> Result<Option<Capture>, String> {
+        let mut capture = self.capture.lock().map_err(|_| "Voice client stopped")?;
+        if capture.as_ref().is_some_and(|c| c.id == id) {
+            return Ok(capture.take());
+        }
+        let mut saving = self.saving.lock().map_err(|_| "Voice client stopped")?;
+        Ok(saving.iter().position(|c| c.id == id).map(|index| saving.swap_remove(index)))
     }
     pub fn reserve(&self, id: &str) -> Result<(), String> {
         if !polar_dictate::identifier(id) {
@@ -457,14 +496,7 @@ impl DictateSpeech {
             }
         }
         let _release = Release(&self.active);
-        let capture = {
-            let mut capture = self.capture.lock().map_err(|_| "Voice client stopped")?;
-            if capture.as_ref().is_some_and(|c| c.id == id) {
-                capture.take()
-            } else {
-                None
-            }
-        };
+        let capture = self.take_capture(&id)?;
         self.runtime.as_ref().ok_or("Voice client stopped")?.block_on(Abortable::new(async {
             if let Some(capture)=capture {
                 drop(capture.sender); capture.task.await.map_err(|_|"Audio writer stopped; saved audio retained")??;
@@ -498,13 +530,7 @@ impl DictateSpeech {
                 work.abort.abort();
             }
         }
-        let capture = self.capture.lock().ok().and_then(|mut c| {
-            if c.as_ref().is_some_and(|c| c.id == id) {
-                c.take()
-            } else {
-                None
-            }
-        });
+        let capture = self.take_capture(id).ok().flatten();
         if let Some(capture) = capture {
             capture.cancelled.store(true, Ordering::Release);
             finished = Some(capture.finished.clone());
@@ -563,11 +589,15 @@ impl Drop for DictateSpeech {
                 .get_mut()
                 .map(std::mem::take)
                 .unwrap_or_default();
+            let saving = self.saving.get_mut().map(std::mem::take).unwrap_or_default();
             // Native teardown waits for the final durable ACK. A wedged Host is
             // bounded; it never turns a missing ACK into a successful save.
             let _ = std::thread::spawn(move || {
                 runtime.block_on(async {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        for capture in saving {
+                            let _ = capture.task.await;
+                        }
                         for task in drains {
                             let _ = task.await;
                         }

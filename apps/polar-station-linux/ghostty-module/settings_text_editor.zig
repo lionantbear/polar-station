@@ -4,9 +4,7 @@ const gtk = @import("gtk");
 const adw = @import("adw");
 const glib = @import("glib");
 const gobject = @import("gobject");
-const c = @cImport({
-    @cInclude("polar_station_desktop_client.h");
-});
+const c = @import("polar_station_c");
 const Value = std.json.Value;
 const Field = struct { field: []const u8, title: []const u8 };
 const Actions = struct { loading: []const u8, save: []const u8, restore: []const u8, expand: []const u8, collapse: []const u8, focus: []const u8, cancel: []const u8, discard: []const u8, keep: []const u8, unsaved: []const u8, refresh: []const u8, rebase: []const u8 };
@@ -16,6 +14,8 @@ const View = struct {
     field: ?[]const u8,
     title: []const u8,
     text: []const u8,
+    output_schema: ?[]const u8 = null,
+    instruction_source: ?[]const u8 = null,
     dirty: bool,
     can_edit: bool,
     can_save: bool,
@@ -37,6 +37,8 @@ pub const Panel = struct {
     scroll: *gtk.ScrolledWindow,
     title: *gtk.Label,
     status: *gtk.Label,
+    schema: *gtk.Label,
+    schema_expander: *gtk.Expander,
     unsaved: *gtk.Label,
     focus_button: *gtk.Button,
     restore: *gtk.Button,
@@ -84,6 +86,14 @@ pub const Panel = struct {
         editor_root.append(title.as(gtk.Widget));
         editor_root.append(unsaved.as(gtk.Widget));
         editor_root.append(scroll.as(gtk.Widget));
+        const schema_expander = gtk.Expander.new("Output format");
+        const schema = label();
+        schema.setSelectable(1);
+        const schema_scroll = gtk.ScrolledWindow.new();
+        schema_scroll.as(gtk.Widget).setSizeRequest(-1, 140);
+        schema_scroll.setChild(schema.as(gtk.Widget));
+        schema_expander.setChild(schema_scroll.as(gtk.Widget));
+        editor_root.append(schema_expander.as(gtk.Widget));
         editor_root.append(status.as(gtk.Widget));
         const refresh_control = gtk.Button.newWithLabel("");
         const rebase_control = gtk.Button.newWithLabel("");
@@ -104,7 +114,7 @@ pub const Panel = struct {
         const focus_control = gtk.Button.newWithLabel("");
         root.append(focus_control.as(gtk.Widget));
         root.append(editor_root.as(gtk.Widget));
-        self.* = .{ .allocator = allocator, .root = root, .editor_root = editor_root, .title = title, .unsaved = unsaved, .status = status, .editor = editor, .scroll = scroll, .restore = restore, .refresh = refresh_control, .rebase = rebase_control, .position = position, .cancel = cancel, .save = save, .focus_button = focus_control, .field_buttons = fields, .field_clicks = .{ .{ .panel = self }, .{ .panel = self }, .{ .panel = self } }, .handle = c.polar_station_settings_text_new() };
+        self.* = .{ .allocator = allocator, .root = root, .editor_root = editor_root, .title = title, .unsaved = unsaved, .status = status, .schema = schema, .schema_expander = schema_expander, .editor = editor, .scroll = scroll, .restore = restore, .refresh = refresh_control, .rebase = rebase_control, .position = position, .cancel = cancel, .save = save, .focus_button = focus_control, .field_buttons = fields, .field_clicks = .{ .{ .panel = self }, .{ .panel = self }, .{ .panel = self } }, .handle = c.polar_station_settings_text_new() };
         for (fields, 0..) |button, index| _ = gtk.Button.signals.clicked.connect(button, *FieldClick, editClicked, &self.field_clicks[index], .{});
         _ = gtk.TextBuffer.signals.changed.connect(editor.getBuffer(), *Panel, textChanged, self, .{});
         _ = gtk.Button.signals.clicked.connect(restore, *Panel, restoreClicked, self, .{});
@@ -138,7 +148,9 @@ pub const Panel = struct {
         defer output.deinit();
         self.render(output.value.view);
         for (output.value.effects) |effect| {
-            if (std.mem.eql(u8, effect.type, "read_settings")) {
+            if (std.mem.eql(u8, effect.type, "read_columbus_prompt") or std.mem.eql(u8, effect.type, "save_columbus_prompt")) {
+                @import("main.zig").sendColumbusPrompt(effect.settings);
+            } else if (std.mem.eql(u8, effect.type, "read_settings")) {
                 if (self.transport) |send| send(self.transport_context, null);
             } else if (std.mem.eql(u8, effect.type, "save")) {
                 if (self.transport) |send| send(self.transport_context, effect.settings);
@@ -197,8 +209,14 @@ pub const Panel = struct {
             if (self.field_clicks[index].field) |old| self.allocator.free(old);
             self.field_clicks[index].field = self.allocator.dupe(u8, view.fields[index].field) catch null;
         }
-        self.labelText(self.title, view.title);
-        const editor_label = self.allocator.dupeZ(u8, view.title) catch return;
+        self.schema_expander.as(gtk.Widget).setVisible(@intFromBool(view.output_schema != null));
+        if (view.output_schema) |schema| self.labelText(self.schema, schema);
+        if (view.instruction_source) |source| {
+            const title = std.fmt.allocPrint(self.allocator,"{s} · {s}",.{view.title,source}) catch return;
+            defer self.allocator.free(title);
+            self.labelText(self.title,title);
+        } else self.labelText(self.title, view.title);
+        const editor_label = self.allocator.dupeSentinel(u8, view.title, 0) catch return;
         defer self.allocator.free(editor_label);
         var properties = [_]gtk.AccessibleProperty{.label};
         var values = [_]gobject.Value{std.mem.zeroes(gobject.Value)};
@@ -220,6 +238,7 @@ pub const Panel = struct {
         self.buttonText(self.save, view.actions.save);
         self.focus_button.as(gtk.Widget).setVisible(@intFromBool(view.expanded));
         self.restore.as(gtk.Widget).setSensitive(@intFromBool(view.can_edit));
+        self.position.as(gtk.Widget).setVisible(@intFromBool(view.field == null or !std.mem.eql(u8,view.field.?,"columbus_review")));
         self.position.as(gtk.Widget).setSensitive(@intFromBool(view.can_edit or view.expanded));
         self.save.as(gtk.Widget).setSensitive(@intFromBool(view.can_save));
         self.cancel.as(gtk.Widget).setSensitive(@intFromBool(!view.pending));
@@ -242,13 +261,13 @@ pub const Panel = struct {
             self.transfer_selection = null;
             buffer.beginIrreversibleAction();
             defer buffer.endIrreversibleAction();
-            const text = self.allocator.dupeZ(u8, view.text) catch return;
+            const text = self.allocator.dupeSentinel(u8, view.text, 0) catch return;
             defer self.allocator.free(text);
             buffer.setText(text, @intCast(view.text.len));
             if (self.field) |field| self.allocator.free(field);
             self.field = if (view.field) |field| self.allocator.dupe(u8, field) catch null else null;
         } else if (!std.mem.eql(u8, std.mem.span(old), view.text)) {
-            const text = self.allocator.dupeZ(u8, view.text) catch return;
+            const text = self.allocator.dupeSentinel(u8, view.text, 0) catch return;
             defer self.allocator.free(text);
             buffer.beginUserAction();
             defer buffer.endUserAction();
@@ -256,11 +275,11 @@ pub const Panel = struct {
             buffer.insertAtCursor(text, @intCast(view.text.len));
         }
         if (view.confirm_close and !view.pending and self.dialog == null) if (self.parentWindow()) |parent| {
-            const title = self.allocator.dupeZ(u8, view.confirmation) catch return;
+            const title = self.allocator.dupeSentinel(u8, view.confirmation, 0) catch return;
             defer self.allocator.free(title);
             const dialog = adw.MessageDialog.new(parent, title, null);
             inline for (.{ "save", "discard", "keep_editing" }, .{ view.actions.save, view.actions.discard, view.actions.keep }) |id, text| {
-                const z = self.allocator.dupeZ(u8, text) catch return;
+                const z = self.allocator.dupeSentinel(u8, text, 0) catch return;
                 defer self.allocator.free(z);
                 dialog.addResponse(id, z);
             }
@@ -323,18 +342,18 @@ pub const Panel = struct {
         return result;
     }
     fn labelText(self: *Panel, value: *gtk.Label, text: []const u8) void {
-        const z = self.allocator.dupeZ(u8, text) catch return;
+        const z = self.allocator.dupeSentinel(u8, text, 0) catch return;
         defer self.allocator.free(z);
         value.setText(z);
     }
     fn buttonText(self: *Panel, value: *gtk.Button, text: []const u8) void {
-        const z = self.allocator.dupeZ(u8, text) catch return;
+        const z = self.allocator.dupeSentinel(u8, text, 0) catch return;
         defer self.allocator.free(z);
         value.setLabel(z);
         if (value.getChild()) |child| if (gobject.ext.cast(gtk.Label, child.as(gobject.Object))) |caption| caption.setWrap(1);
     }
     fn editClicked(_: *gtk.Button, click: *FieldClick) callconv(.c) void {
-        if (click.field) |field| click.panel.input(.{ .type = "edit", .field = field });
+        if (click.field) |field| click.panel.input(.{ .type = "edit_in_pane", .field = field });
     }
     fn mapped(_: *gtk.Widget, self: *Panel) callconv(.c) void {
         self.input(.{ .type = "inspect" });

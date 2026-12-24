@@ -7,9 +7,11 @@ import AppKit
     private enum Page: String, CaseIterable, Identifiable {
         case appearance = "Appearance"
         case intelligence = "Intelligence"
+        case monitoring = "Session monitoring"
+        case summaries = "Automatic summaries"
+        case notify = "Codex Notify"
         case voice = "Voice"
         case notifications = "Notifications"
-        case workspace = "Workspace"
         case connections = "Connections"
         case resources = "Resources"
         var id: String { rawValue }
@@ -18,7 +20,7 @@ import AppKit
     private let embedded: Bool
     private let initialPage: String?
     public let voicePlatform: VoicePlatformRequest?
-    public let openSetup: (@MainActor () -> Void)?
+    public let openSetup: (@MainActor (String) -> Void)?
     public let promptEditor:AnyView?
     private let voiceFormBuffer:VoiceFormBuffer
     public let editLease:SettingsEditInteraction?
@@ -27,17 +29,15 @@ import AppKit
     public let errorMessage: String?
     public let providerTestResult: String?
     public let codexNotifyStatus: CodexNotifyConfigStateV1?
-    public let currentWorkspaceFontSize: UInt8?
     public let reload: () -> Void
-    public let updateAppearance: (AppearanceSettingsV1) -> Void
+    public let updateAppearance: (AppearancePatchV1) -> Void
     public let updateAttention: (AttentionSettingsV1) -> Void
     public let updateMonitoring: (MonitoringSettingsV1) -> Void
     public let updateSessionSummary: (SessionSummarySettingsV1) -> Void
     public let testSessionSummary: (SessionSummarySettingsV1) -> Void
     public let inspectCodexNotify: () -> Void
-    public let configureCodexNotify: () -> Void
-    public let updateWorkspaceFont: (UInt8) -> Void
     public let openConnections: () -> Void
+    private let openAI: () -> Void
     public let openResources: () -> Void
     public let dismiss: @MainActor () -> Void
 
@@ -60,22 +60,18 @@ import AppKit
     @Binding private var appearance: AppearanceSettingsV1
     @Binding private var summary: SessionSummarySettingsV1
     @Binding private var monitoring: MonitoringSettingsV1
-    @Binding private var loadedWorkspaceFont: Double?
-    @Binding private var workspaceFont: Double
     @Binding private var interfaceTextScale: Double
 
     public init(
         projection: SettingsProjectionV1?, isLoading: Bool, errorMessage: String?,
-        providerTestResult: String?, codexNotifyStatus: CodexNotifyConfigStateV1?, currentWorkspaceFontSize: UInt8?, reload: @escaping () -> Void,
-        updateAppearance: @escaping (AppearanceSettingsV1) -> Void,
+        providerTestResult: String?, codexNotifyStatus: CodexNotifyConfigStateV1?, reload: @escaping () -> Void,
+        updateAppearance: @escaping (AppearancePatchV1) -> Void,
         updateAttention: @escaping (AttentionSettingsV1) -> Void,
         updateMonitoring: @escaping (MonitoringSettingsV1) -> Void,
         updateSessionSummary: @escaping (SessionSummarySettingsV1) -> Void,
         testSessionSummary: @escaping (SessionSummarySettingsV1) -> Void,
         inspectCodexNotify: @escaping () -> Void,
-        configureCodexNotify: @escaping () -> Void,
-        updateWorkspaceFont: @escaping (UInt8) -> Void,
-        openConnections: @escaping () -> Void, openResources: @escaping () -> Void,
+        openConnections: @escaping () -> Void, openAI: @escaping () -> Void = {}, openResources: @escaping () -> Void,
         openConnectors: @escaping () -> Void = {},
         dismiss: @escaping @MainActor () -> Void,
         messagesSettings: ImessageSenderSettingsV1? = nil,
@@ -89,7 +85,7 @@ import AppKit
         saveMessages: @escaping (ImessageSenderSettingsV1, String) -> Void = { _, _ in },
         voicePlatform: VoicePlatformRequest? = nil,
         initialVoicePage: Bool = false,
-        openSetup: (@MainActor () -> Void)? = nil,
+        openSetup: (@MainActor (String) -> Void)? = nil,
         embedded: Bool = false,
         initialPage: String? = nil,
         promptEditor:AnyView?=nil,
@@ -108,8 +104,6 @@ import AppKit
         self._appearance=Binding(get:{formBuffer.appearance},set:{formBuffer.appearance=$0})
         self._summary=Binding(get:{formBuffer.summary},set:{formBuffer.summary=$0})
         self._monitoring=Binding(get:{formBuffer.monitoring},set:{formBuffer.monitoring=$0})
-        self._loadedWorkspaceFont=Binding(get:{formBuffer.loadedWorkspaceFont},set:{formBuffer.loadedWorkspaceFont=$0})
-        self._workspaceFont=Binding(get:{formBuffer.workspaceFont},set:{formBuffer.workspaceFont=$0})
         self._interfaceTextScale=Binding(get:{formBuffer.interfaceTextScale},set:{formBuffer.interfaceTextScale=$0})
         self.promptEditor=promptEditor
         self._selectedPage = State(initialValue: initialPage.flatMap(Page.init(rawValue:)) ?? (initialVoicePage ? .voice : .appearance))
@@ -117,12 +111,13 @@ import AppKit
         self.openSetup = openSetup
         self.requestConnector = requestConnector; self.requestCodex = requestCodex
         self.projection = projection; self.isLoading = isLoading; self.errorMessage = errorMessage
-        self.providerTestResult = providerTestResult; self.codexNotifyStatus = codexNotifyStatus; self.currentWorkspaceFontSize = currentWorkspaceFontSize
+        self.providerTestResult = providerTestResult; self.codexNotifyStatus = codexNotifyStatus
         self.reload = reload; self.updateAppearance = updateAppearance; self.updateAttention = updateAttention
         self.updateMonitoring = updateMonitoring
         self.updateSessionSummary = updateSessionSummary; self.testSessionSummary = testSessionSummary
-        self.inspectCodexNotify = inspectCodexNotify; self.configureCodexNotify = configureCodexNotify
-        self.updateWorkspaceFont = updateWorkspaceFont; self.openConnections = openConnections; self.openResources = openResources
+        self.inspectCodexNotify = inspectCodexNotify
+        self.openAI = openAI
+        self.openConnections = openConnections; self.openResources = openResources
         self.dismiss = dismiss;self.openConnectors=openConnectors
         self.messagesSettings = messagesSettings; self.messagesStatus = messagesStatus
         self.messagesError = messagesError; self.isMessagesLoading = isMessagesLoading
@@ -133,7 +128,7 @@ import AppKit
         Group {
             if embedded { settingsForm } else {
                 NavigationSplitView {
-                    List(Page.allCases, selection: $selectedPage) { page in Label(page.rawValue, systemImage: symbol(page)).tag(page) }
+                    List(Page.allCases.filter { ![Page.monitoring,.summaries,.notify].contains($0) }, selection: $selectedPage) { page in Label(page.rawValue, systemImage: symbol(page)).tag(page) }
                         .navigationSplitViewColumnWidth(min: 176, ideal: 176)
                 } detail: { settingsForm }
                 .frame(minWidth:720,minHeight:500)
@@ -142,7 +137,7 @@ import AppKit
         .onChange(of:initialPage) { page in if let page, let value = Page(rawValue:page) { selectedPage = value } }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PolarStationOpenVoiceSettings"))) { _ in selectedPage = .voice }
         .task {
-            applyProjection(); reload(); inspectCodexNotify()
+            applyProjection(); reload()
             applyMessages()
         }
         .onChange(of: projection) { _ in applyProjection() }
@@ -188,7 +183,10 @@ import AppKit
         case .voice:
             VoiceSettingsView(platform: voicePlatform, openSetup:openSetup,promptEditor:promptEditor,formBuffer:voiceFormBuffer)
         case .appearance:
-            Section("Theme") { StationThemePicker(projection: projection, save: updateAppearance) }
+            Section("Theme") {
+                StationThemePicker(projection: projection) { updateAppearance(.theme($0)) }
+                    .disabled(isLoading)
+            }
             Section("Monitor views") {
                 Text("Layout, Inbox and Settings share one width. Sessions adds a column only on Layout.")
                     .foregroundStyle(.secondary)
@@ -200,27 +198,20 @@ import AppKit
             Section("Control Center width") {
                 TextField("Adaptive, or 200–390", text: $widthText)
                 HStack {
-                    Button("Use Adaptive Width") {
-                        appearance.layoutMapWidth = nil
-                        appearance.inboxWidth = nil
-                        appearance.interfaceTextScalePercent = UInt16(interfaceTextScale)
-                        updateAppearance(appearance)
-                    }
+                    Button("Use Adaptive Width") { updateAppearance(.layoutMapWidth(nil)) }.disabled(isLoading)
                     Button("Save Appearance") {
-                        appearance.layoutMapWidth = UInt16(widthText)
-                        appearance.inboxWidth = nil
-                        appearance.interfaceTextScalePercent = UInt16(interfaceTextScale)
-                        updateAppearance(appearance)
+                        updateAppearance(.controls(width: UInt16(widthText), scale: UInt16(interfaceTextScale),
+                                                   delivery: appearance.terminalDeliveryMode))
                     }
                     .disabled(
-                        UInt16(widthText).map { !(200...390).contains($0) } ?? !widthText.isEmpty
+                        isLoading || (UInt16(widthText).map { !(200...390).contains($0) } ?? !widthText.isEmpty)
                     )
                 }
             }
             Section("Chat memory — in memory only") {
                 TextField("Messages and index (MiB)", value: $appearance.lgpCache.messageMiB, format: .number)
                 TextField("Rendered content (MiB)", value: $appearance.lgpCache.presentationMiB, format: .number)
-                Button("Save Chat Memory") { updateAppearance(appearance) }
+                Button("Save Chat Memory") { updateAppearance(.lgpCache(appearance.lgpCache)) }.disabled(isLoading)
             }
             Section("Application text size") {
                 Slider(value: $interfaceTextScale, in: 80...200, step: 10)
@@ -235,8 +226,8 @@ import AppKit
                 Text("Terminal font remains a separate Workspace setting.")
                     .foregroundStyle(.secondary)
             }
-        case .intelligence:
-            Section("Session monitoring") {
+        case .intelligence, .monitoring, .summaries, .notify:
+            if selectedPage == .intelligence || selectedPage == .monitoring { Section("Session monitoring") {
                 Toggle("Monitor tmux Sessions", isOn: $monitoring.enabled)
                 Toggle("Use Codex pane-title signals", isOn: $monitoring.codexTitleDetection)
                 Stepper("Analyze after quiet: \(monitoring.quietPeriodMilliseconds / 1000) seconds", value: $monitoring.quietPeriodMilliseconds, in: 1_000...30_000, step: 1_000)
@@ -244,24 +235,22 @@ import AppKit
                 Text("tmux activity and bell events are event-driven. Pane output is captured only once after quiet when AI summaries are enabled.")
                     .foregroundStyle(.secondary)
             }
-            Section("AI Session summaries") {
-                Toggle("Use Codex app-server summaries", isOn: $summary.enabled)
-                TextField("Codex executable", text: $summary.command)
-                TextField("Model (Auto when empty)", text: Binding(get: { summary.model ?? "" }, set: { summary.model = $0.isEmpty ? nil : $0 }))
+            }
+            if selectedPage == .intelligence || selectedPage == .summaries { Section("Automatic summaries") {
+                Toggle("Use Adam summaries", isOn: $summary.enabled)
+                AIServiceSettingsView(purpose:"summary", summary:$summary.model, manage:openAI)
                 Stepper("Timeout: \(summary.timeoutMilliseconds / 1000) seconds", value: $summary.timeoutMilliseconds, in: 1_000...60_000, step: 1_000)
                 HStack { Button("Test Provider") { testSessionSummary(summary) }.disabled(!summary.enabled); Button("Save") { updateSessionSummary(summary) } }
                 if let providerTestResult { Text(providerTestResult).foregroundStyle(.green) }
                 Text("If AI is disabled or fails, generic activity settles to Unknown; direct Codex and bell signals remain visible.").foregroundStyle(.secondary)
             }
-            Section("Codex completion signal") {
+            }
+            if selectedPage == .intelligence || selectedPage == .notify { Section("Codex Notify") {
                 Text(codexNotifyStatus.map { "Status: \($0.rawValue.capitalized)" } ?? "Status: Not checked")
-                HStack {
-                    Button("Check", action: inspectCodexNotify)
-                    Button("Add Polar Station Notify", action: configureCodexNotify)
-                        .disabled(codexNotifyStatus == .conflict || codexNotifyStatus == .invalid || codexNotifyStatus == .unsafe || codexNotifyStatus == .configured)
-                }
-                Text("An existing notify command is reported as Conflict and is never overwritten or chained.")
+                Button("Check", action: inspectCodexNotify)
+                Text("Legacy configuration only. Notifications use the app server. Existing commands are preserved.")
                     .foregroundStyle(.secondary)
+            }
             }
         case .notifications:
             if requestConnector != nil && requestCodex != nil {
@@ -304,13 +293,6 @@ import AppKit
                 ))
                 Text("Notifications use generic aggregate text and never include terminal output.").foregroundStyle(.secondary)
             }
-        case .workspace:
-            Section("Current Workspace") {
-                Slider(value: $workspaceFont, in: 10...32, step: 1)
-                Text("Terminal font: \(Int(workspaceFont)) pt")
-                Button("Apply to Current Workspace") { updateWorkspaceFont(UInt8(workspaceFont)) }
-                Text("Font remains part of the selected Workspace, not global Settings.").foregroundStyle(.secondary)
-            }
         case .connections:
             Section { Button("Open Connections…", action: openConnections) } footer: { Text("Connection targets remain in the Host target registry.") }
         case .resources:
@@ -328,13 +310,9 @@ import AppKit
         }
         if editLease?.replaces(.sessionSummary) != false { summary = projection.sessionSummary }
         if editLease?.replaces(.monitoring) != false { monitoring = projection.monitoring }
-        if loadedWorkspaceFont == nil || workspaceFont == loadedWorkspaceFont {
-            workspaceFont = Double(currentWorkspaceFontSize ?? 13)
-        }
-        loadedWorkspaceFont = Double(currentWorkspaceFontSize ?? 13)
     }
 
     private func symbol(_ page: Page) -> String {
-        switch page { case .voice: "mic"; case .appearance: "paintbrush"; case .intelligence: "sparkles"; case .notifications: "bell"; case .workspace: "rectangle.3.group"; case .connections: "network"; case .resources: "externaldrive" }
+        switch page { case .voice: "mic"; case .appearance: "paintbrush"; case .intelligence, .monitoring, .summaries, .notify: "sparkles"; case .notifications: "bell"; case .connections: "network"; case .resources: "externaldrive" }
     }
 }

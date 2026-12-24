@@ -1,7 +1,15 @@
 # Build on Linux
 
+On the first build, Git fetches the pinned OpenAI Codex revision. The build
+script applies the runtime patches in `patches/codex` and verifies the resulting
+tree and commit before running Cargo. The `file:///polar/codex.git` URL is
+mapped to your Cargo cache for this build only. No system directory or
+global Git configuration is required. Use the Python entry below for setup.
+
+For FIDO2 security keys install the libfido2 runtime (Debian and Ubuntu package `libfido2-1` version 1.9.0 or later).
+
 The current frontend targets Linux x86_64 with Wayland. Install Rust (version in
-`rust-toolchain.toml`), Zig 0.15.2, Python 3.11+, Git, a C/C++ compiler, binutils,
+`rust-toolchain.toml`), Zig 0.17.0, Python 3.11+, Git, a C/C++ compiler, binutils,
 pkg-config, rsync, CMake 3.18+ and SCons 4.11.1. Godot needs its normal Linux/Vulkan development
 headers, including native GTK4 and libepoxy development packages for the graphics
 bridge. These use the host development SDK; the explicit sysroot below is for
@@ -19,7 +27,7 @@ Prepare Ghostty and Godot checkouts at the same revisions listed in
 The build keeps managed copies and leaves those supplied checkouts intact.
 
 Supply a GTK development sysroot containing GTK4, libadwaita, gettext,
-Blueprint, Wayland, fontconfig, HarfBuzz and epoxy, under `usr/bin`, `usr/include`
+Blueprint 0.20 or later, Wayland, fontconfig, HarfBuzz, FreeType, EGL, gtk4-layer-shell and epoxy, under `usr/bin`, `usr/include`
 and `usr/lib/x86_64-linux-gnu`. Supply a Graphviz sysroot containing `dot`, its
 libraries/plugins and notices under `usr/`. These are explicit development
 inputs; no private checkout or infrastructure account is needed. This entry

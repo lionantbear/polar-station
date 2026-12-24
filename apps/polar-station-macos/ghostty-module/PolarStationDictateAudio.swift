@@ -11,6 +11,18 @@ import PolarTmuxMacUI
 
 typealias PolarStationDictateAudio = StationMicrophoneCapture
 
+/// Both Dictate and the upload test write PCM incrementally. The Rust writer
+/// drains accepted packets and recognizes the shared input failure codes.
+func stationInterruptCapture(_ speech: OpaquePointer?, id: String, reason: String) {
+    Array(id.utf8).withUnsafeBufferPointer { operation in
+        let delivered = Array(reason.utf8).withUnsafeBufferPointer { code in
+            polar_station_dictate_speech_interrupt_with_reason(speech, operation.baseAddress, operation.count,
+                                                                code.baseAddress, code.count)
+        }
+        if !delivered { polar_station_dictate_speech_cancel(speech, operation.baseAddress, operation.count) }
+    }
+}
+
 /// Native test/playback controls reuse the same microphone adapter. Test results
 /// never enter the normal target router or any user's draft.
 @MainActor
@@ -22,6 +34,7 @@ final class PolarStationVoiceTools {
     private var processing: String?
     private var upload = false
     private var callback: (@MainActor ([String:Any])->Void)?
+    private var playbackID: String?
     private var player: AVAudioPlayer?
     private var playbackGeneration: UInt64 = 0
     private var exportPanel: NSSavePanel?
@@ -56,8 +69,6 @@ final class PolarStationVoiceTools {
         case "recover_recording":
             guard let id=input["id"] as? String, let recoverRecording else {reply(["error":"Saved recording input is unavailable"]);return}
             cancelTests();recoverRecording(id)
-        case "accessibility_permission":
-            GlobalEventTap.shared.enableStationDictate();reply(["message":"Accessibility permission requested. Return here after allowing Polar Station."])
         case "set_shortcut":
             let value=input["shortcut"] as? String ?? ""
             if let setShortcut {setShortcut(value,reply)}else{reply(["error":"Shortcut registration is unavailable"])}
@@ -72,26 +83,37 @@ final class PolarStationVoiceTools {
             }
             let send=upload;let key=Array(id.utf8)
             audio.start(operation:id,maximumMS:10000,deviceUID:input["device"] as? String,chunk:{[worker,local,weak self] data in
-                if let level=local.meter(data) { Task { @MainActor [weak self] in self?.callback?(["level":level]) } }
+                if let level=local.meter(data) { Task { @MainActor [weak self] in guard self?.operation == id else { return }; self?.callback?(["level":level]) } }
                 if !send {return local.append(data)}
                 return key.withUnsafeBufferPointer {id in data.withUnsafeBytes {bytes in
                     polar_station_dictate_speech_append(worker.handle,id.baseAddress,id.count,bytes.bindMemory(to:UInt8.self).baseAddress,data.count)
                 }}
             },ready:{_ in reply(["message":"Recording test… Stop when ready (maximum 10 seconds).","test_status":"Recording"])
             },limit:{[weak self] _ in self?.finishTest()},failed:{[weak self] id,error in
-                self?.audio.cancel();key.withUnsafeBufferPointer {polar_station_dictate_speech_cancel(self?.worker.handle,$0.baseAddress,$0.count)}
-                self?.operation=nil;reply(["error":error,"test_status":"Microphone/storage failed; saved Test audio retained"])
+                guard let self, self.operation == id else { return }
+                if send { stationInterruptCapture(self.worker.handle, id: id, reason: error) }
+                self.operation=nil;reply(["error":error,"test_status":"Microphone test interrupted"])
                 MicrophonePermissionPresentation.showCaptureFailureIfNeeded()
             })
         case "seek_playback":
+            if let id = input["id"] as? String, id != playbackID { return }
             if let time=input["seconds"] as? Double,let player {player.currentTime=max(0,min(time,player.duration))}
         case "pause_playback": player?.pause()
         case "resume_playback": player?.play()
-        case "stop_playback": playbackGeneration &+= 1;player?.stop()
+        case "stop_playback":
+            if let id = input["id"] as? String, id != playbackID { return }
+            playbackID=nil; playbackGeneration &+= 1;player?.stop()
         case "stop_test": finishTest()
         case "cancel_test": cancelTests(); reply(["message":"Test stopped; saved audio retained"])
-        case "play_recording", "export_recording":
+        case "toggle_recording", "play_recording", "export_recording":
             guard let id=input["id"] as? String else{return}
+            if input["op"] as? String == "toggle_recording", playbackID == id, let player {
+                if player.isPlaying { player.pause() } else { player.play() }
+                return
+            }
+            playbackID = id
+            player?.stop()
+            player=nil
             playbackGeneration &+= 1
             let generation=playbackGeneration
             exportPanel?.cancel(nil);exportPanel=nil;player?.stop()
@@ -124,7 +146,12 @@ final class PolarStationVoiceTools {
         operation=nil;processing=nil;callback=nil;_ = local.take();player?.stop()
     }
     private func finishTest() {
-        guard let id=operation else{return};operation=nil;_ = audio.finish(operation:id)
+        guard let id=operation else{return};operation=nil
+        guard audio.finish(operation:id) else {
+            if upload { stationInterruptCapture(worker.handle, id: id, reason: "voice.input_capture_failed") }
+            callback?(["error":"voice.input_capture_failed","test_status":"Microphone test interrupted"])
+            return
+        }
         guard upload else {
             do {player=try AVAudioPlayer(data:Self.wav(local.take()));player?.play();callback?(["message":"Local microphone test complete; playing back. No audio was uploaded.","test_status":"Microphone captured"])}catch{callback?(["error":error.localizedDescription])};return
         }

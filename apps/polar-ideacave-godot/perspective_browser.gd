@@ -71,7 +71,7 @@ func _build_perspective_controls()->void:
 	for i in perspectives.size():
 		var item:Dictionary=perspectives[i]
 		var plaque=load("res://addons/polar_graphics/depth/spatial_plaque_mesh.gd").new()
-		plaque.dimensions=Vector2(2.1,.50);plaque.continuous_context_materials=true
+		plaque.dimensions=plaque.PERSPECTIVE_SIZE;plaque.continuous_context_materials=true
 		plaque.title=str(item.title);plaque.glyph_kind=i%4;plaque.accent=Color("78d8df")
 		forest.world.add_child(plaque);forest._track_card(plaque)
 		plaque.title_label.pixel_size=.0041;plaque.title_label.font_size=60;plaque.title_label.width=463;plaque.title_label.position.x=0;plaque.glyph_label.hide()
@@ -168,7 +168,7 @@ func _refresh_selection()->void:
 	var id:String=_cursor()
 	forest.set_selection(id)
 	if detail_sheet and detail_sheet.active:detail_sheet.present(id)
-	_apply_filter();_trace_state()
+	_apply_filter();_publish_browser_state()
 
 func _cursor()->String:
 	return display_cursor if not display_cursor.is_empty() and model.records.has(display_cursor) and model.canonical(display_cursor)==navigation.selected_id else navigation.selected_id
@@ -176,10 +176,10 @@ func _cursor()->String:
 func displayed_selection()->String:return _cursor()
 
 func show_details()->void:
-	detail_sheet.present(_cursor());_trace_state()
+	detail_sheet.present(_cursor());_publish_browser_state()
 
 func _activate_node(id:String)->void:
-	if not model.group_reference_for(id).is_empty():
+	if not model.group_reference_for(id).is_empty() and not model.group_reference_for(id).get("member",false):
 		# Close the current reader before selecting another occurrence; otherwise
 		# a double-click would prepare an unseen reader layout only to close it.
 		if detail_sheet.active:_close_details();detail_sheet._settle()
@@ -294,7 +294,9 @@ func _apply_filter()->void:
 		for id in _filter_matches:
 			var parent_id:String=id
 			while projection.parents.has(parent_id):
-				parent_id=str(projection.parents[parent_id].from);context[parent_id]=true
+				parent_id=str(projection.parents[parent_id].from)
+				if context.has(parent_id):break
+				context[parent_id]=true
 	var dimming:Dictionary={}
 	if _filter_active:
 		for id in forest.plaques_3d:
@@ -305,7 +307,7 @@ func _apply_filter()->void:
 func _end_axis()->void:
 	_axis="";_gesture_region="";_gesture_amount=0;_horizontal_amount=0
 func _step_granularity(delta:int)->void:
-	requested_granularity=clampi(requested_granularity+delta,0,int(projection.max_level))
+	requested_granularity=clampi(requested_granularity+delta,int(projection.get("min_level",0)),int(projection.max_level))
 	granularity_requested.emit(requested_granularity)
 func _input(event:InputEvent)->void:
 	if event is InputEventMouse or event is InputEventGesture:

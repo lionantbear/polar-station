@@ -13,6 +13,7 @@ const native_workspace_store = @import("native_workspace_store.zig");
 pub const Command = union(enum) {
     get_catalog,
     get_workspace,
+    get_session_tabs: u32,
     select_workspace: []const u8,
     select_tab: []const u8,
     set_display_mode: struct {
@@ -30,7 +31,7 @@ pub const Command = union(enum) {
     focus_sidebar_slot: u8,
 
     pub fn isRead(self: Command) bool {
-        return self == .get_catalog or self == .get_workspace;
+        return self == .get_catalog or self == .get_workspace or self == .get_session_tabs;
     }
 
     pub fn isLifecycle(self: Command) bool {
@@ -98,6 +99,8 @@ pub fn decode(
         .get_catalog
     else if (std.mem.eql(u8, command_type, "get_workspace"))
         .get_workspace
+    else if (std.mem.eql(u8, command_type, "get_session_tabs"))
+        .{ .get_session_tabs = std.math.cast(u32, try requireU64(command_object, "offset")) orelse return error.InvalidFrame }
     else if (std.mem.eql(u8, command_type, "select_workspace"))
         .{ .select_workspace = try requireIdentifier(command_object, "workspace_id") }
     else if (std.mem.eql(u8, command_type, "select_tab"))
@@ -201,6 +204,9 @@ pub fn encodeSuccess(
     catalog: native_workspace_store.Catalog,
     sessions: *const session_runtime.Cache,
 ) ![]u8 {
+    if (request.command == .get_session_tabs) {
+        return encodeSessionTabs(allocator, request, catalog);
+    }
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const temporary = arena.allocator();
@@ -301,6 +307,55 @@ pub fn encodeSuccess(
         .projection = projection,
         .impact = "none",
         .automatic_apply_candidate = false,
+    });
+}
+
+fn encodeSessionTabs(
+    allocator: std.mem.Allocator,
+    request: *const Request,
+    catalog: native_workspace_store.Catalog,
+) ![]u8 {
+    const WorkspaceBinding = struct {
+        execution_target: []const u8,
+        tmux_session_id: []const u8,
+    };
+    const SessionTab = struct {
+        number: u32,
+        title: []const u8,
+        current: bool,
+        bindings: []const WorkspaceBinding,
+    };
+    const snapshot = catalog.selected() orelse return error.WorkspaceNotFound;
+    const start = @min(@as(usize, request.command.get_session_tabs), snapshot.tabs.len);
+    const end = @min(start + 4, snapshot.tabs.len);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const temporary = arena.allocator();
+    const tabs = try temporary.alloc(SessionTab, end - start);
+    for (snapshot.tabs[start..end], 0..) |tab, index| {
+        var bindings: std.ArrayList(WorkspaceBinding) = .empty;
+        for (tab.panes) |pane| {
+            if (!pane.isTerminal()) continue;
+            try bindings.append(temporary, .{
+                .execution_target = pane.execution_target_id,
+                .tmux_session_id = pane.tmux_session_id,
+            });
+        }
+        tabs[index] = .{
+            .number = @intCast(start + index + 1),
+            .title = tab.title,
+            .current = std.mem.eql(u8, tab.id, snapshot.selected_tab_id),
+            .bindings = bindings.items,
+        };
+    }
+    return encodeCompletion(allocator, request, catalog.catalog_revision, .{
+        .type = "session_tabs",
+        .projection = .{
+            .workspace_id = snapshot.workspace_id,
+            .workspace_title = snapshot.workspace_name,
+            .tabs = tabs,
+            .next_offset = if (end < snapshot.tabs.len) @as(?u32, @intCast(end)) else null,
+        },
     });
 }
 

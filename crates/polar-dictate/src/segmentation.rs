@@ -17,12 +17,13 @@ impl PauseSegmenter {
         if start_sample != expected {
             *self = Self { through: start_sample, segment_start: start_sample, ..Default::default() };
         }
-        self.pending.extend(pcm.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])));
+        let (pcm_samples, _) = pcm.as_chunks::<2>();
+        self.pending.extend(pcm_samples.iter().copied().map(i16::from_le_bytes));
         let count = self.pending.len() / 320 * 320;
         let samples = self.pending.drain(..count).collect::<Vec<_>>();
         let mut boundaries = Vec::new();
-        for frame in samples.chunks_exact(320) {
-            let speech = self.detector.is_speech(frame.try_into().expect("one canonical frame"));
+        for frame in samples.as_chunks::<320>().0 {
+            let speech = self.detector.is_speech(frame);
             if let Some(boundary) = self.observe(speech) { boundaries.push(boundary); }
         }
         boundaries

@@ -5,26 +5,31 @@ use std::{process::Stdio, time::Duration};
 
 #[cfg(feature = "runtime")]
 use crate::SshConnectionLease;
+#[cfg(any(test, feature = "runtime"))]
 use crate::{is_canonical_ssh_control_socket, is_canonical_ssh_destination};
 
+#[cfg(any(test, feature = "runtime"))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct SshEndpoint {
+pub(crate) struct SshEndpoint {
     pub(crate) destination: String,
     pub(crate) control_socket: String,
 }
 
+#[cfg(any(test, feature = "runtime"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RemotePty {
+pub(crate) enum RemotePty {
     None,
     Required,
 }
 
+#[cfg(any(test, feature = "runtime"))]
 #[derive(Debug, Clone)]
-pub struct SshCommand {
+pub(crate) struct SshCommand {
     pub program: String,
     pub args: Vec<String>,
 }
 
+#[cfg(any(test, feature = "runtime"))]
 impl SshEndpoint {
     pub fn managed(
         destination: impl Into<String>,
@@ -45,22 +50,25 @@ impl SshEndpoint {
             control_socket,
         })
     }
-    pub fn destination(&self) -> &str {
-        &self.destination
-    }
-    pub fn control_socket(&self) -> &str {
-        &self.control_socket
-    }
+    
+    
     /// Trusted Rust-generated remote command. Not a frontend command API.
     pub fn command(&self, remote_command: String, pty: RemotePty) -> SshCommand {
-        self.render(remote_command, pty, false)
+        self.render(remote_command, pty)
     }
-    /// Frozen wire shape for the retired frontend-execute protocol only.
-    /// Current Host execution always uses command().
-    pub fn legacy_attach_metadata(&self, remote_command: String) -> SshCommand {
-        self.render(remote_command, RemotePty::Required, true)
+    #[cfg(feature = "runtime")]
+    pub(crate) fn sftp_command(&self) -> SshCommand {
+        let mut command = self.command("sftp".into(), RemotePty::None);
+        let options = command.args.len() - 2;
+        command.args.splice(
+            options..options,
+            ["-a", "-x", "-oClearAllForwardings=yes", "-s"].map(str::to_owned),
+        );
+        command.program = "/usr/bin/ssh".into();
+        command
     }
-    fn render(&self, remote_command: String, pty: RemotePty, legacy: bool) -> SshCommand {
+
+    fn render(&self, remote_command: String, pty: RemotePty) -> SshCommand {
         let mut args = vec![
             "-q".into(),
             "-S".into(),
@@ -71,16 +79,14 @@ impl SshEndpoint {
         if pty == RemotePty::Required {
             args.push("-tt".into());
         }
-        if !legacy {
-            args.extend([
-                "-o".into(),
-                "ControlMaster=no".into(),
-                "-o".into(),
-                "BatchMode=yes".into(),
-            ]);
-            if pty == RemotePty::None {
-                args.push("-T".into());
-            }
+        args.extend([
+            "-o".into(),
+            "ControlMaster=no".into(),
+            "-o".into(),
+            "BatchMode=yes".into(),
+        ]);
+        if pty == RemotePty::None {
+            args.push("-T".into());
         }
         args.extend([self.destination.clone(), remote_command]);
         SshCommand {
@@ -92,7 +98,8 @@ impl SshEndpoint {
 
 /// Explicit unmanaged execution is retained for standalone library consumers.
 /// Station obtains a managed endpoint from its shared manager instead.
-pub fn direct_command(
+#[cfg(feature = "runtime")]
+pub(crate) fn direct_command(
     destination: &str,
     remote_command: String,
     pty: RemotePty,
@@ -149,7 +156,7 @@ pub fn shell_arguments(args: &[String]) -> String {
 
 #[cfg(feature = "runtime")]
 impl SshConnectionLease {
-    pub async fn change_forward(&self, cancel: bool, rule: &str) -> io::Result<()> {
+    pub(crate) async fn change_forward(&self, cancel: bool, rule: &str) -> io::Result<()> {
         if self.master_exited() {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -159,7 +166,7 @@ impl SshConnectionLease {
         let status = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::process::Command::new("/usr/bin/ssh")
-                .args(self.forward_control_args(cancel, rule))
+                .args(self.forward_control_args(cancel, rule).map_err(io::Error::other)?)
                 .kill_on_drop(true)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

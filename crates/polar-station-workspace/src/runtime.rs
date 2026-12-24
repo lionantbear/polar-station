@@ -8,6 +8,8 @@ use crate::validation::validate_label;
 
 pub const SESSION_RUNTIME_SCHEMA_VERSION: u32 = 1;
 
+fn is_false(value: &bool) -> bool { !*value }
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ProcessRestoreSpec {
@@ -23,6 +25,8 @@ pub enum ProcessRestoreSpec {
         endpoint_id: String,
         thread_id: String,
         socket_path: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        tui_workspace: bool,
     },
     /// An optional client-host CLI, bound to a live SSH/local forward. This
     /// transient socket is never a durable auto-restart recipe.
@@ -52,7 +56,7 @@ impl ProcessRestoreSpec {
 
     fn validate(&self) -> Result<(), WorkspaceError> {
         match self {
-            Self::CodexAppServer { owner_host_id, endpoint_id, thread_id, socket_path }
+            Self::CodexAppServer { owner_host_id, endpoint_id, thread_id, socket_path, .. }
             | Self::CodexForwardedCli { owner_host_id, endpoint_id, thread_id, socket_path } => {
                 if [owner_host_id, endpoint_id, thread_id].iter().any(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
                     || !socket_path.starts_with('/') || socket_path.len() > 4096 || socket_path.chars().any(char::is_control) {
@@ -96,12 +100,22 @@ impl ProcessRestoreSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStartupGit {
+    pub branch: Option<String>,
+    pub worktree: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionLaunchSpec {
     pub session_name: String,
     #[serde(default)]
     pub working_directory: Option<String>,
     #[serde(default)]
     pub process: ProcessRestoreSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_git: Option<SessionStartupGit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_permission: Option<String>,
 }
 
 impl SessionLaunchSpec {
@@ -110,6 +124,8 @@ impl SessionLaunchSpec {
             session_name: session_name.into(),
             working_directory: working_directory.map(str::to_owned),
             process: ProcessRestoreSpec::Shell,
+            startup_git: None,
+            startup_permission: None,
         }
     }
 
@@ -126,6 +142,8 @@ impl SessionLaunchSpec {
                 session_id: session_id.into(),
                 yolo,
             },
+            startup_git: None,
+            startup_permission: None,
         };
         spec.validate()?;
         Ok(spec)
@@ -184,6 +202,12 @@ impl ManagedSessionRecord {
         format!("station-session-{}", self.id)
     }
 
+    pub fn can_restart_codex_in_place(&self) -> bool {
+        self.status == SessionRecoveryStatus::Ready
+            && self.created_unix_seconds.is_some()
+            && matches!(self.launch.process, ProcessRestoreSpec::CodexAppServer { .. })
+    }
+
     pub fn permits_restart(&self) -> bool {
         !self.process_completed
             && !matches!(self.status, SessionRecoveryStatus::Ended | SessionRecoveryStatus::Ending)
@@ -214,7 +238,7 @@ pub fn decide_recovery(
     matching_markers: usize,
     occupied: bool,
 ) -> SessionRecoveryDecision {
-    if record.status == SessionRecoveryStatus::Ended {
+    if record.status == SessionRecoveryStatus::Ended && matching_markers == 0 {
         SessionRecoveryDecision::KeepEnded
     } else if record.status == SessionRecoveryStatus::Ending {
         if matching_markers == 0 && !occupied { SessionRecoveryDecision::End } else { SessionRecoveryDecision::KeepEnded }
@@ -226,7 +250,10 @@ pub fn decide_recovery(
         SessionRecoveryDecision::Conflict
     } else if same_server || record.process_completed {
         SessionRecoveryDecision::End
-    } else if record.permits_restart() {
+    } else if record.status != SessionRecoveryStatus::Manual
+        && record.permits_restart()
+        && matches!(record.launch.process, ProcessRestoreSpec::Command { auto_restart: true, .. })
+    {
         SessionRecoveryDecision::Restore
     } else {
         SessionRecoveryDecision::Manual

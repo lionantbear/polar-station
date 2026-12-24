@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{IfKind, IfPredicate, ServiceDaemon, ServiceInfo};
+use std::net::SocketAddr;
 
 pub const SERVICE_TYPE: &str = "_polar-tmux._tcp.local.";
 pub const WEBSOCKET_PATH: &str = "/v1/ws";
@@ -13,11 +14,15 @@ pub struct DiscoveryAdvertisement {
 impl DiscoveryAdvertisement {
     pub fn advertise(host_id: &str, port: u16) -> Result<Self> {
         let service = service_info(host_id, port)?;
+        Self::register(service)
+    }
+
+    pub(crate) fn register(service: ServiceInfo) -> Result<Self> {
         let fullname = service.get_fullname().to_string();
         let daemon = ServiceDaemon::new().context("failed to start mDNS daemon")?;
         daemon
             .register(service)
-            .context("failed to advertise Polar Tmux Host")?;
+            .context("failed to advertise Polar Station Host")?;
         Ok(Self { daemon, fullname })
     }
 }
@@ -53,6 +58,44 @@ fn service_info(host_id: &str, port: u16) -> Result<ServiceInfo> {
     )
     .context("failed to construct Polar Tmux discovery record")
     .map(ServiceInfo::enable_addr_auto)
+}
+
+pub(crate) fn mobile_service_info(
+    service_type: &str,
+    instance: &str,
+    hostname: &str,
+    listener: SocketAddr,
+    properties: &[(&str, &str)],
+) -> Result<ServiceInfo> {
+    let bind_ip = listener.ip();
+    let service = if bind_ip.is_unspecified() {
+        let mut service = ServiceInfo::new(
+            service_type,
+            instance,
+            hostname,
+            "",
+            listener.port(),
+            properties,
+        )?
+        .enable_addr_auto();
+        service.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(
+            move |interface| {
+                let ip = interface.ip();
+                !ip.is_loopback() && ip.is_ipv4() == bind_ip.is_ipv4()
+            },
+        ))]);
+        service
+    } else {
+        ServiceInfo::new(
+            service_type,
+            instance,
+            hostname,
+            bind_ip,
+            listener.port(),
+            properties,
+        )?
+    };
+    Ok(service)
 }
 
 

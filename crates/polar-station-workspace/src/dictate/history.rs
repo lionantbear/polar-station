@@ -182,7 +182,8 @@ impl History {
             .and_then(|s| s.error.as_deref())
             .unwrap_or("");
         let (notice_title, notice) =
-            if record.is_some_and(|r| r.saved_samples > 0) && !has_transcript && !active {
+            if let Some(copy) = super::preview::failure_copy(error).filter(|_| can_recover && !has_transcript && (error == "voice.input_signal_stuck" || polar_dictate::CaptureInterruption::from_code(error).is_some() || error.starts_with("voice.transcription_empty"))) { copy }
+            else if record.is_some_and(|r| r.saved_samples > 0) && !has_transcript && !active {
                 (
                     if error.is_empty() {
                         "Saved recording"
@@ -207,7 +208,8 @@ impl History {
             "duration_ms":summary.as_ref().map_or(0,|s|s.saved_samples.saturating_mul(1000)/SAMPLE_RATE),"text":quote(text.clone()),"raw":quote(original.clone()),"can_copy":!text.trim().is_empty(),"can_copy_original":!original.trim().is_empty(),
             "can_original":!original.trim().is_empty(),"can_refined":has_result,
             "can_recover":can_recover&&super::valid_text(&text)&&record.is_some_and(|r|r.validate_saved_input().is_ok()),
-            "can_retry":can_recover&&record.is_some_and(|r|r.original().is_none()||r.cleanup_error.is_some()),
+            "can_listen":!active && record.is_some_and(|r| r.saved_samples > 0 && !r.audio_expired),
+            "can_retry":can_recover && error != "voice.input_signal_stuck" && record.is_some_and(|r|r.original().is_none()||r.cleanup_error.is_some()),
             "retry_label":if record.is_some_and(|r|r.original().is_some()) {"Retry refinement"}else{"Retry transcription"},
             "can_insert":reusable&&super::valid_text(&text)&&(record.is_none()||record.is_some_and(|r|r.validate_saved_input().is_ok())),
             "can_pin":saved.is_some(),"pin_label":if summary.as_ref().is_some_and(|s|s.pinned){"Allow automatic cleanup"}else{"Keep this record"},

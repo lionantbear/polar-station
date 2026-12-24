@@ -11,8 +11,6 @@ pub use policy::CachePolicy;
 pub use tools::{tools_collapsed, merge_activity};
 mod reading;
 pub use reading::{ReadingHint, ReadingState, SourceAnchor};
-#[cfg(target_arch = "wasm32")]
-mod wasm;
 
 pub const MESSAGE_CACHE_BYTES: usize = 512 * 1024 * 1024;
 pub const PRESENTATION_CACHE_BYTES: usize = 32 * 1024 * 1024;

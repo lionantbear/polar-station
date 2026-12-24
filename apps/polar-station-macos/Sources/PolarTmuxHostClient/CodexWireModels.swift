@@ -140,6 +140,7 @@ public struct CodexChannelStatusV1: Decodable, Equatable, Sendable {
 }
 public enum CodexCommandV1: Encodable, Equatable, Sendable {
     case getUi, getSettings, getTelegramStatus, getBindings
+    case checkEndpoint(endpoint:String)
     case startLocalServer(endpoint:String)
     case updateSettings(revision: UInt64, settings: CodexControlSettingsV1)
     case listHistory(endpoint: String, cursor: String?, search: String?, archived: Bool, includeSubagents: Bool)
@@ -163,6 +164,7 @@ public enum CodexCommandV1: Encodable, Equatable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case .checkEndpoint(let endpoint):try c.encode("check_endpoint",forKey:.kind);try c.encode(endpoint,forKey:.endpoint_id)
         case .startLocalServer(let endpoint):try c.encode("start_local_server",forKey:.kind);try c.encode(endpoint,forKey:.endpoint_id)
         case .getUi: try c.encode("get_ui", forKey: .kind)
         case .getSettings: try c.encode("get_settings", forKey: .kind)
@@ -223,6 +225,8 @@ public struct CodexRequestEnvelopeV1: Encodable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey { case protocolVersion = "protocol_version", api, requestID = "request_id", ownerHostID = "owner_host_id", command }
 }
 public struct CodexHistoryDetailV1: Codable, Equatable, Sendable {
+    public let upgrade: String?
+    public let upgrade_revision: String?
     public let thread: CodexHistoryThreadV1
     public let turn_id: String?
     public let turn_status: String?
@@ -230,15 +234,21 @@ public struct CodexHistoryDetailV1: Codable, Equatable, Sendable {
     public let assistant_text: String?
 }
 public struct CodexHistoryThreadV1: Codable, Equatable, Sendable, Identifiable {
+    public let history_mode: String?
+    public let model_provider: String?
+    public let model: String?
+    public let reasoning_effort: String?
     public let preview: String?
     public let thread_id: String
     public let display_name: String
     public let cwd: String
     public let updated_at: Int64
+    public let recency_at: Int64?
     public let status: String
     public var id: String { thread_id }
 }
 public enum CodexResultV1: Decodable, Equatable, Sendable {
+    case endpointReady
     case ui([String: String])
     case settings(CodexControlSettingsV1)
     case telegramStatus(CodexChannelStatusV1)
@@ -254,6 +264,7 @@ public enum CodexResultV1: Decodable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         switch try c.decode(String.self, forKey: .kind) {
+        case "endpoint_ready": self = .endpointReady
         case "ui": self = try .ui(c.decode([String: String].self, forKey: .labels))
         case "settings": self = try .settings(c.decode(CodexControlSettingsV1.self, forKey: .settings))
         case "telegram_status": self = try .telegramStatus(c.decode(CodexChannelStatusV1.self, forKey: .status))

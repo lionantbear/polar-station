@@ -13,6 +13,15 @@ final class StationDictateTarget {
     private(set) var value: [String: Any]
     enum Delivery: String { case applied, unchanged, unknown, no_target }
     var sourceApplied: (([String:Any])->Void)?
+    var setupProgress: ((String, String?, String?) -> Void)?
+    private var setupRecoveryID: String?
+    private var setupPhase: String?
+    func reportSetupProgress(_ phase: String, error: String?, retryID: String?) {
+        guard let setupProgress, phase != setupPhase || setupRecoveryID != retryID else { return }
+        setupRecoveryID = retryID
+        setupPhase = phase
+        setupProgress(phase, error, retryID)
+    }
     var submit: ((String)->Bool)?
     func submitInserted(_ text:String)->Bool {submit?(text) ?? false}
     private let deliver:(String,@escaping (Delivery)->Void)->Void
@@ -79,13 +88,11 @@ final class PolarStationDictate {
     private(set) var error: String?
     private var ready = false
     private var stopped = false
-    var backendSwitchBlocked: Bool { captureID != nil || submittedID != nil }
+    var backendSwitchBlocked: Bool { captureID != nil || submittedID != nil || presentation["operation_id"] is String }
     private var captureID: String?
     private var submittedID: String?
     private var heldID: String?
     private let gesture = polar_station_shortcut_gesture_new()
-    private var voiceSettingsLoaded = false
-    private var voiceMicrophone: String?
     private var shortcutBinding = "Fn"
     private var previewSendHeld=false
     private var settingsObserver: NSObjectProtocol?
@@ -206,11 +213,14 @@ final class PolarStationDictate {
         captured = [target.value["identity"] as? String ?? "": target]
         input(["type":"refine_context", "context_id":contextID, "project":project as Any? ?? NSNull(), "operation_id":id, "target":target.value, "text":text])
     }
-    func toggle(targets: [StationDictateTarget], reference: String = "") {
+    func toggle(targets: [StationDictateTarget], reference: String = "", setupTrial: Bool = false) {
         if presentation["action"] as? String == "retry_open" { input(["type":"retry_open"]); return }
         guard ready else { return }
-        if presentation["action"] as? String == "stop" { finish(); return }
-        guard enabled else { return }
+        if presentation["action"] as? String == "stop" {
+            if !setupTrial { finish() }
+            return
+        }
+        guard enabled, !setupTrial || presentation["action"] as? String == "start" else { return }
         let id = UUID().uuidString
         submittedID = id
         recordingStart = nil // A new press cannot inherit the previous capture clock.
@@ -218,7 +228,7 @@ final class PolarStationDictate {
             (target.value["identity"] as? String).map { ($0, target) }
         })
         cancelled.removeAll()
-        input(["type":"start_context", "conversation_context":(collectsContext ? currentConversation?() : nil) as Any? ?? NSNull(), "project":currentProject?() as Any? ?? NSNull(), "operation_id":id, "targets":targets.map(\.value), "reference":reference])
+        input(["type":"start_context", "conversation_context":(!setupTrial && collectsContext ? currentConversation?() : nil) as Any? ?? NSNull(), "project":(setupTrial ? nil : currentProject?()) as Any? ?? NSNull(), "operation_id":id, "targets":targets.map(\.value), "reference":reference])
     }
     // Physical edges are latched before the asynchronous Rust transition.
     // This is an input handle, not a second recording lifecycle.
@@ -226,7 +236,7 @@ final class PolarStationDictate {
         guard !stopped else { return }
         let intent = polar_station_shortcut_gesture_event_at(gesture, pressed ? 1 : 2, UInt64(ProcessInfo.processInfo.systemUptime * 1000),
             submittedID != nil && presentation["action"] as? String != "wait",
-            (enabled && presentation["action"] as? String == "start") || presentation["action"] as? String == "retry_open", presentation["use_available_id"] is String)
+            (enabled && presentation["action"] as? String == "start") || presentation["action"] as? String == "retry_open", presentation["shortcut_use_available"] as? Bool ?? false)
         if intent == 2 && pressed { heldID = submittedID }
         executeShortcut(intent)
     }
@@ -269,7 +279,7 @@ final class PolarStationDictate {
                 if edge == 4 { self.cancel() }
                 let intent = polar_station_shortcut_gesture_event_at(self.gesture, edge, eventMS,
                     self.submittedID != nil && self.presentation["action"] as? String != "wait",
-                    (self.enabled && self.presentation["action"] as? String == "start") || self.presentation["action"] as? String == "retry_open", self.presentation["use_available_id"] is String)
+                    (self.enabled && self.presentation["action"] as? String == "start") || self.presentation["action"] as? String == "retry_open", self.presentation["shortcut_use_available"] as? Bool ?? false)
                 if intent == 2 && (edge == 1 || edge == 3) { self.heldID = self.submittedID }
                 self.executeShortcut(intent)
             }
@@ -288,18 +298,19 @@ final class PolarStationDictate {
         Task {let client=VoiceClient();let data=await client.request(Data(#"{"op":"voice_settings"}"#.utf8))
             if let reply=try? JSONSerialization.jsonObject(with:data) as? [String:Any],let value=reply["payload"] as? [String:Any] {
                 input(["type":"refresh_settings"])
-                voiceMicrophone=value["microphone"] as? String
-                voiceSettingsLoaded = true
                 if let shortcut=value["shortcut_mac"] as? String,StationDictateKeyCapture.binding(shortcut) != nil {
                     shortcutBinding=shortcut
-                    GlobalEventTap.shared.enableStationDictate(prompt: false)
+                    GlobalEventTap.shared.enableStationDictate()
                 }
             }
         }
     }
     func configureShortcut(_ text:String, reply:@escaping @MainActor ([String:Any])->Void) {
         guard let binding=StationDictateKeyCapture.binding(text)else{reply(["error":"Choose Fn, RightOption, Control+Option+Space or Control+Shift+Space."]);return}
-        guard AXIsProcessTrusted()else{GlobalEventTap.shared.enableStationDictate();reply(["error":"Allow Accessibility first. The previous shortcut remains active."]);return}
+        guard AXIsProcessTrusted() else {
+            reply(["error":"Enable Global Dictation first. The previous shortcut remains active."])
+            return
+        }
         if let keys=UserDefaults(suiteName:"com.apple.symbolichotkeys")?.dictionary(forKey:"AppleSymbolicHotKeys") {
             for item in keys.values {
                 guard let item=item as? [String:Any],item["enabled"] as? Bool == true,
@@ -309,8 +320,8 @@ final class PolarStationDictate {
         }
         if let event=CGEvent(keyboardEventSource:nil,virtualKey:binding.0,keyDown:true) {
             event.flags=CGEventFlags(rawValue:UInt64(binding.1.rawValue))
-            if let native=NSEvent(cgEvent:event),let delegate=NSApp.delegate as? AppDelegate,let app=delegate.ghostty.app,
-               ghostty_app_key_is_binding(app,native.ghosttyKeyEvent(GHOSTTY_ACTION_PRESS)) {reply(["error":"This shortcut is already used by a terminal binding. The previous shortcut remains active."]);return}
+            if let native=NSEvent(cgEvent:event),let delegate=NSApp.delegate as? AppDelegate,let config=delegate.ghostty.config.config,
+               ghostty_config_key_is_binding(config,native.ghosttyKeyEvent(GHOSTTY_ACTION_PRESS)) {reply(["error":"This shortcut is already used by a terminal binding. The previous shortcut remains active."]);return}
         }
         Task {let client=VoiceClient();let data=await client.request(Data(#"{"op":"voice_settings"}"#.utf8))
             guard let response=try? JSONSerialization.jsonObject(with:data) as? [String:Any],var settings=response["payload"] as? [String:Any]else{reply(["error":"Voice settings could not be loaded; shortcut unchanged."]);return}
@@ -318,13 +329,15 @@ final class PolarStationDictate {
             guard let request=try? JSONSerialization.data(withJSONObject:["op":"voice_settings_update","settings":settings])else{return}
             let result=await client.request(request)
             guard let value=try? JSONSerialization.jsonObject(with:result) as? [String:Any],value["ok"] as? Bool == true else{reply(["error":"Voice settings could not be saved; shortcut unchanged."]);return}
-            shortcutBinding=text;shortcutStatus("ready");NotificationCenter.default.post(name:Notification.Name("PolarStationVoiceSettingsChanged"),object:nil)
+            shortcutBinding = text
+            GlobalEventTap.shared.enableStationDictate()
+            NotificationCenter.default.post(name: Notification.Name("PolarStationVoiceSettingsChanged"), object: nil)
             reply(["message":presentation["shortcut_status"] as? String ?? "Shortcut applied: "+text])
         }
     }
     func shortcutStatus(_ status: String) {
-        let status = status == "ready" && shortcutBinding == "Fn" && !StationDictateKeyCapture.systemGlobeActionDisabled
-            ? "fn_setup_required" : status
+        GlobalDictationAccess.shared.refresh(shortcut: status, binding: shortcutBinding)
+        let status = GlobalDictationAccess.shared.facts["global_shortcut"] ?? status
         input(["type":"shortcut_binding", "trigger":status == "ready" ? shortcutBinding : ""])
         input(["type":"shortcut_status", "status":status])
     }
@@ -393,11 +406,36 @@ final class PolarStationDictate {
         input(value)
     }
     func dismiss(_ id: String) { input(["type":"dismiss", "operation_id":id]) }
+    func retrySetupTrial(_ id: String) -> Bool {
+        guard let panel = view["panel"] as? [String:Any], panel["operation_id"] as? String == id,
+              panel["can_retry"] as? Bool == true, captured.values.contains(where: { $0.setupProgress != nil }) else { return false }
+        panelAction("retry_saved")
+        return true
+    }
     func recoverRecording(_ id: String) { input(["type":"recover_recording", "operation_id":id]) }
+    private func captureFailed(_ id: String, _ message: String) {
+        NSLog("Dictate microphone failure %@: %@", id, message)
+        stationInterruptCapture(worker.speech, id: id, reason: message)
+        input(["type":"failed", "operation_id":id, "error":message])
+    }
+
+    private func finishAudio(_ id: String) -> Bool {
+        guard captureID == id else { return false }
+        captureID = nil
+        guard audio.finish(operation: id) else {
+            captureFailed(id, "voice.input_capture_failed")
+            return false
+        }
+        return true
+    }
+
     private func cancelSpeech(_ id: String) {
         Array(id.utf8).withUnsafeBufferPointer {
             polar_station_dictate_speech_cancel(worker.speech, $0.baseAddress, $0.count)
         }
+    }
+    func stopSetupTrial() {
+        if captured.values.contains(where: { $0.value["kind"] as? String == "setup_trial" }) { finish() }
     }
     private func finish() {
         guard let id = captureID else { return }
@@ -424,8 +462,25 @@ final class PolarStationDictate {
         error = result["ok"] as? Bool == true ? nil : result["error"] as? String
         if error != nil { submittedID = nil }
         view = result
-        if let id = submittedID, let entry = (result["entries"] as? [[String: Any]])?.first(where: { $0["operation_id"] as? String == id }),
-           ["delivered", "copied", "unknown", "review", "pending", "cancelled", "failed"].contains(entry["phase"] as? String ?? "") { submittedID = nil }
+        if let entries = result["entries"] as? [[String: Any]] {
+            for entry in entries {
+                guard let target = entry["target"] as? [String: Any],
+                      target["kind"] as? String == "setup_trial",
+                      let identity = target["identity"] as? String,
+                      let phase = entry["phase"] as? String else { continue }
+                let panel = result["panel"] as? [String:Any]
+                let id = entry["operation_id"] as? String
+                let canRetry = panel?["can_listen"] as? Bool == true && panel?["operation_id"] as? String == id
+                captured[identity]?.reportSetupProgress(phase, error:entry["error"] as? String, retryID: canRetry ? id : nil)
+            }
+        }
+        if let id = submittedID, let entry = (result["entries"] as? [[String: Any]])?.first(where: { $0["operation_id"] as? String == id }) {
+            let phase = entry["phase"] as? String ?? ""
+            if ["delivered", "copied", "unknown", "review", "pending", "cancelled", "failed"].contains(phase)
+                || (phase == "transcribing" && presentation["action"] as? String == "start") {
+                submittedID = nil
+            }
+        }
         if presentation["setup_required"] as? Bool == true,
            let entry=(result["entries"] as? [[String:Any]])?.last,
            let operation=entry["operation_id"] as? String, shownSetupOperation != operation {
@@ -449,6 +504,12 @@ final class PolarStationDictate {
     }
     private func panelAction(_ action:String, text:String? = nil) {
         guard let panel=view["panel"] as? [String:Any],let id=panel["operation_id"] as? String else{return}
+        if action == "listen_saved" {
+            PolarStationRuntime.shared.settingsVoiceTools.request(["op":"toggle_recording", "id":id]) { result in
+                if let message = result["error"] as? String { NSLog("Dictate playback: %@", message) }
+            }
+            return
+        }
         if action == "insert_draft" || action == "retry_saved" || ["insert_original","insert_refined","send_original","send_refined"].contains(action) {cancelled.remove(id)}
         var value:[String:Any] = ["type":action,"operation_id":id]
         if ["insert_original","insert_refined","send_original","send_refined"].contains(action) {value["type"]="preview_action";value["action"]=action}
@@ -469,18 +530,20 @@ final class PolarStationDictate {
             let copied=NSPasteboard.general.setString(text,forType:.string) && NSPasteboard.general.string(forType:.string)==text
             input(["type":effect["preserve_processing"] as? Bool == true ? "preview_clipboard":"clipboard","operation_id":id,"copied":copied])
         case "capture":
-            guard voiceSettingsLoaded else { reloadVoiceSettings(); input(["type":"failed", "operation_id":id,"error":"Voice settings are not ready. Open Settings → Voice and retry."]); return }
             guard !cancelled.contains(id) else { return }
             captureID = id; recordingStart = nil
-            let begin: [String: Any] = ["op":"capture_begin", "id":id, "context":effect["context"] ?? NSNull(), "project":effect["project"] ?? NSNull(), "reference":effect["reference"] ?? ""]
+            let begin: [String: Any] = ["op":"capture_begin", "id":id, "context":effect["context"] ?? NSNull(), "project":effect["project"] ?? NSNull(), "reference":effect["reference"] ?? "", "is_test":effect["is_test"] ?? false]
+            let operation = Array(id.utf8)
+            audio.start(operation: id, maximumMS: effect["maximum_ms"] as? Int ?? 600_000, deviceUID: effect["microphone"] as? String,
+                prepare: {
             guard let beginData = try? JSONSerialization.data(withJSONObject: begin),
-                  let beginResult = worker.service(beginData),
+                  let beginResult = self.worker.service(beginData),
                   let started = try? JSONSerialization.jsonObject(with: beginResult) as? [String: Any],
                   started["ok"] as? Bool == true else {
-                input(["type":"failed", "operation_id":id, "error":"Voice capture could not start. Open Settings → Voice."]); return
+                return false
             }
-            let operation = Array(id.utf8)
-            audio.start(operation: id, maximumMS: effect["maximum_ms"] as? Int ?? 600_000, deviceUID: voiceMicrophone,
+                    return true
+                },
                 chunk: { [worker, weak self] pcm in
                     var waveform = PolarStationDictateWaveform()
                     let accepted = operation.withUnsafeBufferPointer { operation in
@@ -504,9 +567,9 @@ final class PolarStationDictate {
                     self.input(["type":"capture_ready", "operation_id":id])
                 }, limit: { [weak self] _ in self?.finish() },
                 failed: { [weak self] id, message in
-                    NSLog("Dictate microphone failure %@: %@", id, message)
-                    self?.audio.cancel(); self?.cancelSpeech(id); self?.captureID = nil
-                    self?.input(["type":"failed", "operation_id":id, "error":message])
+                    guard let self, self.captureID == id else { return }
+                    self.captureID = nil
+                    self.captureFailed(id, message)
                     MicrophonePermissionPresentation.showCaptureFailureIfNeeded()
                 })
         case "cancel":
@@ -514,15 +577,13 @@ final class PolarStationDictate {
             if captureID == id { audio.cancel(); captureID = nil }
             cancelSpeech(id)
         case "finish_capture":
-            guard captureID == id else {return}
-            _ = audio.finish(operation:id);captureID=nil
+            guard finishAudio(id) else { return }
             let ended=Array(id.utf8).withUnsafeBufferPointer {
                 polar_station_dictate_speech_finish(worker.speech,$0.baseAddress,$0.count)
             }
             if !ended {input(["type":"failed","operation_id":id,"error":"Audio input could not finish; saved audio retained."])}
         case "transcribe":
-            guard captureID == id else { return }
-            let pcm = audio.finish(operation: id); captureID = nil
+            guard finishAudio(id) else { return }
             let operation = Array(id.utf8)
             let reserved = operation.withUnsafeBufferPointer {
                 polar_station_dictate_speech_reserve(worker.speech, $0.baseAddress, $0.count)
@@ -532,12 +593,10 @@ final class PolarStationDictate {
             }
             speechQueue.async { [worker, weak self] in
                 let output: Data? = operation.withUnsafeBufferPointer { operation in
-                    pcm.withUnsafeBytes { bytes in
-                        guard let result = polar_station_dictate_speech_transcribe(worker.speech,
-                            operation.baseAddress, operation.count, bytes.bindMemory(to: UInt8.self).baseAddress, pcm.count) else { return nil }
-                        defer { polar_station_desktop_string_free(result) }
-                        return Data(bytes: result, count: strlen(result))
-                    }
+                    guard let result = polar_station_dictate_speech_transcribe(worker.speech,
+                        operation.baseAddress, operation.count, nil, 0) else { return nil }
+                    defer { polar_station_desktop_string_free(result) }
+                    return Data(bytes: result, count: strlen(result))
                 }
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.stopped else { return }
@@ -582,14 +641,16 @@ final class PolarStationDictate {
     }
     private func deliver(id:String,target:StationDictateTarget?,source:[String:Any]?,text:String,missing:StationDictateTarget.Delivery,send:Bool=false) {
         guard !cancelled.contains(id),let target else {
-            input(["type":"delivery","operation_id":id,"outcome":cancelled.contains(id) ? "unchanged":missing.rawValue]);captured.removeAll();return
+            input(["type":"delivery","operation_id":id,"outcome":cancelled.contains(id) ? "unchanged":missing.rawValue])
+            if captureID == nil && (submittedID == nil || submittedID == id) { captured.removeAll() }
+            return
         }
         target.insert(text) {[weak self,target] outcome in
             guard let self,!self.stopped else{return}
             if outcome == .applied,let source{target.sourceApplied?(source)}
             if send && outcome == .applied {self.pendingSubmit=(id,target,text)}
             self.input(["type":"delivery","operation_id":id,"outcome":outcome.rawValue])
-            self.captured.removeAll()
+            if self.captureID == nil && (self.submittedID == nil || self.submittedID == id) { self.captured.removeAll() }
         }
     }
 
@@ -676,12 +737,13 @@ private final class StationDictateRecordingPanel: NSPanel, NSTextViewDelegate {
         failureNotice.isHidden = true
         actions.orientation = .horizontal;actions.spacing=6
         failureActions.orientation = .horizontal;failureActions.spacing=12;failureActions.isHidden=true
-        for (kind,title) in [("copy","Copy"),("edit","Edit"),("insert_original","Insert"),("insert_refined","Refine and Insert"),("send_original","Insert and Send"),("send_refined","Refine and Send"),("retry_saved","Retry"),("view_history","History"),("hide_panel","Cancel and close")] {
+        for (kind,title) in [("stop","Stop"),("copy","Copy"),("edit","Edit"),("insert_original","Insert"),("insert_refined","Refine and Insert"),("send_original","Insert and Send"),("send_refined","Refine and Send"),("retry_saved","Retry"),("listen_saved","Listen"),("view_history","History"),("hide_panel","Cancel and close")] {
             let button=NSButton(title:title,target:self,action:#selector(clicked(_:)))
             button.identifier=NSUserInterfaceItemIdentifier(kind);button.refusesFirstResponder=true
             button.isBordered=false;button.contentTintColor = .white
             controls[kind]=button
-            if ["retry_saved","view_history","edit"].contains(kind) {failureActions.addArrangedSubview(button)}
+            if kind == "stop" { actions.addArrangedSubview(button) }
+            else if ["retry_saved","listen_saved","view_history","edit"].contains(kind) {failureActions.addArrangedSubview(button)}
             else if ["copy","insert_original","insert_refined","send_original","send_refined"].contains(kind) {
                 let symbols=["copy":"square.on.square","insert_original":"tray.and.arrow.down","insert_refined":"tray.and.arrow.down","send_original":"paperplane","send_refined":"paperplane"]
                 let base=NSImage(systemSymbolName:symbols[kind]!,accessibilityDescription:nil)
@@ -702,7 +764,7 @@ private final class StationDictateRecordingPanel: NSPanel, NSTextViewDelegate {
         if let close=controls["hide_panel"] {
             close.title="";close.image=NSImage(systemSymbolName:"xmark",accessibilityDescription:nil)
             close.toolTip="Cancel and close";close.setAccessibilityLabel("Cancel and close")
-            close.widthAnchor.constraint(equalToConstant:28).isActive=true
+            close.widthAnchor.constraint(greaterThanOrEqualToConstant:28).isActive=true
             actions.addArrangedSubview(close)
         }
         latest.target=self;latest.action=#selector(followLatest);latest.refusesFirstResponder=true;latest.isBordered=false;latest.contentTintColor = .white;latest.isHidden=true
@@ -780,7 +842,8 @@ private final class StationDictateRecordingPanel: NSPanel, NSTextViewDelegate {
 
     func update(_ panel:[String:Any]?) {
         guard let panel,let id=panel["operation_id"] as? String else {hideTimer?.invalidate();hideTimer=nil;hidingID=nil;waveform.isHidden=true;waveform.levels=[];orderOut(nil);return}
-        if currentID != id {currentID=id;waveform.levels=[];editing=false;following=true;editor.isEditable=false;reportedInteraction=false;reportInteraction()}
+        let newOperation = currentID != id
+        if newOperation {currentID=id;waveform.levels=[];editing=false;following=true;editor.isEditable=false;reportedInteraction=false;reportInteraction()}
         let phase = panel["phase"] as? String
         waveform.isHidden = phase != "recording"
         if waveform.isHidden { waveform.levels = [] }
@@ -801,9 +864,18 @@ private final class StationDictateRecordingPanel: NSPanel, NSTextViewDelegate {
             updating=false
         }
         scroll.isHidden=text.isEmpty && !editing
-        for (kind,key,label) in [("view_history","can_history","history_label"),("edit","can_edit","edit_label"),("retry_saved","can_retry","retry_label")] {
+        for (kind,key,label) in [("listen_saved","can_listen","listen_label"),("view_history","can_history","history_label"),("edit","can_edit","edit_label"),("retry_saved","can_retry","retry_label")] {
             controls[kind]?.isHidden=panel[key] as? Bool != true
             controls[kind]?.title=panel[label] as? String ?? ""
+        }
+        let showStop = panel["can_stop"] as? Bool == true
+        controls["stop"]?.isHidden = !showStop
+        if let close = controls["hide_panel"] {
+            close.title = showStop ? (panel["cancel_label"] as? String ?? "Cancel") : ""
+            close.imagePosition = showStop ? .noImage : .imageOnly
+        }
+        for kind in ["copy", "insert_original", "insert_refined", "send_original", "send_refined"] {
+            controls[kind]?.isHidden = true
         }
         for item in panel["actions"] as? [[String:Any]] ?? [] {
             guard let kind=item["id"] as? String,let button=controls[kind] else{continue}
@@ -818,14 +890,17 @@ private final class StationDictateRecordingPanel: NSPanel, NSTextViewDelegate {
         referenceLabel.toolTip=referenceLabel.stringValue
         referenceLabel.isHidden=referenceLabel.stringValue.isEmpty
         actions.isHidden=false
-        failureActions.isHidden=["edit","retry_saved","view_history"].allSatisfy { controls[$0]?.isHidden != false }
+        failureActions.isHidden=["edit","retry_saved","listen_saved","view_history"].allSatisfy { controls[$0]?.isHidden != false }
         controls["hide_panel"]?.toolTip=panel["close_label"] as? String
         controls["hide_panel"]?.setAccessibilityLabel(panel["close_label"] as? String)
         let height=fittedContentHeight()
         // Grow upward from the bottom anchor so newly revealed actions stay on screen.
         var origin=frame.origin
         if let visible=(screen ?? NSScreen.main)?.visibleFrame {
-            if !isVisible {origin=NSPoint(x:visible.midX-Self.previewWidth/2,y:visible.minY+70)}
+            if !isVisible || newOperation {
+                let y = panel["setup_trial"] as? Bool == true ? visible.midY - height/2 : visible.minY + 70
+                origin = NSPoint(x: visible.midX - Self.previewWidth/2, y: y)
+            }
             origin.x=max(visible.minX,min(origin.x,visible.maxX-Self.previewWidth))
             origin.y=max(visible.minY,min(origin.y,visible.maxY-height))
         }
@@ -932,6 +1007,11 @@ final class StationDictateControls: NSStackView {
     private var buttons: [String:NSButton] = [:]
     private var rows: [String:StationDictateHistoryRow] = [:]
     private var actions: [NSButton:() -> Void] = [:]
+    private let playbackPosition = NSSlider(value:0,minValue:0,maxValue:1,target:nil,action:nil)
+    @objc private func seekRecording() {
+        guard let selectedID else { return }
+        PolarStationRuntime.shared.settingsVoiceTools.request(["op":"seek_playback","id":selectedID,"seconds":playbackPosition.doubleValue]) { _ in }
+    }
     private var selectedID: String?
     required init?(coder: NSCoder) { nil }
     init(dictate: PolarStationDictate) {
@@ -1016,6 +1096,14 @@ final class StationDictateControls: NSStackView {
                 NSPasteboard.general.clearContents();NSPasteboard.general.setString(text,forType:.string)
             }else{self.dictate?.historyCommand("history_copy",id:id,original:self.variants.selectedSegment==0)}
         })
+        operations.addArrangedSubview(button("listen") { [weak self] in
+            guard let id = self?.selectedID else { return }
+            PolarStationRuntime.shared.settingsVoiceTools.request(["op":"toggle_recording", "id":id]) { _ in }
+        })
+        playbackPosition.target = self
+        playbackPosition.action = #selector(seekRecording)
+        playbackPosition.setAccessibilityLabel("Saved audio playback position")
+        detail.addArrangedSubview(playbackPosition)
         for (key, command) in [("insert","history_insert"),("retry","history_retry"),("dismiss","history_dismiss")] {
             let control=button(key) { [weak self] in
                 guard let self, let id = self.selectedID else { return }
@@ -1124,7 +1212,7 @@ final class StationDictateControls: NSStackView {
         guard let context=item.representedObject as? String else{return}
         dictate?.setRefineMode(contextID:context,english:item.tag==1)
     }
-    @objc private func openHistory() {
+    @objc func openHistory() {
         dictate?.refreshHistory(); updateHistory()
         popover.contentSize = popover.contentViewController?.view.fittingSize ?? NSSize(width:440,height:600)
         popover.show(relativeTo: bounds, of: self, preferredEdge: .maxY)
@@ -1195,6 +1283,14 @@ final class StationDictateControls: NSStackView {
         if inspecting {variants.selectedSegment=2}
         else if variants.selectedSegment==2 {variants.selectedSegment=value?["can_refined"] as? Bool == true ? 1 : 0}
         let selectionChanged = selectedID != nextID
+        if selectedID != nextID {
+            playbackPosition.doubleValue = 0
+            if let selectedID {PolarStationRuntime.shared.settingsVoiceTools.request(["op":"stop_playback","id":selectedID]) { _ in }}
+        }
+        playbackPosition.maxValue = Double(value?["duration_ms"] as? Int ?? 0)/1000
+        playbackPosition.isHidden = value?["can_listen"] as? Bool != true
+        buttons["listen"]?.title = "Listen / Pause"
+        buttons["listen"]?.isHidden = playbackPosition.isHidden
         selectedID = nextID; detail.isHidden = value == nil
         variants.setLabel(ui["inputs"] ?? "Inputs",forSegment:2);variants.setEnabled(nextID != nil,forSegment:2)
         inputControls.isHidden = !inspecting

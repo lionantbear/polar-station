@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 try:
     from build_cache import graphics_inputs, graphics_reusable, record_graphics
@@ -37,9 +38,58 @@ def digest(directory: Path) -> str:
 
 
 
+def browsing_config(root: Path) -> Path:
+    """Public builds use the generated runtime resource, without internal trees."""
+    public = root / 'apps/polar-ideacave-godot/polar-browsing.itree.json'
+    return public if public.is_file() else root / 'itrees/polar-browsing.itree.json'
+
+
 def materialize_browsing_config(root: Path, project: Path) -> None:
     shutil.copy2(root / "apps/polar-ideacave-godot/polar-browsing.itree.json",
                  project / "polar-browsing.itree.json")
+
+
+def _scene_files(project: Path) -> dict[Path, Path]:
+    # Match the scripts and resources that the Godot editor consumes unchanged.
+    # The checkout links the shared add-on. Packaged projects contain its files.
+    paths = [project]
+    addon = project / 'addons/polar_graphics'
+    if addon.is_symlink():
+        paths.append(addon)
+    files = {}
+    for tree in paths:
+        for path in tree.rglob('*'):
+            relative = path.relative_to(project)
+            if (path.suffix not in {'.gd', '.gdshader', '.gdextension', '.tscn', '.tres', '.godot', '.json'}
+                    or path.name == 'IMPORT.json' or path.name.endswith(('_test.gd', '_selftest.gd'))
+                    or set(relative.parts) & {'.godot', 'test-fixtures'}):
+                continue
+            if path.is_file():
+                files[relative] = path
+    return files
+
+
+def ensure_project(root: Path, bundle: Path, platform: str) -> None:
+    """Validate the source against the prebuilt scene before trusting its digest."""
+    def mismatch():
+        wanted = _scene_files(root / 'apps/polar-ideacave-godot')
+        wanted[Path('polar-browsing.itree.json')] = browsing_config(root)
+        actual = _scene_files(bundle / 'project')
+        for key in sorted(wanted.keys() | actual.keys()):
+            if key not in wanted or key not in actual or wanted[key].read_bytes() != actual[key].read_bytes():
+                return key
+        return None
+
+    stale = mismatch()
+    default = root / ('target/polar-station/linux-graphics' if platform == 'linux'
+                      else 'target/polar-station-macos/graphics')
+    if stale and bundle.absolute() == default.absolute() and not bundle.is_symlink():
+        print(f'Refreshing Station graphics after a change to {stale}', file=sys.stderr)
+        subprocess.run(['just', f'polar-station-{platform}-graphics-build'], cwd=root,
+                       stdout=sys.stderr, check=True)
+        stale = mismatch()
+    if stale:
+        raise ValueError(f'Station graphics do not match the current project at {stale}')
 
 
 def validate_engine_function_bindings(godot: Path) -> None:
@@ -73,9 +123,9 @@ def build(root: Path, output: Path, godot: Path, editor: Path, extension: Path, 
         subprocess.run(["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared",
                         str(root / "apps/polar-graphics-native/gtk/polar_graphics_gtk.c"),
                         "-o", str(stage / "libpolar_graphics_gtk.so"), *flags,
-                        "-L" + str(stage), "-l:" + libname, "-Wl,-rpath,$ORIGIN"], check=True)
+                        f'-DPOLAR_GODOT_LIBRARY_NAME="{libname}"', "-ldl", "-Wl,-rpath,$ORIGIN"], check=True)
         shutil.copytree(root / "apps/polar-ideacave-godot", stage / "project",
-                        ignore=shutil.ignore_patterns(".godot", "*.uid", "*.so", "AGENTS.md", "test-fixtures", "*_selftest.gd", "*_test.gd"))
+                        ignore=shutil.ignore_patterns(".godot", "*.uid", "*.so", "AGENTS.md", "IMPORT.json", "test-fixtures", "*_selftest.gd", "*_test.gd"))
         materialize_browsing_config(root, stage / "project")
         shutil.copy2(extension, stage / "project/native/libpolar_graphics_godot.so")
         shutil.copytree(graphviz / "usr/lib/x86_64-linux-gnu", stage / "graphviz/lib")

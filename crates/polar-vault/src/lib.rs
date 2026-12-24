@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use polar_identity::{IdentitySeed, NodeId, UnixTimestamp};
+use polar_identity::{NodeId, UnixTimestamp};
 use polar_trust::ControlScope;
 use std::sync::Arc;
 
@@ -14,7 +14,6 @@ pub struct PolarVault {
     authorization: tokio::sync::OnceCell<
         std::sync::RwLock<std::collections::HashMap<NodeId, authorization::PeerAuthorization>>,
     >,
-    local_chat_changes: tokio::sync::watch::Sender<u64>,
     secret_changes: tokio::sync::watch::Sender<u64>,
     key_directory: tokio::sync::OnceCell<keys::directory::ManagedKeyDirectory>,
     authorization_write: tokio::sync::Mutex<()>,
@@ -25,9 +24,9 @@ pub struct PolarVault {
     public_state: tokio::sync::OnceCell<std::sync::RwLock<public_state::PublicState>>,
 }
 mod authorization;
-mod local_chat;
 mod public_state;
-pub use public_state::AuthenticatedPublicStateVersion;
+pub mod custody;
+pub use public_state::{AuthenticatedPublicStateVersion, SealedAccessRelation};
 pub type AuthenticatedPublicStateSnapshot = (u64, Vec<(String, String, String)>);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapabilitySecurityState {
@@ -81,12 +80,11 @@ pub struct ManagementRequestRecord {
 }
 
 mod credential_bundle;
-mod inhouse_identity;
 mod operations;
 pub mod policy;
 mod secrets;
 pub use credential_bundle::{CredentialBundle, CredentialBundleResolver, CredentialBundleStore};
-pub use operations::VaultStore;
+pub use operations::{MaterialChange, VaultStore};
 pub use secrets::{
     CaMaterialOpener, CredentialResolver, DeviceSecretInfo, DeviceSecretMutation, IdentityMaterialOpener, SecretId,
     SecretImportMetadata, SecretInput, SecretKind, SecretLease, SecretMetadata, SecretPage,

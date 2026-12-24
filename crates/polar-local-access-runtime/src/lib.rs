@@ -11,3 +11,9 @@ pub fn effective_uid() -> u32 {
 
 pub mod operation_trace;
 pub mod socket_readiness;
+
+#[cfg(unix)]
+pub mod readonly_page;
+
+#[cfg(unix)]
+pub mod terminal_io;

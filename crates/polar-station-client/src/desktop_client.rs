@@ -23,8 +23,13 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, watch, Notify};
 
+use crate::desktop_terminal::{ContentPort, DesktopTerminal, DesktopTerminalChannel, DesktopTerminalConfig, TerminalLaunch, TerminalTask};
+
 pub mod backend;
+pub mod workspace;
 mod preferences;
+mod terminal_views;
+pub use terminal_views::TerminalView;
 mod requests;
 pub use requests::RequestFailure;
 
@@ -87,6 +92,8 @@ pub struct DesktopClientStateMachine {
     events: VecDeque<DesktopClientEvent>,
     content_events: VecDeque<DesktopClientEvent>,
     request_events: VecDeque<DesktopClientEvent>,
+    layout_events: VecDeque<DesktopClientEvent>,
+    admissions: workspace::LayoutAdmissions,
 }
 
 impl DesktopClientStateMachine {
@@ -107,6 +114,8 @@ impl DesktopClientStateMachine {
             events: VecDeque::with_capacity(capacity),
             content_events: VecDeque::with_capacity(capacity),
             request_events: VecDeque::new(),
+            layout_events: VecDeque::new(),
+            admissions: Default::default(),
         }
     }
 
@@ -244,10 +253,16 @@ impl DesktopClientStateMachine {
 
     #[must_use]
     pub fn pending_len(&self) -> usize {
-        self.events.len() + self.content_events.len() + self.request_events.len()
+        self.events.len() + self.content_events.len() + self.request_events.len() + self.layout_events.len()
     }
 
     pub fn pop_event(&mut self) -> Option<DesktopClientEvent> {
+        if let Some(event) = self.layout_events.pop_front() {
+            if let DesktopClientEvent::NativeStateCompleted { revision, .. } = &event {
+                self.admissions.release(*revision);
+            }
+            return Some(event);
+        }
         self.request_events.pop_front().or_else(|| self.content_events
             .pop_front())
             .or_else(|| self.events.pop_front())
@@ -310,12 +325,18 @@ pub struct DesktopClientConfig {
     pub event_capacity: usize,
 }
 
+fn validate_backend_path(path: &std::path::Path) -> Result<()> {
+    anyhow::ensure!(
+        path.is_absolute() && path.as_os_str().len() < 4096,
+        "Select an absolute local Unix socket path"
+    );
+    Ok(())
+}
+
 impl DesktopClientConfig {
     pub fn validate(&self) -> Result<()> {
         if self.client_state_path.as_ref().is_some_and(|p|!p.is_absolute() || p.file_name().is_none_or(|n|n!="client-preferences.json")) {bail!("Invalid client preference path");}
-        if self.socket_path.as_os_str().is_empty() {
-            bail!("desktop client socket path must not be empty");
-        }
+        validate_backend_path(&self.socket_path)?;
         if self.event_capacity == 0 || self.event_capacity > 4096 {
             bail!("desktop client event capacity must be between 1 and 4096");
         }
@@ -336,6 +357,8 @@ type Wake = Arc<dyn Fn() + Send + Sync + 'static>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopContentRequest {
+    /// An empty path explicitly selects the in-process content channel. No
+    /// socket lookup or fallback is performed for that route.
     pub socket_path: PathBuf,
     pub request: PaneContentRequestV1,
 }
@@ -345,10 +368,11 @@ pub struct DesktopContentRequest {
 /// Native-only persistence job; never sent to the Host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct DesktopNativeStateRequest {
+pub struct DesktopLayoutRequest {
     pub path: PathBuf,
     pub revision: u64,
-    pub document: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 enum DesktopWorkerRequest {
@@ -356,16 +380,23 @@ enum DesktopWorkerRequest {
     Backend(backend::BackendRequest),
     Session(crate::station_input_client::DesktopSessionRequest, PathBuf),
     Content(DesktopContentRequest),
-    NativeState(DesktopNativeStateRequest),
+    Terminal {
+        task: Box<TerminalTask>,
+        port: Option<(DesktopTerminalChannel, ContentPort)>,
+        host_socket: Option<PathBuf>,
+    },
 }
 
 pub struct DesktopClient {
+    direct: Arc<DirectContentPorts>,
     backend: Arc<Mutex<backend::BackendState>>,
     config: DesktopClientConfig,
     state: Arc<Mutex<DesktopClientStateMachine>>,
     wake: Wake,
-    outbound: Option<mpsc::Sender<(u64, LocalClientFrame)>>,
+    outbound: Option<mpsc::Sender<(u64, Option<u64>, LocalClientFrame)>>,
     content: Option<mpsc::Sender<DesktopWorkerRequest>>,
+    layout: Option<mpsc::Sender<DesktopLayoutRequest>>,
+    pub workspace: Arc<Mutex<workspace::WorkspaceFeed>>,
     content_drained: Arc<Notify>,
     retry: Option<mpsc::Sender<()>>,
     stop: Option<watch::Sender<bool>>,
@@ -380,12 +411,18 @@ impl DesktopClient {
         crate::operation_trace::init();
         tracing::info!(target: "polar_station_operation", component="Desktop", event="desktop_client_created");
         config.validate()?;
-        if let LocalClientFrame::Register { frontend_instance_id, .. } = &mut config.registration {
+        if let LocalClientFrame::Register { frontend_instance_id, host_control_versions, .. } = &mut config.registration {
+            let versions = host_control_versions.get_or_insert_default();
+            if versions.desktop.is_some_and(|v| v != polar_station_protocol::DESKTOP_CONTROL_CONTRACT_VERSION) {
+                bail!("Desktop registration version differs from the running client");
+            }
+            versions.desktop = Some(polar_station_protocol::DESKTOP_CONTROL_CONTRACT_VERSION);
             *frontend_instance_id = Some(polar_identity::generation::new_uuid_v4().to_string());
         }
         let mut backend=backend::BackendState::new(config.socket_path.clone());
         backend.initialized=config.client_state_path.is_none();
         Ok(Self {
+            direct: Arc::default(),
             backend: Arc::new(Mutex::new(backend)),
             state: Arc::new(Mutex::new(DesktopClientStateMachine::new_with_extensions(
                 config.event_capacity,
@@ -398,6 +435,8 @@ impl DesktopClient {
             wake: Arc::new(wake),
             outbound: None,
             content: None,
+            layout: None,
+            workspace: Default::default(),
             content_drained: Arc::new(Notify::new()),
             retry: None,
             stop: None,
@@ -411,6 +450,7 @@ impl DesktopClient {
         }
         let (outbound, outbound_rx) = mpsc::channel(64);
         let (content, content_rx) = mpsc::channel(64);
+        let (layout, layout_rx) = mpsc::channel(64);
         let (retry, retry_rx) = mpsc::channel(1);
         let (stop, stop_rx) = watch::channel(false);
         let config = self.config.clone();
@@ -419,6 +459,7 @@ impl DesktopClient {
         let content_drained = self.content_drained.clone();
         let backend = self.backend.clone();
         let backend_retry = retry.clone();
+        let direct = self.direct.clone();
         let worker_content=content.clone();
         let instance = match &config.registration {LocalClientFrame::Register {frontend_instance_id,..}=>frontend_instance_id.clone().unwrap_or_default(),_=>String::new()};
         let worker = thread::Builder::new()
@@ -444,7 +485,7 @@ impl DesktopClient {
                         // A stalled content endpoint cannot block Host events.
                         tokio::join!(
                             run_content_worker(
-                                content_rx,
+                                direct, content_rx, layout_rx,
                                 state.clone(),
                                 wake.clone(),
                                 content_drained,
@@ -470,6 +511,7 @@ impl DesktopClient {
             .context("failed to start desktop client thread")?;
         self.outbound = Some(outbound);
         self.content = Some(content);
+        self.layout = Some(layout);
         self.retry = Some(retry);
         self.stop = Some(stop);
         self.worker = Some(worker);
@@ -520,11 +562,11 @@ impl DesktopClient {
             if let LocalClientFrame::ApplicationRequest {request:polar_station_protocol::ClientApplicationMessage::SettingsV1(request)}=&mut frame {
                 if let Some(expected)=request.expected_revision {
                     if expected!=state.settings_revision {return Err(DesktopSendError::InvalidRequest);}
-                    if matches!(request.command,polar_station_protocol::SettingsCommandV1::UpdateAppearance {..}) {
+                    if matches!(request.command,polar_station_protocol::SettingsCommandV1::UpdateAppearance {..} | polar_station_protocol::SettingsCommandV1::PatchAppearance {..}) {
                         let local=request.as_ref().clone();
                         let id=state.requests.admit(&frame,tokio::time::Instant::now())?;
                         let result=self.content.as_ref().ok_or(DesktopSendError::Unavailable)?
-                            .try_send(DesktopWorkerRequest::Preferences(preferences::Change::Appearance(local))).map_err(|_|DesktopSendError::QueueFull);
+                            .try_send(DesktopWorkerRequest::Preferences(preferences::Change::Appearance(local, state.requests.ticket(&frame).expect("admitted settings request").0))).map_err(|_|DesktopSendError::QueueFull);
                         if result.is_err(){if let Some(id)=id{state.requests.rollback(&id);}}
                         return result;
                     }
@@ -534,7 +576,7 @@ impl DesktopClient {
         }
         let id = state.requests.admit(&frame, tokio::time::Instant::now())?;
         let generation = state.current_generation();
-        let result = outbound.try_send((generation, frame)).map_err(|error| match error {
+        let result = outbound.try_send((generation, state.requests.ticket(&frame).map(|(seq,_)| seq), frame)).map_err(|error| match error {
             mpsc::error::TrySendError::Full(_) => DesktopSendError::QueueFull,
             mpsc::error::TrySendError::Closed(_) => DesktopSendError::Unavailable,
         });
@@ -560,7 +602,8 @@ impl DesktopClient {
             .lock()
             .unwrap_or_else(|value| value.into_inner())
             .pop_event();
-        if event.is_some() {
+        if let Some(event) = &event {
+            self.workspace.lock().unwrap_or_else(|e| e.into_inner()).accept(event);
             self.content_drained.notify_one();
         }
         event
@@ -573,9 +616,6 @@ impl DesktopClient {
             .request
             .validate()
             .context("invalid content request")?;
-        if request.socket_path.as_os_str().is_empty() {
-            bail!("content socket path must not be empty");
-        }
         self.content
             .as_ref()
             .context("desktop client is not started")?
@@ -592,24 +632,50 @@ impl DesktopClient {
             .map_err(|_|anyhow::anyhow!("desktop worker is busy"))
     }
 
-    pub fn try_native_state(&self, request: DesktopNativeStateRequest) -> Result<()> {
-        if !request.path.is_absolute()
+    pub fn open_terminal(
+        &self,
+        config: DesktopTerminalConfig,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<DesktopTerminal> {
+        let backend = self.backend.lock().unwrap_or_else(|value| value.into_inner());
+        anyhow::ensure!(
+            !backend.switching && !backend.transitioning,
+            "Selected Host is changing"
+        );
+        let host_socket = backend.initialized.then(|| backend.endpoint.socket_path.clone());
+        let TerminalLaunch { terminal, task, port } =
+            TerminalTask::prepare(config, Arc::new(wake))?;
+        self.content
+            .as_ref()
+            .context("desktop client is not started")?
+            .try_send(DesktopWorkerRequest::Terminal { task: Box::new(task), port, host_socket })
+            .map_err(|_| anyhow::anyhow!("desktop worker is busy"))?;
+        Ok(terminal)
+    }
+
+    pub fn try_layout(&self, request: DesktopLayoutRequest) -> Result<()> {
+        if request.command.is_some() != (request.revision != 0)
+            || request.command.as_ref().is_some_and(|value| value.len()>polar_station_workspace::LAYOUT_LIMIT)
+            || !request.path.is_absolute()
             || request
                 .path
                 .file_name()
                 .is_none_or(|name| name != "native-layout.json")
-            || request
-                .document
-                .as_ref()
-                .is_some_and(|value| value.len() > 1024 * 1024)
         {
             bail!("invalid native state job");
         }
-        self.content
-            .as_ref()
-            .context("desktop client is not started")?
-            .try_send(DesktopWorkerRequest::NativeState(request))
-            .map_err(|_| anyhow::anyhow!("native state queue is busy"))
+        let sender = self.layout.as_ref().context("desktop client is not started")?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = request.revision;
+        let size = request.command.as_ref().map_or(0, String::len) + request.path.as_os_str().len();
+        if !state.admissions.reserve(revision, size) {
+            bail!("native state queue is busy");
+        }
+        if sender.try_send(request).is_err() {
+            state.admissions.release(revision);
+            bail!("native state queue is busy");
+        }
+        Ok(())
     }
 
     pub fn retry_now(&self) -> Result<()> {
@@ -648,6 +714,7 @@ impl DesktopClient {
         self.backend.lock().unwrap_or_else(|v|v.into_inner()).transitioning=true;
         self.outbound = None;
         self.content = None;
+        self.layout = None;
         self.retry = None;
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(true);
@@ -679,9 +746,32 @@ enum ContentWorkerResult {
     Session(DesktopClientEvent),
 }
 
+#[derive(Default)]
+struct DirectContentPorts {
+    views: Mutex<terminal_views::Views>,
+    ports: Mutex<std::collections::BTreeMap<DesktopTerminalChannel, ContentPort>>,
+    registered: Notify,
+}
+
+impl DirectContentPorts {
+    async fn wait_for(&self, key: &DesktopTerminalChannel) -> ContentPort {
+        loop {
+            let registered = self.registered.notified();
+            tokio::pin!(registered);
+            registered.as_mut().enable();
+            if let Some(port) = self.ports.lock().unwrap_or_else(|error| error.into_inner()).get(key).cloned() {
+                return port;
+            }
+            registered.await;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_content_worker(
+    direct: Arc<DirectContentPorts>,
     mut incoming: mpsc::Receiver<DesktopWorkerRequest>,
+    mut layouts: mpsc::Receiver<DesktopLayoutRequest>,
     state: Arc<Mutex<DesktopClientStateMachine>>,
     wake: Wake,
     drained: Arc<Notify>,
@@ -693,9 +783,26 @@ async fn run_content_worker(
 ) {
     use std::collections::BTreeMap;
     let mut jobs = tokio::task::JoinSet::new();
+    let mut terminals = tokio::task::JoinSet::new();
+
     let mut directory_notifications = crate::local_ipc::socket_readiness::DirectoryNotifications::default();
     let mut persistence = tokio::task::JoinSet::new();
-    let mut pending_native = std::collections::VecDeque::new();
+    let layout = Arc::new(Mutex::new(crate::native_state_file::LayoutFile::default()));
+    let native_job = |job| {
+        let layout = Arc::clone(&layout);
+        let state = Arc::clone(&state);
+        let wake = Arc::clone(&wake);
+        move || {
+            let job: DesktopLayoutRequest = job;
+            let revision = job.revision;
+            let result = std::panic::catch_unwind(|| native_state_io(job, &layout))
+                .unwrap_or_else(|_| DesktopClientEvent::NativeStateCompleted {
+                    revision, document: None, error: Some("Workspace worker failed".into()),
+                });
+            state.lock().unwrap_or_else(|v| v.into_inner()).layout_events.push_back(result);
+            wake();
+        }
+    };
     let mut current = BTreeMap::<(String, u64, u8), (u64, tokio::task::AbortHandle, Option<PaneContentRequestV1>)>::new();
     loop {
         // Do not lose a completion when the renderer is temporarily behind.
@@ -706,6 +813,9 @@ async fn run_content_worker(
         };
         tokio::select! {
             _ = stop.changed() => break,
+            Some(job) = layouts.recv(), if persistence.is_empty() => {
+                persistence.spawn_blocking(native_job(job));
+            }
             value = incoming.recv(), if room => {
                 let Some(value) = value else { break; };
                 let job = match value {
@@ -729,6 +839,21 @@ async fn run_content_worker(
                         continue;
                     },
                     DesktopWorkerRequest::Content(job) => job,
+                    DesktopWorkerRequest::Terminal { task, port, host_socket } => {
+                        let key = if let Some((key, port)) = port {
+                            let mut ports = direct.ports.lock().unwrap_or_else(|error| error.into_inner());
+                            if ports.contains_key(&key) { continue; }
+                            ports.insert(key.clone(), port);
+                            direct.registered.notify_waiters();
+                            Some(key)
+                        } else { None };
+                        // Cold surfaces can enqueue before preferences finish
+                        // loading. The worker starts with the persisted Host.
+                        let host_socket = host_socket.unwrap_or_else(|| backend.lock()
+                            .unwrap_or_else(|error| error.into_inner()).endpoint.socket_path.clone());
+                        terminals.spawn(async move { task.run(host_socket).await; key });
+                        continue;
+                    },
                     DesktopWorkerRequest::Session(job,host_socket) => {
                         if jobs.len() >= 64 {
                             state.lock().unwrap_or_else(|v|v.into_inner()).content_events.push_back(DesktopClientEvent::SessionCompleted {
@@ -739,18 +864,13 @@ async fn run_content_worker(
                         }
                         continue;
                     },
-                    DesktopWorkerRequest::NativeState(job) => {
-                        if persistence.is_empty() { persistence.spawn_blocking(move || native_state_io(job)); }
-                        else { pending_native.push_back(job); }
-                        continue;
-                    },
                 };
                 use polar_station_protocol::PaneContentCommandV1 as C;
                 if matches!(job.request.command, C::UnobserveRecovery) {
                     if let Some((_, task, _)) = current.remove(&(job.request.channel_id.clone(), job.request.channel_generation, 1)) { task.abort(); }
                     continue;
                 }
-                let lane = match job.request.command { C::ObserveRecovery => 1, C::ProbeRecovery => 2, C::DismissRecovery => 3, C::Focus { .. } | C::TerminalControl { .. } => 4, _ => 0 };
+                let lane = match job.request.command { C::ObserveRecovery => 1, C::ProbeRecovery | C::Recover { .. } => 2, C::DismissRecovery => 3, C::Focus { .. } | C::TerminalControl { .. } => 4, _ => 0 };
                 let key = (job.request.channel_id.clone(), job.request.channel_generation, lane);
                 if matches!(job.request.command, C::Retire) {
                     if let Some((_, task, _)) = current.remove(&(key.0.clone(), key.1, 1)) { task.abort(); }
@@ -783,9 +903,21 @@ async fn run_content_worker(
                 let watch_state = state.clone();
                 let watch_wake = wake.clone();
                 let watch_drained = drained.clone();
-                let readiness = if lane == 1 { directory_notifications.subscribe(&job.socket_path).ok() } else { None };
+                let direct_route = job.socket_path.as_os_str().is_empty();
+                let readiness = if lane == 1 && !direct_route { directory_notifications.subscribe(&job.socket_path).ok() } else { None };
+                let direct = Arc::clone(&direct);
                 let handle = jobs.spawn(async move {
-                    let response = if lane == 1 { observe_content_recovery(&job, watch_state, watch_wake, watch_drained, readiness).await } else { exchange_content(&job).await };
+                    let response = if direct_route {
+                        if lane == 1 {
+                            observe_direct_content(&job.request, &direct, &watch_state, &watch_wake, &watch_drained).await
+                        } else {
+                            exchange_direct_content(&job.request, &direct).await
+                        }
+                    } else if lane == 1 {
+                        observe_content_recovery(&job, watch_state, watch_wake, watch_drained, readiness).await
+                    } else {
+                        exchange_content(&job).await
+                    };
                     ContentWorkerResult::Content {key:return_key, revision, response}
                 });
                 current.insert(key, (revision, handle, receipt));
@@ -794,9 +926,12 @@ async fn run_content_worker(
                 match result {
                     Ok(ContentWorkerResult::Backend {request,result}) => {
                         let idle=jobs.len()==current.values().filter(|(_,_,receipt)|receipt.is_none()).count()
-                            && current.keys().all(|key|key.2==1) && persistence.is_empty() && pending_native.is_empty();
+                            && current.keys().all(|key|key.2==1) && persistence.is_empty() && layouts.is_empty();
                         let event=backend::finish(request,result,&backend,&state,&retry,idle);
                         if matches!(event,DesktopClientEvent::BackendCompleted {switched:true,..}) {
+                            terminals.abort_all();
+                            *direct.views.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                            direct.ports.lock().unwrap_or_else(|error| error.into_inner()).clear();
                             for (_,handle,_) in current.values() {handle.abort();}
                             current.clear();
                             state.lock().unwrap_or_else(|v|v.into_inner()).content_events.retain(|e|!matches!(e,DesktopClientEvent::ContentCompleted {..}));
@@ -819,37 +954,43 @@ async fn run_content_worker(
                     Err(_) => {},
                 }
             }
-            Some(result) = persistence.join_next(), if !persistence.is_empty() && room => {
-                if let Ok(event) = result {
-                    state.lock().unwrap_or_else(|v| v.into_inner()).content_events.push_back(event);
-                    wake();
-                }
-                if let Some(job) = pending_native.pop_front() { persistence.spawn_blocking(move || native_state_io(job)); }
-            }
+            _ = persistence.join_next(), if !persistence.is_empty() => {}
             _ = drained.notified(), if !room => {},
+            result = terminals.join_next(), if !terminals.is_empty() => {
+                if let Some(Ok(Some(key))) = result {
+                    direct.ports.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
+                }
+            },
         }
     }
-    // Drain every already-admitted snapshot on shutdown in admission order.
+    drop(terminals);
+    // Drain every already-admitted command on shutdown in admission order.
     // Each accepted transaction retains its completion. Content jobs are cancelled rather than touching Sessions.
     while let Ok(request) = incoming.try_recv() {
-        match request {
-            DesktopWorkerRequest::NativeState(job)=>pending_native.push_back(job),
-            DesktopWorkerRequest::Preferences(change)=>preferences::save(change,client_state_path.clone(),&backend,&state,&wake).await,
-            _=>{},
+        if let DesktopWorkerRequest::Preferences(change) = request {
+            preferences::save(change, client_state_path.clone(), &backend, &state, &wake).await;
         }
     }
     jobs.abort_all();
     while jobs.join_next().await.is_some() {}
-    // Finish the admitted disk write before the final newer snapshot. No disk
+    // Finish the current edit before draining the bounded layout channel. No disk
     // work runs on a native UI thread or blocks the Host control lane.
     while persistence.join_next().await.is_some() {}
-    while let Some(job) = pending_native.pop_front() {
-        let _ = tokio::task::spawn_blocking(move || native_state_io(job)).await;
+    layouts.close();
+    while let Ok(job) = layouts.try_recv() {
+        let _ = tokio::task::spawn_blocking(native_job(job)).await;
     }
 }
 
-fn native_state_io(job: DesktopNativeStateRequest) -> DesktopClientEvent {
-    let result = crate::native_state_file::exchange(&job.path, job.document.as_deref(), 1024 * 1024);
+fn native_state_io(
+    job: DesktopLayoutRequest,
+    layout: &Mutex<crate::native_state_file::LayoutFile>,
+) -> DesktopClientEvent {
+    let mut file = layout.lock().unwrap_or_else(|v| v.into_inner());
+    let result = match job.command {
+        Some(command) => file.apply(&job.path,&command,polar_station_workspace::LayoutFormat::Linux).map(Some),
+        None => file.load(&job.path),
+    };
     match result {
         Ok(document) => DesktopClientEvent::NativeStateCompleted {
             revision: job.revision,
@@ -889,6 +1030,56 @@ async fn publish_recovery_event(
             }
         }
         notified.await;
+    }
+}
+
+async fn observe_direct_content(
+    request: &PaneContentRequestV1,
+    direct: &DirectContentPorts,
+    state: &Arc<Mutex<DesktopClientStateMachine>>,
+    wake: &Wake,
+    drained: &Notify,
+) -> PaneContentResponseV1 {
+    use crate::terminal_content::recovery_response;
+    let key = DesktopTerminalChannel { id: request.channel_id.clone(), generation: request.channel_generation };
+    let owner = direct.views.lock().unwrap_or_else(|e| e.into_inner()).owner(&key);
+    let mut view = direct.wait_for(&owner).await.recovery;
+    loop {
+        let projection = view.borrow_and_update().clone();
+        publish_recovery_event(recovery_response(request, projection), state, wake, drained).await;
+        if view.changed().await.is_err() {
+            return recovery_response(request, view.borrow().clone());
+        }
+    }
+}
+
+async fn exchange_direct_content(
+    request: &PaneContentRequestV1,
+    direct: &DirectContentPorts,
+) -> PaneContentResponseV1 {
+    let key = DesktopTerminalChannel { id: request.channel_id.clone(), generation: request.channel_generation };
+    let identity = crate::terminal_content::ResponseIdentity::from(request);
+    let owner = match direct.views.lock().unwrap_or_else(|e| e.into_inner()).route(&key, &request.command) {
+        Ok(Some(owner)) => owner,
+        Ok(None) => return identity.detached(),
+        Err(_) => return identity.rejected("stale_terminal_view", "Terminal view changed.", false),
+    };
+    let mut routed = request.clone();
+    routed.channel_id.clone_from(&owner.id);
+    routed.channel_generation = owner.generation;
+    match tokio::time::timeout(IO_TIMEOUT, async {
+        direct.wait_for(&owner).await.exchange(routed).await
+    }).await {
+        Ok(Ok(mut response)) => {
+            response.channel_id = key.id;
+            response.channel_generation = key.generation;
+            response
+        },
+        _ => crate::terminal_content::ResponseIdentity::from(request).rejected(
+            "content_outcome_unknown",
+            "The direct terminal operation could not be confirmed. Check the current binding before retrying.",
+            true,
+        ),
     }
 }
 
@@ -1107,7 +1298,7 @@ async fn run_worker(
     backend: Arc<Mutex<backend::BackendState>>,
     state: Arc<Mutex<DesktopClientStateMachine>>,
     wake: Wake,
-    mut outbound: mpsc::Receiver<(u64, LocalClientFrame)>,
+    mut outbound: mpsc::Receiver<(u64, Option<u64>, LocalClientFrame)>,
     mut retry: mpsc::Receiver<()>,
     mut stop: watch::Receiver<bool>,
     content: mpsc::Sender<DesktopWorkerRequest>,
@@ -1201,7 +1392,7 @@ async fn run_worker(
         let _reader = DesktopReader(tokio::spawn(async move {
             loop {
                 let frame =
-                    crate::local_ipc::read_json_frame::<_, LocalHostFrame>(&mut reader).await;
+                    crate::local_ipc::read_json_frame::<_, polar_station_protocol::DesktopWireEvent>(&mut reader).await;
                 let finished = !matches!(&frame, Ok(Some(_)));
                 if incoming_tx.send(frame).await.is_err() || finished {
                     break;
@@ -1211,11 +1402,15 @@ async fn run_worker(
         let registration_deadline = tokio::time::Instant::now() + IO_TIMEOUT;
         let mut registered = false;
         let (disconnect_reason, retry_immediately) = loop {
-            let next_write = state.lock().unwrap_or_else(|v| v.into_inner()).requests.next_write();
-            if let Some(frame) = next_write {
-                if let Err(error) = write_desktop_frame(&mut writer, &frame).await {
+            let next_write = {
+                let mut state = state.lock().unwrap_or_else(|v| v.into_inner());
+                state.requests.next_write().map(|frame| (state.requests.ticket(&frame), frame))
+            };
+            if let Some((ticket, frame)) = next_write {
+                if let Err(error) = write_attempt(&mut writer, &frame, ticket).await {
                     break (format!("Host write failed: {error}"), false);
                 }
+                continue;
             }
             let request_deadline = state.lock().unwrap_or_else(|v| v.into_inner()).requests.deadline();
             tokio::select! {
@@ -1237,12 +1432,17 @@ async fn run_worker(
                     break ("Reconnect requested".to_owned(), true);
                 }
                 maybe_frame = outbound.recv() => {
-                    let Some((frame_generation, frame)) = maybe_frame else { return; };
+                    let Some((frame_generation, sequence, frame)) = maybe_frame else { return; };
                     if frame_generation != generation {
                         continue;
                     }
-                    if !state.lock().unwrap_or_else(|v| v.into_inner()).requests.writing(&frame) { continue; }
-                    if let Err(error) = write_desktop_frame(&mut writer, &frame).await {
+                    let ticket = {
+                        let mut state = state.lock().unwrap_or_else(|v| v.into_inner());
+                        let ticket = state.requests.ticket(&frame);
+                        if ticket.map(|(seq,_)| seq) != sequence || !state.requests.writing(&frame) { continue; }
+                        ticket
+                    };
+                    if let Err(error) = write_attempt(&mut writer, &frame, ticket).await {
                         break (format!("Host write failed: {error}"), false);
                     }
                     if let LocalClientFrame::ApplicationRequest {
@@ -1253,7 +1453,16 @@ async fn run_worker(
                     }
                 }
                 result = incoming.recv() => {
-                    match result.unwrap_or(Ok(None)) {
+                    let (reply_attempt, result) = match result.unwrap_or(Ok(None)) {
+                        Ok(Some(polar_station_protocol::DesktopWireEvent::Progress { request_progress, stage })) => {
+                            state.lock().unwrap_or_else(|e|e.into_inner()).requests.progress(request_progress,stage);
+                            continue;
+                        }
+                        Ok(Some(polar_station_protocol::DesktopWireEvent::Frame(wire))) => (wire.attempt, Ok(Some(wire.frame))),
+                        Ok(None) => (None, Ok(None)),
+                        Err(error) => (None, Err(error)),
+                    };
+                    match result {
                         Ok(Some(LocalHostFrame::RegistrationRejected { error })) => {
                             break (format!("{}: {}", error.code, error.message), false);
                         }
@@ -1278,7 +1487,7 @@ async fn run_worker(
                                 .validate_inbound_extension(&frame).is_err() {
                                 break ("Host sent an unnegotiated or oversized extension response".to_owned(), false);
                             }
-                            let correlated = state.lock().unwrap_or_else(|v| v.into_inner()).requests.response(&frame);
+                            let correlated = state.lock().unwrap_or_else(|v| v.into_inner()).requests.response_attempt(&frame, reply_attempt);
                             match correlated {
                                 Ok(Some(false)) => continue,
                                 Err(reason) => break (format!("Host response identity error: {reason}"), false),
@@ -1287,17 +1496,19 @@ async fn run_worker(
                             if config.client_state_path.is_some() {
                                 if let LocalHostFrame::ApplicationResponse {response:polar_station_protocol::HostApplicationMessage::SettingsV1(response)}=&mut frame {
                                     let appearance=backend.lock().unwrap_or_else(|v|v.into_inner()).preferences.appearance.clone();
-                                    if let polar_station_protocol::SettingsResultV1::Projection {projection,theme_projection}=&mut response.result {
+                                    if let polar_station_protocol::SettingsResultV1::Projection {projection,theme_projection,tmux_status_bar,..}=&mut response.result {
                                         if let Some(value)=appearance {projection.appearance=value;}
                                         else {let _=content.try_send(DesktopWorkerRequest::Preferences(preferences::Change::Initialize(projection.appearance.clone())));}
                                         **theme_projection=projection.appearance.theme.projection();
                                         let mut state=state.lock().unwrap_or_else(|v|v.into_inner());
+                                        if let Some(configured) = tmux_status_bar { projection.tmux_status_bar = configured.clone(); }
                                         state.backend_settings_revision=projection.revision;
                                         state.present_settings(projection);
                                         response.revision=projection.revision;
-                                    } else if let polar_station_protocol::SettingsResultV1::Error {projection:Some(projection),..}=&mut response.result {
+                                    } else if let polar_station_protocol::SettingsResultV1::Error {projection:Some(projection),tmux_status_bar,..}=&mut response.result {
                                         if let Some(value)=appearance {projection.appearance=value;}
                                         let mut state=state.lock().unwrap_or_else(|v|v.into_inner());
+                                        if let Some(configured) = tmux_status_bar { projection.tmux_status_bar = configured.clone(); }
                                         state.backend_settings_revision=projection.revision;
                                         state.present_settings(projection);
                                         response.revision=projection.revision;
@@ -1386,6 +1597,23 @@ struct DesktopReader(tokio::task::JoinHandle<()>);
 impl Drop for DesktopReader {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+async fn write_attempt<W: AsyncWrite + Unpin>(
+    writer: &mut W, frame: &LocalClientFrame, ticket: Option<(u64, tokio::time::Instant)>,
+) -> Result<()> {
+    let deadline_unix_ms = ticket.map(|(_, deadline)| {
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        duration_millis(wall + deadline.saturating_duration_since(tokio::time::Instant::now()))
+    });
+    let wire = polar_station_protocol::DesktopWireFrame {
+        attempt: ticket.map(|(seq, _)| seq), deadline_unix_ms, frame,
+    };
+    let write = write_desktop_frame(writer, &wire);
+    match ticket {
+        Some((_, deadline)) => tokio::time::timeout_at(deadline, write).await.context("request expired during desktop IPC write")?,
+        None => write.await,
     }
 }
 

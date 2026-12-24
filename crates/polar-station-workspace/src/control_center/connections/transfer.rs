@@ -74,7 +74,7 @@ impl ConnectionsEngine {
                             HostImportDispositionV1::New
                                 if matches!(
                                     row.host.connection,
-                                    PortableHostConnectionV1::Ssh { .. }
+                                    PortableHostConnectionV1::Named | PortableHostConnectionV1::Ssh { .. }
                                 ) =>
                             {
                                 Some(HostImportDecisionV1::Create {

@@ -1,6 +1,21 @@
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod password_fido;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) mod piv;
 mod route;
+mod supervisor;
+use polar_system_events::SystemEvents;
+use polar_connect_recovery::Policy;
+pub use polar_connect_recovery::Wait as RecoveryWait;
+use RecoveryWait as Wait;
 use route::*;
-pub use route::{DohProvider, SshRouteKind, SshRouteProfile};
+pub use route::{DohProvider, SshRouteKind};
+use crate::{NegotiatedSshAlgorithms, SshRouteProfile, SshAddress, RouteSelection};
+use polar_connect_race::{Race, StartPolicy, SelectionPolicy};
+mod race;
+#[cfg(unix)]
+mod managed;
+use race::*;
 mod diagnostics;
 use diagnostics::{
     append_recovery_trace, flush_recovery_trace, record_recovery_trace, record_startup_failure,
@@ -10,7 +25,7 @@ use polar_local_access_runtime::socket_readiness;
 use process::{wait_for_master_exit, OpenSshBackend};
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     fmt,
     fs::{self, OpenOptions},
@@ -28,7 +43,7 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use crate::{SshTransportGeneration as SshTransportGenerationV1, SshConnectionLease};
+use crate::{lease::OpenSshLease, SshTransportGeneration as SshTransportGenerationV1, SshConnectionLease};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -44,27 +59,19 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt,
 const RECEIPT_NAME: &str = "ownership.json";
 const RECOVERY_TRACE_NAME: &str = "recovery-trace.v1.json";
 const RECOVERY_TRACE_CAPACITY: usize = 100;
-const STARTUP_TIMEOUT: Duration = Duration::from_secs(35);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(crate::AgentSource::HANDSHAKE_SECS);
 const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const LAN_CANDIDATE_TIMEOUT: Duration = Duration::from_millis(750);
 const MAX_CONTROL_SOCKET_PATH_LEN: usize = 103;
 const OPENSSH_TEMP_SUFFIX_BUDGET: usize = 24;
 const STABLE_CONNECTION_RESET: Duration = Duration::from_secs(30);
-const ROUTE_AUDIT_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const LAN_UPGRADE_HOLDOFF: Duration = Duration::from_secs(60);
 const OLD_ROUTE_RETIRE_GRACE: Duration = Duration::from_millis(1_250);
 
 #[cfg(not(test))]
 const SUPERVISOR_REARM_DELAY: Duration = Duration::from_secs(1);
-const RETRY_DELAYS: [Duration; 6] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-    Duration::from_secs(2),
-    Duration::from_secs(5),
-    Duration::from_secs(5),
-];
-
+const OFFLINE_THRESHOLD:usize=6;
+const MAX_RETRY_STEP:usize=7;
 type CheckFuture<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>;
 type ResolveFuture<'a> = Pin<Box<dyn Future<Output = io::Result<ResolvedWanRoute>> + Send + 'a>>;
 
@@ -72,18 +79,24 @@ trait OwnedMaster: Send {
     fn pid(&self) -> u32;
     fn is_alive(&mut self) -> io::Result<bool>;
     fn exit_notification(&self) -> watch::Receiver<bool>;
+    fn negotiated_algorithms(&self) -> watch::Receiver<NegotiatedSshAlgorithms> {
+        watch::channel(NegotiatedSshAlgorithms::default()).1
+    }
     fn exit_report(&self) -> Option<process::MasterExitReport> {
         None
     }
 }
 
 trait SshMasterBackend: Send + Sync {
+    fn same_account<'a>(&'a self, current:crate::SshEndpoint,candidate:crate::SshEndpoint)->CheckFuture<'a>;
     fn spawn_master(&self, spec: &MasterSpec) -> io::Result<Box<dyn OwnedMaster>>;
     fn check_master<'a>(&'a self, spec: &'a MasterSpec) -> CheckFuture<'a>;
 }
 
 #[derive(Debug, Clone)]
 struct MasterSpec {
+    identity: Option<crate::DeviceKey>,
+    identity_args: Vec<OsString>,
     target_id: String,
     destination: String,
     destination_fingerprint: String,
@@ -93,11 +106,36 @@ struct MasterSpec {
     route: SshRoute,
 }
 
+fn add_route_options(args: &mut Vec<OsString>, route: &SshRoute, interactive: bool) {
+        if let Some((address, port)) = route.proxy_endpoint() {
+            args.extend([
+                OsString::from("-o"),
+                OsString::from("ProxyCommand=none"),
+                OsString::from("-o"),
+                OsString::from("ProxyJump=none"),
+                OsString::from("-o"),
+                OsString::from(format!("HostName={address}")),
+                OsString::from("-p"),
+                OsString::from(port.to_string()),
+            ]);
+            if let Some(alias) = route.host_key_alias() {
+                args.extend([
+                    OsString::from("-o"),
+                    OsString::from(format!("HostKeyAlias={alias}")),
+                    OsString::from("-o"),
+                    OsString::from(if interactive { "StrictHostKeyChecking=ask" } else { "StrictHostKeyChecking=yes" }),
+                    OsString::from("-o"),
+                    OsString::from("CheckHostIP=no"),
+                ]);
+            }
+        }
+}
+
 impl MasterSpec {
     fn master_args(&self) -> Vec<OsString> {
         let (connect_timeout, keepalive) = match self.route.kind() {
             SshRouteKind::Lan => (3, 1),
-            SshRouteKind::Wan => (10, 5),
+            SshRouteKind::Wan | SshRouteKind::Jump => (10, 5),
             SshRouteKind::Opaque => (30, 3),
         };
         let mut args = vec![
@@ -117,29 +155,12 @@ impl MasterSpec {
             "ServerAliveCountMax=2".into(),
             "-o".into(),
             "BatchMode=yes".into(),
+            // The control socket can appear before an OpenSSH login hook finishes.
+            "-o".into(),
+            "PermitLocalCommand=no".into(),
         ];
-        if let Some((address, port)) = self.route.proxy_endpoint() {
-            args.extend([
-                OsString::from("-o"),
-                OsString::from("ProxyCommand=none"),
-                OsString::from("-o"),
-                OsString::from("ProxyJump=none"),
-                OsString::from("-o"),
-                OsString::from(format!("HostName={address}")),
-                OsString::from("-p"),
-                OsString::from(port.to_string()),
-            ]);
-            if let Some(alias) = self.route.host_key_alias() {
-                args.extend([
-                    OsString::from("-o"),
-                    OsString::from(format!("HostKeyAlias={alias}")),
-                    OsString::from("-o"),
-                    OsString::from("StrictHostKeyChecking=yes"),
-                    OsString::from("-o"),
-                    OsString::from("CheckHostIP=no"),
-                ]);
-            }
-        }
+        args.extend_from_slice(&self.identity_args);
+        add_route_options(&mut args, &self.route, false);
         args.push(self.destination.clone().into());
         args
     }
@@ -153,6 +174,7 @@ pub enum SshConnectionErrorCode {
     OwnershipConflict,
     MasterUnavailable,
     GenerationStale,
+    AccessUnavailable,
 }
 
 impl SshConnectionErrorCode {
@@ -162,6 +184,7 @@ impl SshConnectionErrorCode {
             Self::OwnershipConflict => "ssh_runtime_ownership_conflict",
             Self::MasterUnavailable => "ssh_master_unavailable",
             Self::GenerationStale => "ssh_master_generation_stale",
+            Self::AccessUnavailable => "ssh_access_unavailable",
         }
     }
 
@@ -181,11 +204,41 @@ fn supervisor_error_is_fail_closed(code: SshConnectionErrorCode) -> bool {
 pub struct SshConnectionError {
     code: SshConnectionErrorCode,
     message: &'static str,
+    path_errors:Vec<String>,
+    setup_failure: Option<crate::SetupProbeFailure>,
+    server_key_change: Option<Box<crate::SshServerKeyChange>>,
 }
 
 impl SshConnectionError {
     fn new(code: SshConnectionErrorCode, message: &'static str) -> Self {
-        Self { code, message }
+        Self { code, message, path_errors:Vec::new(), setup_failure: None, server_key_change: None }
+    }
+
+    pub fn manual_connection_required() -> Self {
+        Self::new(SshConnectionErrorCode::InvalidTarget, "Connect to this host from Settings → Remote hosts.")
+    }
+
+    #[cfg(not(unix))]
+    pub fn unsupported_terminal_platform() -> Self {
+        Self::new(SshConnectionErrorCode::InvalidTarget, "SSH terminal execution is unavailable on this platform.")
+    }
+
+    pub(crate) fn requires_open_ssh() -> Self {
+        Self::new(SshConnectionErrorCode::InvalidTarget, "This operation requires an OpenSSH connection.")
+    }
+
+    fn setup_error(failure: crate::SetupProbeFailure) -> Self {
+        let mut error = path_failure(failure.message());
+        error.setup_failure = Some(failure);
+        error
+    }
+
+    pub fn server_key_change(&self) -> Option<&crate::SshServerKeyChange> {
+        self.server_key_change.as_deref()
+    }
+
+    pub fn setup_failure(&self) -> Option<crate::SetupProbeFailure> {
+        self.setup_failure
     }
 
     pub fn code(&self) -> SshConnectionErrorCode {
@@ -199,7 +252,9 @@ impl SshConnectionError {
 
 impl fmt::Display for SshConnectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.message)
+        formatter.write_str(self.message)?;
+        for text in &self.path_errors {write!(formatter,"\n{text}")?;}
+        Ok(())
     }
 }
 
@@ -207,8 +262,22 @@ impl std::error::Error for SshConnectionError {}
 
 #[derive(Clone)]
 pub struct SshConnectionManager {
+    identity: Option<crate::DeviceKey>,
+    signing_claim: Option<Arc<AtomicBool>>,
+    pinned_host_key: Option<Arc<str>>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    private_key_probe: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fido_probe: Option<crate::FidoIdentity>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    piv_probe: Option<Arc<piv::Grant>>,
+    #[cfg(unix)]
+    jump_hosts: Arc<HashMap<String, ManagedJumpHost>>,
     inner: Arc<ManagerInner>,
 }
+
+#[cfg(unix)]
+pub use managed::ManagedJumpHost;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SshConnectionStatus {
@@ -225,11 +294,18 @@ pub struct SshConnectionStatusChange {
     pub generation: Option<u64>,
     pub route: Option<SshRouteKind>,
     pub preserves_consumer_identity: bool,
+    pub waiting_for: Option<Wait>,
 }
 
-static NEXT_MANAGER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TRANSPORT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
 struct ManagerInner {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    password_keys: password_fido::PasswordKeys,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    piv: piv::Cards,
+    released_keys: StdMutex<HashSet<crate::DeviceKey>>,
+    signing_gates: StdMutex<HashMap<crate::DeviceKeyId, Weak<Mutex<()>>>>,
     instance_id: u64,
     runtime_root: PathBuf,
     backend: Arc<dyn SshMasterBackend>,
@@ -238,8 +314,9 @@ struct ManagerInner {
     observed_statuses: StdMutex<HashMap<String, SshConnectionObservation>>,
     verified_leases: StdMutex<HashMap<String, SshConnectionLease>>,
     status_events: broadcast::Sender<SshConnectionStatusChange>,
-    network_events: broadcast::Sender<()>,
-    wan_cache: StdMutex<HashMap<String, CachedWanRoute>>,
+    environment: SystemEvents,
+    
+    wan_cache: StdMutex<HashMap<(String, Vec<String>), CachedWanRoute>>,
     next_operation_id: AtomicU64,
     next_supervisor_id: AtomicU64,
     supervisors: StdMutex<HashMap<String, SupervisorRecord>>,
@@ -288,11 +365,14 @@ struct RecoveryTraceFile<'a> {
 
 struct SupervisorRecord {
     id: u64,
+    fingerprint: String,
+    managed: bool,
     task: JoinHandle<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SshConnectionObservation {
+    waiting_for: Option<Wait>,
     status: SshConnectionStatus,
     generation: Option<u64>,
     route: Option<SshRouteKind>,
@@ -321,11 +401,7 @@ impl Drop for ManagerInner {
         for (target_id, entry) in entries.iter() {
             if let Ok(mut entry) = entry.try_lock() {
                 let previous = std::mem::replace(&mut entry.state, ConnectionState::Dormant);
-                if let ConnectionState::Online(online) = previous {
-                    let control_socket = online.spec.control_socket.clone();
-                    drop(online);
-                    cleanup_control_socket(&control_socket);
-                }
+                drop(previous);
                 let target_dir = target_runtime_directory(&self.runtime_root, target_id);
                 cleanup_receipt(&target_dir.join(RECEIPT_NAME));
                 let _ = fs::remove_dir(target_dir);
@@ -339,6 +415,10 @@ impl Drop for ManagerInner {
 }
 
 struct TargetEntry {
+    retry: watch::Sender<()>,
+    instance_id: u64,
+    retired: bool,
+    path_errors:Vec<String>,
     next_generation: u64,
     state: ConnectionState,
     lan_upgrade_suppressed_until: Option<Instant>,
@@ -354,20 +434,97 @@ enum ConnectionState {
 }
 
 struct OnlineConnection {
-    spec: MasterSpec,
-    master: Box<dyn OwnedMaster>,
+    connection_id: u64,
+    rank: usize,
+    spec: ConnectionSpec,
+    transport: OnlineTransport,
     retry_attempt: usize,
     connected_at: Instant,
 }
 
+struct ConnectionSpec {
+    target_id: String,
+    destination: String,
+    destination_fingerprint: String,
+    generation: u64,
+    route_profile: Option<SshRouteProfile>,
+    route: SshRoute,
+}
+
+struct OpenSshConnection {
+    identity: Option<crate::DeviceKey>,
+    socket_generation: u64,
+    control_socket: PathBuf,
+    master: Box<dyn OwnedMaster>,
+}
+
+enum OnlineTransport {
+    OpenSsh(OpenSshConnection),
+    #[cfg(unix)]
+    Managed(Arc<crate::ManagedSshConnection>),
+}
+
+enum VerifiedTransport {
+    OpenSsh(crate::SshEndpoint),
+    #[cfg(unix)]
+    Managed(Arc<crate::ManagedSshConnection>),
+}
+
+impl OnlineTransport {
+    fn verify(&mut self) -> io::Result<()> {
+        match self {
+            Self::OpenSsh(open_ssh) => {
+                if !open_ssh.master.is_alive()? {
+                    return Err(io::ErrorKind::ConnectionAborted.into());
+                }
+                verify_control_socket(&open_ssh.control_socket)
+            }
+            #[cfg(unix)]
+            Self::Managed(connection) => if connection.is_closed() {
+                Err(io::ErrorKind::ConnectionAborted.into())
+            } else {
+                Ok(())
+            },
+        }
+    }
+}
+
+impl Drop for OnlineTransport {
+    fn drop(&mut self) {
+        match self {
+            Self::OpenSsh(open_ssh) => cleanup_control_socket(&open_ssh.control_socket),
+            #[cfg(unix)]
+            Self::Managed(connection) => {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let connection = connection.clone();
+                    runtime.spawn(async move {
+                        let _ = tokio::time::timeout(CHECK_TIMEOUT, connection.disconnect()).await;
+                    });
+                }
+            }
+        }
+    }
+}
+
 impl OnlineConnection {
+    fn verified_transport(&self) -> VerifiedTransport {
+        match &self.transport {
+            OnlineTransport::OpenSsh(open_ssh) => VerifiedTransport::OpenSsh(crate::SshEndpoint {
+                destination: self.spec.destination.clone(),
+                control_socket: open_ssh.control_socket.to_string_lossy().into_owned(),
+            }),
+            #[cfg(unix)]
+            OnlineTransport::Managed(connection) => VerifiedTransport::Managed(connection.clone()),
+        }
+    }
+
     fn failed_state(&self) -> ConnectionState {
         let prior = if self.connected_at.elapsed() >= STABLE_CONNECTION_RESET {
             0
         } else {
             self.retry_attempt
         };
-        let attempt = prior.saturating_add(1).min(RETRY_DELAYS.len() + 1);
+        let attempt = prior.saturating_add(1).min(MAX_RETRY_STEP + 1);
         // Preserve immediate recovery for a single failure, but not a chain of
         // successful handshakes that never become stable connections.
         let delay = if prior == 0 {
@@ -388,35 +545,20 @@ impl OnlineConnection {
 /// Keeps the superseded master alive long enough for generation consumers to
 /// replace their child channel, while still guaranteeing cleanup if the
 /// retirement task is cancelled during Host shutdown.
-struct RetiringOnlineConnection {
-    online: Option<OnlineConnection>,
-}
-
-impl RetiringOnlineConnection {
-    fn after_grace(online: OnlineConnection) {
-        let retire_at = Instant::now() + OLD_ROUTE_RETIRE_GRACE;
-        let retiring = Self {
-            online: Some(online),
-        };
-        tokio::spawn(async move {
-            tokio::time::sleep_until(retire_at).await;
-            drop(retiring);
-        });
-    }
-}
-
-impl Drop for RetiringOnlineConnection {
-    fn drop(&mut self) {
-        if let Some(online) = self.online.take() {
-            let control_socket = online.spec.control_socket.clone();
-            drop(online);
-            cleanup_control_socket(&control_socket);
-        }
-    }
+fn retire_after_grace(online: OnlineConnection) {
+    let retire_at = Instant::now() + OLD_ROUTE_RETIRE_GRACE;
+    tokio::spawn(async move {
+        tokio::time::sleep_until(retire_at).await;
+        drop(online);
+    });
 }
 
 #[derive(Debug, Serialize)]
 struct OwnershipReceipt<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identity: Option<&'a crate::DeviceKey>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    socket_generation: Option<u64>,
     target_id: &'a str,
     generation: u64,
     master_pid: u32,
@@ -431,6 +573,10 @@ struct OwnershipReceipt<'a> {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OwnedReceipt {
+    #[serde(default)]
+    identity: Option<crate::DeviceKey>,
+    #[serde(default)]
+    socket_generation: Option<u64>,
     target_id: String,
     generation: u64,
     master_pid: u32,
@@ -443,14 +589,140 @@ struct OwnedReceipt {
 }
 
 impl SshConnectionManager {
+    // One claim per address race. Only a verified route may claim it. A failed
+    // signature must not cause another candidate to prompt again.
+    fn for_route_race(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.signing_claim = self.identity.as_ref().filter(|key| key.source.requires_station_ssh())
+            .map(|_| Arc::new(AtomicBool::new(false)));
+        scoped
+    }
+
+    fn claim_signature(&self) -> Result<(), SshConnectionError> {
+        if self.signing_claim.as_ref().is_some_and(|claimed| claimed.swap(true, Ordering::AcqRel)) {
+            return Err(path_failure("Another verified route was selected."));
+        }
+        Ok(())
+    }
+
+    pub async fn available_keys(&self, destination: &str, source: crate::AgentSource) -> io::Result<Vec<crate::AgentKey>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if source == crate::AgentSource::Piv {
+            return self.list_piv_keys().await;
+        }
+        crate::list_keys(destination, source).await
+    }
+
+    pub fn with_identity(&self, identity: Option<&crate::DeviceKey>) -> Self {
+        Self {
+            identity: identity.cloned(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            private_key_probe: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            fido_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            piv_probe: None,
+            signing_claim: None,
+            ..self.clone()
+        }
+    }
+
+    /// An unlocked slot is not permission to connect to every host using it.
+    pub fn waiting_for_host(&self, key: &crate::DeviceKey, id: &str, destination: &str, server: Option<&str>) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if key.source == crate::AgentSource::Piv {
+            let user = crate::destination_parts(destination).0;
+            return server.is_none_or(|pin| self.piv_grant(key, Some(id), user, pin).is_err());
+        }
+        self.waiting_for_key(key)
+    }
+
+    /// Admission allows an attempt. The agent still authorizes each signature.
+    pub fn waiting_for_key(&self, key: &crate::DeviceKey) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.private_key_probe && self.fido_probe.as_ref().is_some_and(|f|f.identity()==*key) {return false;}
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if key.source == crate::AgentSource::Piv {
+            return !self.piv_probe.as_ref().is_some_and(|grant| grant.live_for(key))
+                && !self.inner.piv.ready(key);
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(waiting) = self.inner.password_keys.waiting(key) {
+            return waiting;
+        }
+        #[cfg(target_os = "macos")]
+        if key.source.requires_station_ssh() {
+            return key.wait_for_unlock && !crate::hardware_key::macos_private::is_unlocked(key);
+        }
+        key.wait_for_unlock && !self.inner.released_keys.lock().expect("SSH key admission").contains(key)
+    }
+
+    pub fn release_key(&self, key: &crate::DeviceKey) {
+        if key.source.requires_station_ssh() {
+            return;
+        }
+        if key.wait_for_unlock {
+            self.inner.released_keys.lock().expect("SSH key admission").insert(key.clone());
+        }
+    }
+
+    pub async fn unlock_private_key(&self, key: &crate::DeviceKey) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            let _signing = self.lock_signer(key).await;
+            crate::hardware_key::macos_private::unlock(key.clone()).await
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = key;
+            Err(io::Error::other("Station's private signing service is unavailable"))
+        }
+    }
+
+    fn require_key_release(&self) -> Result<(), SshConnectionError> {
+        if self.identity.as_ref().is_some_and(|key| self.waiting_for_key(key)) {
+            return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget, "Waiting for SSH key unlock in Settings → Hosts."));
+        }
+        Ok(())
+    }
+
+    async fn signing_slot(&self, route: &SshRoute) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, SshConnectionError> {
+        let Some(key) = &self.identity else { return Ok(None) };
+        if !key.wait_for_unlock { return Ok(None); }
+        if let Some((address,port)) = route.proxy_endpoint() {
+            tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect((address.as_str(),port))).await
+                .map_err(|_| path_failure("SSH address timed out."))?.map_err(|_| path_failure("SSH address is unreachable."))?;
+        }
+        Ok(Some(self.lock_signer(key).await))
+    }
+
+    async fn lock_signer(&self, key: &crate::DeviceKey) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = self.inner.signing_gates.lock().expect("SSH signing gates lock");
+            gates.retain(|_, slot| slot.strong_count() > 0);
+            let id = key.key_id();
+            if let Some(gate) = gates.get(&id).and_then(Weak::upgrade) { gate } else {
+                let gate = Arc::new(Mutex::new(()));
+                gates.insert(id, Arc::downgrade(&gate));
+                gate
+            }
+        };
+        gate.lock_owned().await
+    }
+
+    async fn identity_options(&self, destination: &str, route: &[OsString]) -> Result<Option<crate::identity::agent::IdentityOptions>, SshConnectionError> {
+        let Some(key) = &self.identity else { return Ok(None) };
+        crate::identity::agent::options(destination, route, key).await.map(Some)
+            .map_err(|error| SshConnectionError::new(SshConnectionErrorCode::InvalidTarget, crate::identity::agent::reason(&error)))
+    }
+
     pub fn system(runtime_root: PathBuf) -> Self {
-        let manager = Self::with_backends(
-            runtime_root,
-            Arc::new(OpenSshBackend::system()),
-            Arc::new(SystemNetworkRouteBackend),
-        );
-        spawn_platform_network_monitor(Arc::downgrade(&manager.inner));
-        manager
+        Self::with_environment(runtime_root, SystemEvents::system())
+    }
+
+    pub fn with_environment(runtime_root:PathBuf, environment:SystemEvents)->Self {
+        Self::with_backends(runtime_root, Arc::new(OpenSshBackend::system()),
+            Arc::new(SystemNetworkRouteBackend(environment.clone())), environment)
     }
 
     
@@ -459,13 +731,30 @@ impl SshConnectionManager {
         runtime_root: PathBuf,
         backend: Arc<dyn SshMasterBackend>,
         route_backend: Arc<dyn NetworkRouteBackend>,
+        environment: SystemEvents,
     ) -> Self {
         let (status_events, _) = broadcast::channel(64);
-        let (network_events, _) = broadcast::channel(16);
         let (trace_flush, flush_requests) = std::sync::mpsc::sync_channel(1);
         let manager = Self {
+            identity: None,
+            pinned_host_key: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            private_key_probe: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            fido_probe: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            piv_probe: None,
+            signing_claim: None,
+            #[cfg(unix)]
+            jump_hosts: Arc::default(),
             inner: Arc::new(ManagerInner {
-                instance_id: NEXT_MANAGER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                password_keys: Default::default(),
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                piv: Default::default(),
+                released_keys: StdMutex::default(),
+                signing_gates: StdMutex::new(HashMap::new()),
+                instance_id: NEXT_TRANSPORT_OWNER_ID.fetch_add(1, Ordering::Relaxed),
                 runtime_root,
                 backend,
                 route_backend,
@@ -473,7 +762,8 @@ impl SshConnectionManager {
                 observed_statuses: StdMutex::new(HashMap::new()),
                 verified_leases: StdMutex::new(HashMap::new()),
                 status_events,
-                network_events,
+                environment,
+                
                 wan_cache: StdMutex::new(HashMap::new()),
                 next_operation_id: AtomicU64::new(1),
                 next_supervisor_id: AtomicU64::new(1),
@@ -537,6 +827,9 @@ impl SshConnectionManager {
         profile: Option<SshRouteProfile>,
     ) -> Result<(), SshConnectionError> {
         validate_target(target_id, destination)?;
+        self.validate_managed_config(destination, profile.as_ref())?;
+        self.require_key_release()?;
+        let fingerprint = self.connection_fingerprint(destination, profile.as_ref());
         self.record_initial_status(target_id);
         let mut supervisors = self
             .inner
@@ -546,7 +839,11 @@ impl SshConnectionManager {
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(master_unavailable());
         }
-        if supervisors.contains_key(target_id) {
+        if let Some(current) = supervisors.get(target_id) {
+            if (current.managed || self.pinned_host_key.is_some()) && current.fingerprint != fingerprint {
+                return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                    "Retire the previous SSH connection before changing its verified configuration."));
+            }
             return Ok(());
         }
         let supervisor_id = self
@@ -580,154 +877,12 @@ impl SshConnectionManager {
             target_id.to_owned(),
             SupervisorRecord {
                 id: supervisor_id,
+                fingerprint,
+                managed: self.pinned_host_key.is_some(),
                 task,
             },
         );
         Ok(())
-    }
-
-    async fn run_supervisor_guard(
-        &self,
-        target_id: &str,
-        destination: &str,
-        profile: Option<&SshRouteProfile>,
-    ) {
-        loop {
-            let terminal_error = self.run_supervisor(target_id, destination, profile).await;
-            let Some(error) = terminal_error else {
-                tracing::error!(
-                    execution_target_id = %target_id,
-                    "SSH supervisor loop ended without a terminal error; rearming demand"
-                );
-                tokio::time::sleep(SUPERVISOR_REARM_DELAY).await;
-                continue;
-            };
-
-            if supervisor_error_is_fail_closed(error.code()) {
-                tracing::warn!(
-                    execution_target_id = %target_id,
-                    %error,
-                    "SSH supervisor stopped with a fail-closed target error"
-                );
-                return;
-            }
-
-            tracing::warn!(
-                execution_target_id = %target_id,
-                %error,
-                "SSH supervisor loop ended; rearming target demand"
-            );
-            tokio::time::sleep(SUPERVISOR_REARM_DELAY).await;
-        }
-    }
-
-    async fn run_supervisor(
-        &self,
-        target_id: &str,
-        destination: &str,
-        profile: Option<&SshRouteProfile>,
-    ) -> Option<SshConnectionError> {
-        let mut network_events = self.inner.network_events.subscribe();
-        let mut route_audit = tokio::time::interval(ROUTE_AUDIT_INTERVAL);
-        route_audit.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        route_audit.tick().await;
-        self.refresh_network_state(target_id, false).await;
-        loop {
-            let lease = match self
-                .recover_until_connected_internal(target_id, destination, profile)
-                .await
-            {
-                Ok(lease) => lease,
-                Err(error) if error.code().retryable() => continue,
-                Err(error) => return Some(error),
-            };
-            let mut exited = {
-                let entry = self.entry(target_id);
-                let entry = entry.lock().await;
-                match &entry.state {
-                    ConnectionState::Online(online)
-                        if online.spec.generation == lease.generation =>
-                    {
-                        online.master.exit_notification()
-                    }
-                    _ => continue,
-                }
-            };
-            let stable_deadline = Instant::now() + STABLE_CONNECTION_RESET;
-            let mut stable = false;
-            loop {
-                let network_wake = tokio::select! {
-                    _ = wait_for_master_exit(&mut exited) => {
-                        self.record_master_exit(target_id, lease.generation).await;
-                        let _ = self.retire_route_generation(&lease, lease.route() == SshRouteKind::Lan, true).await;
-                        break;
-                    },
-                    _ = tokio::time::sleep_until(stable_deadline), if !stable => {
-                        stable = true;
-                        self.reset_retry_state(target_id).await;
-                        continue;
-                    },
-                    _ = route_audit.tick(), if profile.is_some() => {
-                        self.record_terminal_route_stage("route_audit", target_id, lease.generation);
-                        false
-                    },
-                    event = network_events.recv() => {
-                        if matches!(event, Err(broadcast::error::RecvError::Closed)) { return None; }
-                        true
-                    },
-                };
-                let Some(profile) = profile else {
-                    continue;
-                };
-                self.refresh_network_state(target_id, network_wake).await;
-                if network_wake {
-                    self.record_terminal_route_stage(
-                        "network_reconciled",
-                        target_id,
-                        lease.generation,
-                    );
-                }
-                match lease.route() {
-                    SshRouteKind::Wan => {
-                        let upgrade = self.try_lan_upgrade(target_id, destination, profile, &lease);
-                        tokio::pin!(upgrade);
-                        let result = loop {
-                            tokio::select! {
-                                result = &mut upgrade => break result,
-                                _ = wait_for_master_exit(&mut exited) => break Err(master_unavailable()),
-                                event = network_events.recv() => {
-                                    if event.is_err() || self.refresh_network_state(target_id, true).await {
-                                        // Reconcile the newer event immediately after cancelling the stale candidate.
-                                        route_audit.reset_immediately();
-                                        break Err(master_unavailable());
-                                    }
-                                },
-                            }
-                        };
-                        if result.is_ok() {
-                            break;
-                        }
-                        if *exited.borrow() {
-                            self.record_master_exit(target_id, lease.generation).await;
-                            let _ = self.retire_route_generation(&lease, false, true).await;
-                            break;
-                        }
-                    }
-                    SshRouteKind::Lan => {
-                        if !self
-                            .inner
-                            .route_backend
-                            .lan_is_direct(profile.lan_address)
-                            .unwrap_or(false)
-                        {
-                            let _ = self.retire_route_generation(&lease, true, false).await;
-                            break;
-                        }
-                    }
-                    SshRouteKind::Opaque => {}
-                }
-            }
-        }
     }
 
     async fn refresh_network_state(&self, target_id: &str, force: bool) -> bool {
@@ -760,7 +915,7 @@ impl SshConnectionManager {
 
     fn record_terminal_route_stage(&self, stage: &'static str, target: &str, generation: u64) {
         tracing::info!(target: "polar_station_operation", component = "SSH", event = stage, target_id = target, generation);
-        record_recovery_trace(&self.inner, stage, None, Some(generation), None);
+        diagnostics::record_target(&self.inner, target, stage, None, Some(generation), None);
     }
 
     async fn record_master_exit(&self, target: &str, generation: u64) {
@@ -768,7 +923,11 @@ impl SshConnectionManager {
         let entry = entry.lock().await;
         let report = match &entry.state {
             ConnectionState::Online(online) if online.spec.generation == generation => {
-                online.master.exit_report()
+                match &online.transport {
+                    OnlineTransport::OpenSsh(open_ssh) => open_ssh.master.exit_report(),
+                    #[cfg(unix)]
+                    OnlineTransport::Managed(_) => None,
+                }
             }
             _ => None,
         };
@@ -838,7 +997,7 @@ impl SshConnectionManager {
         destination: &str,
         after: Option<SshTransportGenerationV1>,
     ) -> Result<SshTransportGenerationV1, SshConnectionError> {
-        self.wait_for_connected_after_internal(target_id, destination, None, after)
+        self.wait_for_connected_after_internal(target_id, destination, None, after, false)
             .await
     }
 
@@ -849,14 +1008,20 @@ impl SshConnectionManager {
         profile: &SshRouteProfile,
         after: Option<SshTransportGenerationV1>,
     ) -> Result<SshTransportGenerationV1, SshConnectionError> {
-        if !profile.validate() {
-            return Err(SshConnectionError::new(
-                SshConnectionErrorCode::InvalidTarget,
-                "the configured SSH route profile is invalid",
-            ));
-        }
-        self.wait_for_connected_after_internal(target_id, destination, Some(profile), after)
+        self.wait_for_connected_after_internal(target_id, destination, Some(profile), after, false)
             .await
+    }
+
+    /// Explicit user demand only. The caller owns the check deadline.
+    /// A Resource or background refresh must never advance a retry.
+    pub async fn connect_now(
+        &self,
+        target_id: &str,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<SshConnectionLease, SshConnectionError> {
+        self.wait_for_connected_after_internal(target_id, destination, profile, None, true).await?;
+        self.lease_if_connected(target_id, destination, profile).await
     }
 
     async fn wait_for_connected_after_internal(
@@ -865,38 +1030,34 @@ impl SshConnectionManager {
         destination: &str,
         profile: Option<&SshRouteProfile>,
         after: Option<SshTransportGenerationV1>,
+        manual: bool,
     ) -> Result<SshTransportGenerationV1, SshConnectionError> {
         validate_target(target_id, destination)?;
+        if profile.is_some_and(|profile| !profile.validate()) {
+            return Err(SshConnectionError::new(
+                SshConnectionErrorCode::InvalidTarget,
+                "the configured SSH route profile is invalid",
+            ));
+        }
         let mut changes = self.subscribe_status_changes();
         self.ensure_supervisor_internal(target_id, destination, profile.cloned())?;
-        if let Some(current) = self.transport_generation(target_id).await {
-            if transport_generation_is_after(&current, after.as_ref()) {
-                return Ok(current);
-            }
+        if manual {
+            self.retry_now(target_id).await;
         }
         loop {
+            // OpenSSH status subscribers may observe routes installed by a routed
+            // owner. A managed requester must see the exact pinned configuration.
+            let current = if self.pinned_host_key.is_some() {
+                self.lease_if_connected(target_id, destination, profile).await.ok()
+                    .map(|lease| lease.transport_generation())
+            } else {
+                self.transport_generation(target_id).await
+            };
+            if let Some(current) = current.filter(|current| transport_generation_is_after(current, after.as_ref())) {
+                return Ok(current);
+            }
             match changes.recv().await {
-                Ok(change) if change.target_id == target_id => {
-                    if change.status == SshConnectionStatus::Connected {
-                        if let Some(generation) = change.generation {
-                            let current = SshTransportGenerationV1 {
-                                supervisor_instance_id: self.inner.instance_id,
-                                generation,
-                            };
-                            if transport_generation_is_after(&current, after.as_ref()) {
-                                return Ok(current);
-                            }
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    if let Some(current) = self.transport_generation(target_id).await {
-                        if transport_generation_is_after(&current, after.as_ref()) {
-                            return Ok(current);
-                        }
-                    }
-                }
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(master_unavailable());
                 }
@@ -908,27 +1069,19 @@ impl SshConnectionManager {
         &self,
         target_id: &str,
     ) -> Option<SshTransportGenerationV1> {
-        let generation = self
-            .inner
+        self.inner
             .verified_leases
             .lock()
             .expect("SSH verified lease map poisoned")
-            .get(target_id)?
-            .generation;
-        Some(SshTransportGenerationV1 {
-            supervisor_instance_id: self.inner.instance_id,
-            generation,
-        })
+            .get(target_id)
+            .map(SshConnectionLease::transport_generation)
     }
 
     pub fn transport_generation_for_lease(
         &self,
         lease: &SshConnectionLease,
     ) -> SshTransportGenerationV1 {
-        SshTransportGenerationV1 {
-            supervisor_instance_id: self.inner.instance_id,
-            generation: lease.generation(),
-        }
+        lease.transport_generation()
     }
 
     pub async fn acquire(
@@ -936,7 +1089,7 @@ impl SshConnectionManager {
         target_id: &str,
         destination: &str,
     ) -> Result<SshConnectionLease, SshConnectionError> {
-        self.acquire_internal(target_id, destination, None).await
+        self.operation_lease(target_id, destination, None).await
     }
 
     pub async fn acquire_routed(
@@ -951,8 +1104,61 @@ impl SshConnectionManager {
                 "the configured SSH route profile is invalid",
             ));
         }
-        self.acquire_internal(target_id, destination, Some(profile))
+        if self.pinned_host_key.is_some() || profile.selection() == RouteSelection::PreferRank {
+            // The supervisor keeps higher-ranked attempts alive after this consumer returns.
+            #[cfg(not(unix))]
+            let extra = Duration::ZERO;
+            #[cfg(unix)]
+            let extra = if self.pinned_host_key.is_some() {
+                self.identity.as_ref().map(|k| k.source.signing_allowance()).unwrap_or_default()
+                    + profile.addresses().iter().filter_map(|route| route.jump_host_id.as_deref())
+                        .map(|id| self.jump_budget(id)).max().unwrap_or_default()
+            } else { Duration::ZERO };
+            tokio::time::timeout(
+                STARTUP_TIMEOUT + extra,
+                self.wait_for_connected_after_routed(target_id, destination, profile, None),
+            )
             .await
+            .map_err(|_| {
+                path_failure("No SSH address was ready before the connection deadline.")
+            })??;
+            return self
+                .lease_if_connected(target_id, destination, Some(profile))
+                .await;
+        }
+        self.operation_lease(target_id, destination, Some(profile)).await
+    }
+
+    // A background operation can join an initial OpenSSH handshake. Once
+    // supervised, only the target owner can dial, replace a lease or advance
+    // the retry deadline. In particular an offline feed refresh cannot dial.
+    async fn operation_lease(
+        &self,
+        target_id: &str,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<SshConnectionLease, SshConnectionError> {
+        let mut changes = self.subscribe_status_changes();
+        let environment = self.inner.environment.snapshot();
+        if environment.suspended || environment.offline {
+            return Err(master_unavailable());
+        }
+        let Some(status) = self.supervised_status(target_id) else {
+            return self.acquire_internal(target_id, destination, profile).await
+                .map(|round| round.lease);
+        };
+        if status.status == SshConnectionStatus::Connecting {
+            tokio::time::timeout(STARTUP_TIMEOUT, async {
+                while self.supervised_status(target_id)
+                    .is_some_and(|current| current.status == SshConnectionStatus::Connecting)
+                {
+                    if let Err(broadcast::error::RecvError::Closed) = changes.recv().await {
+                        break;
+                    }
+                }
+            }).await.map_err(|_| master_unavailable())?;
+        }
+        self.lease_if_connected(target_id, destination, profile).await
     }
 
     pub async fn lease_if_connected(
@@ -968,7 +1174,8 @@ impl SshConnectionManager {
                 "the configured SSH route profile is invalid",
             ));
         }
-        let expected_fingerprint = route_destination_fingerprint(destination, profile);
+        self.validate_managed_config(destination, profile)?;
+        let expected_fingerprint = self.connection_fingerprint(destination, profile);
         let mut lease = self
             .inner
             .verified_leases
@@ -977,7 +1184,7 @@ impl SshConnectionManager {
             .get(target_id)
             .cloned()
             .ok_or_else(master_unavailable)?;
-        if lease.destination_fingerprint != expected_fingerprint {
+        if lease.destination_fingerprint != expected_fingerprint || lease.master_exited() {
             return Err(master_unavailable());
         }
         lease.operation_id = self.inner.next_operation_id.fetch_add(1, Ordering::Relaxed);
@@ -989,27 +1196,44 @@ impl SshConnectionManager {
         target_id: &str,
         destination: &str,
         profile: Option<&SshRouteProfile>,
-    ) -> Result<SshConnectionLease, SshConnectionError> {
+    ) -> Result<ConnectedRound, SshConnectionError> {
         validate_target(target_id, destination)?;
-        self.refresh_network_state(target_id, false).await;
-        self.record_initial_status(target_id);
-        let target_dir = self.prepare_target_directory(target_id)?;
-        let fingerprint = route_destination_fingerprint(destination, profile);
+        self.validate_managed_config(destination, profile)?;
+        if self.inner.stopping.load(Ordering::Acquire) {
+            return Err(master_unavailable());
+        }
         let entry = self.entry(target_id);
+        self.refresh_network_state(target_id, false).await;
+        let fingerprint = self.connection_fingerprint(destination, profile);
         // Serialize candidate ownership, never the published state or healthy lease reads.
         let gate = entry.lock().await.candidate_gate.clone();
         let wait = tracing::info_span!(target: "polar_station_operation", "ssh_candidate_gate_wait", component="SSH", target_id);
         let _candidate = tracing::Instrument::instrument(gate.lock(), wait).await;
-        let (generation, network_revision, previous_attempt, lan_allowed) = {
+        let (generation, network_revision, previous_attempt, lan_allowed, target_dir) = {
             let mut entry = entry.lock().await;
+            if entry.retired || self.inner.stopping.load(Ordering::Acquire) {
+                return Err(master_unavailable());
+            }
+            self.record_initial_status(target_id);
+            let instance_id = entry.instance_id;
             if let ConnectionState::Online(online) = &mut entry.state {
-                if online.spec.destination_fingerprint == fingerprint
-                    && online.master.is_alive().unwrap_or(false)
-                    && verify_control_socket(&online.spec.control_socket).is_ok()
+                if online.spec.destination_fingerprint != fingerprint
+                    && (self.pinned_host_key.is_some() || !matches!(online.transport, OnlineTransport::OpenSsh(_)))
                 {
-                    return Ok(self.lease(online));
+                    return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                        "Retire the previous SSH connection before changing its verified configuration."));
                 }
-                cleanup_control_socket(&online.spec.control_socket);
+                if online.spec.destination_fingerprint == fingerprint
+                    && online.transport.verify().is_ok()
+                {
+                    return Ok(ConnectedRound {
+                        lease: self.lease(online, instance_id),
+                        rank: online.rank,
+                        lan_address: lan_endpoint(online),
+                        network_revision: entry.network_revision,
+                        pending: None,
+                    });
+                }
                 entry.state = online.failed_state();
                 self.record_status(target_id, SshConnectionStatus::Recovering);
             }
@@ -1032,6 +1256,7 @@ impl SshConnectionManager {
                 entry
                     .lan_upgrade_suppressed_until
                     .is_none_or(|deadline| deadline <= Instant::now()),
+                self.connection_target_directory(target_id)?,
             );
             entry.state = ConnectionState::Recovering {
                 attempt: previous_attempt,
@@ -1040,28 +1265,47 @@ impl SshConnectionManager {
             state
         };
         let span = tracing::info_span!(target: "polar_station_operation", "ssh_connect", component = "SSH", target_id, generation, network_revision, outcome = "cancelled");
-        let candidate = tracing::Instrument::instrument(
-            self.start_best_route(
-                target_id,
-                destination,
-                generation,
-                &target_dir,
-                profile,
+        let mut race = self.master_race(
+            target_id,
+            destination,
+            profile,
+            generation,
+            target_dir.clone(),
+            RouteScope {
                 lan_allowed,
-            ),
-            span.clone(),
-        )
-        .await;
-        let candidate = prepare_candidate_receipt(candidate, &target_dir).await;
-        let mut entry = entry.lock().await;
-        if entry.network_revision != network_revision {
-            span.record("outcome", "stale");
-            return Err(master_unavailable());
-        }
-        let (mut online, receipt) = match candidate {
+                limit: usize::MAX,
+            },
+        );
+        let (mut entry, candidate) = loop {
+            let ready = tracing::Instrument::instrument(first_ready(&mut race), span.clone()).await;
+            let mut candidate = match ready {
+                Ok((rank, online)) => prepare_candidate_receipt(Ok(online), &target_dir)
+                    .await
+                    .map(|(online, receipt)| (rank, online, receipt)),
+                Err(error) => Err(error),
+            };
+            let guard = entry.lock().await;
+            if guard.retired || guard.network_revision != network_revision
+                || self.inner.stopping.load(Ordering::Acquire)
+            {
+                span.record("outcome", "stale");
+                return Err(master_unavailable());
+            }
+            if let Ok((_, online, _)) = &mut candidate {
+                if online.transport.verify().is_err() {
+                    if race.is_empty() {
+                        break (guard, Err(master_unavailable()));
+                    }
+                    continue;
+                }
+            }
+            break (guard, candidate);
+        };
+        let (rank, mut online, receipt) = match candidate {
             Ok(candidate) => candidate,
             Err(error) => {
-                let attempt = previous_attempt.saturating_add(1).min(RETRY_DELAYS.len());
+                entry.path_errors.clone_from(&error.path_errors);
+                let attempt = previous_attempt.saturating_add(1).min(MAX_RETRY_STEP);
                 entry.state = ConnectionState::Recovering {
                     attempt,
                     next_retry: Instant::now() + retry_delay(attempt),
@@ -1071,12 +1315,7 @@ impl SshConnectionManager {
                 return Err(error);
             }
         };
-        if !online.master.is_alive().unwrap_or(false) {
-            span.record("outcome", "failed");
-            return Err(master_unavailable());
-        }
-        if let Err(error) = receipt.publish() {
-            cleanup_control_socket(&online.spec.control_socket);
+        if let Err(error) = receipt.map_or(Ok(()), PreparedReceipt::publish) {
             entry.state = ConnectionState::Recovering {
                 attempt: previous_attempt.saturating_add(1),
                 next_retry: Instant::now() + retry_delay(previous_attempt.saturating_add(1)),
@@ -1084,61 +1323,81 @@ impl SshConnectionManager {
             span.record("outcome", "failed");
             return Err(error);
         }
-        let lease = self.lease(&online);
+        let lease = self.lease(&online, entry.instance_id);
         online.retry_attempt = previous_attempt;
         online.connected_at = Instant::now();
         entry.next_generation = generation;
+        entry.path_errors.clear();
+        let lan_address = lan_endpoint(&online);
+        online.rank = rank;
         entry.state = ConnectionState::Online(Box::new(online));
+        race.accept(&rank);
         self.record_connected_lease(&lease, false);
         span.record("outcome", "ok");
-        Ok(lease)
+        Ok(ConnectedRound {
+            lease,
+            rank,
+            lan_address,
+            network_revision,
+            pending: (!race.is_empty()).then_some(race),
+        })
     }
 
     
-
-    async fn recover_until_connected_internal(
-        &self,
-        target_id: &str,
-        destination: &str,
-        profile: Option<&SshRouteProfile>,
-    ) -> Result<SshConnectionLease, SshConnectionError> {
-        let mut network_events = self.inner.network_events.subscribe();
-        loop {
-            let attempt = self.acquire_internal(target_id, destination, profile);
-            tokio::pin!(attempt);
-            let result = loop {
-                tokio::select! {
-                    result = &mut attempt => break Some(result),
-                    event = network_events.recv() => {
-                        if event.is_err() || self.refresh_network_state(target_id, true).await { break None; }
-                    },
-                }
-            };
-            match result {
-                Some(Ok(lease)) => return Ok(lease),
-                Some(Err(error)) if !error.code().retryable() => return Err(error),
-                None => continue,
-                Some(Err(_)) => {}
-            }
-            let deadline = self
-                .retry_deadline(target_id)
-                .await
-                .unwrap_or_else(Instant::now);
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(deadline) => break,
-                    event = network_events.recv() => {
-                        if event.is_err() || self.refresh_network_state(target_id, true).await { break; }
-                    },
-                }
-            }
-        }
-    }
 
     pub fn subscribe_status_changes(
         &self,
     ) -> broadcast::Receiver<SshConnectionStatusChange> {
         self.inner.status_events.subscribe()
+    }
+
+    pub async fn address_status(&self, id: &str, generation: Option<u64>) -> (Option<usize>, Vec<String>) {
+        let entry = self
+            .inner
+            .entries
+            .lock()
+            .expect("SSH entry map poisoned")
+            .get(id)
+            .cloned();
+        let Some(entry) = entry else {
+            return (None, Vec::new());
+        };
+        let entry = entry.lock().await;
+        let rank = match &entry.state {
+            ConnectionState::Online(online)
+                if Some(online.spec.generation) == generation && online.spec.route_profile.is_some() =>
+            {
+                Some(online.rank)
+            }
+            _ => None,
+        };
+        (rank, entry.path_errors.clone())
+    }
+
+    /// Socket address used by this generation, when routed explicitly by Station.
+    pub fn observed_endpoint(&self, id: &str, generation: u64) -> Option<String> {
+        self.observed_connection(id, generation)?.0
+    }
+
+    /// Address and algorithms come from the same current, authenticated lease.
+    pub fn observed_connection(&self, id: &str, generation: u64) -> Option<(Option<String>, NegotiatedSshAlgorithms)> {
+        let leases = self.inner.verified_leases.lock().expect("SSH verified lease map poisoned");
+        let lease = leases.get(id)?;
+        (lease.generation == generation && !lease.master_exited()).then(|| {
+            (lease.network_endpoint.clone(), lease.negotiated_algorithms.borrow().clone())
+        })
+    }
+
+    /// Security summary scoped to the verified connection used by the operation.
+    #[cfg(unix)]
+    pub async fn key_exchange_summary(&self, lease: &SshConnectionLease) -> Result<String, SshConnectionError> {
+        self.validate(lease).await?;
+        Ok(process::key_exchange_summary(lease.negotiated_algorithms.borrow().key_exchange.as_deref()))
+    }
+
+    pub fn supervised_status(&self, target_id:&str)->Option<SshConnectionStatusChange>{
+        if !self.inner.supervisors.lock().expect("SSH supervisor map").contains_key(target_id){return None;}
+        self.current_status_change(target_id)
     }
 
     pub fn current_status_change(
@@ -1154,6 +1413,7 @@ impl SshConnectionManager {
         Some(SshConnectionStatusChange {
             target_id: target_id.to_owned(),
             status: observation.status,
+            waiting_for:observation.waiting_for,
             generation: observation.generation,
             route: observation.route,
             preserves_consumer_identity: true,
@@ -1192,6 +1452,19 @@ impl SshConnectionManager {
         &self,
         lease: &SshConnectionLease,
     ) -> Result<(), SshConnectionError> {
+        self.verified_transport(lease).await.map(|_| ())
+    }
+
+    async fn verified_transport(
+        &self,
+        lease: &SshConnectionLease,
+    ) -> Result<VerifiedTransport, SshConnectionError> {
+        if lease.manager_instance_id != self.inner.instance_id {
+            return Err(SshConnectionError::new(
+                SshConnectionErrorCode::GenerationStale,
+                "The SSH lease belongs to another connection manager.",
+            ));
+        }
         let entry = {
             self.inner
                 .entries
@@ -1201,7 +1474,6 @@ impl SshConnectionManager {
                 .cloned()
         }
         .ok_or_else(|| {
-            self.record_status(&lease.target_id, SshConnectionStatus::Offline);
             SshConnectionError::new(
                 SshConnectionErrorCode::GenerationStale,
                 "the SSH master lease is no longer registered",
@@ -1211,28 +1483,19 @@ impl SshConnectionManager {
         let previous = std::mem::replace(&mut entry.state, ConnectionState::Dormant);
         let ConnectionState::Online(mut online) = previous else {
             entry.state = previous;
-            self.record_status(&lease.target_id, SshConnectionStatus::Recovering);
             return Err(SshConnectionError::new(
                 SshConnectionErrorCode::GenerationStale,
                 "the SSH master lease generation is stale",
             ));
         };
-        let identity_matches = online.spec.target_id == lease.target_id
-            && online.spec.generation == lease.generation
-            && online.master.pid() == lease.master_pid
-            && online.spec.destination_fingerprint == lease.destination_fingerprint
-            && online.spec.control_socket == lease.control_socket;
-        if !identity_matches {
-            let current_lease = self.lease(&online);
+        if !self.owns_lease(&online, lease) {
             entry.state = ConnectionState::Online(online);
-            self.record_connected_lease(&current_lease, true);
             return Err(SshConnectionError::new(
                 SshConnectionErrorCode::GenerationStale,
                 "the requested SSH master lease is stale; the current generation remains healthy",
             ));
         }
-        if self.verify_online(&mut online).is_err() {
-            cleanup_control_socket(&online.spec.control_socket);
+        if online.transport.verify().is_err() {
             entry.state = online.failed_state();
             self.record_status(&lease.target_id, SshConnectionStatus::Recovering);
             return Err(SshConnectionError::new(
@@ -1240,10 +1503,113 @@ impl SshConnectionManager {
                 "the shared SSH master is unavailable; retry the operation",
             ));
         }
-        let current_lease = self.lease(&online);
+        let current_lease = self.lease(&online, entry.instance_id);
+        let transport = online.verified_transport();
         entry.state = ConnectionState::Online(online);
         self.record_connected_lease(&current_lease, false);
-        Ok(())
+        Ok(transport)
+    }
+
+    /// Run one host-generated command on the currently published connection.
+    #[cfg(unix)]
+    pub async fn exec(
+        &self,
+        lease: &SshConnectionLease,
+        command: &str,
+        timeout: Duration,
+        output_limit: usize,
+    ) -> io::Result<crate::SshCommandOutput> {
+        self.exec_with_input(lease, command, &[], timeout, output_limit).await
+    }
+
+    /// Write binary stdin, then drain stdout and stderr until the remote exit.
+    #[cfg(unix)]
+    pub async fn exec_with_input(
+        &self,
+        lease: &SshConnectionLease,
+        command: &str,
+        input: &[u8],
+        timeout: Duration,
+        output_limit: usize,
+    ) -> io::Result<crate::SshCommandOutput> {
+        tokio::time::timeout(timeout, async {
+            match self.verified_transport(lease).await.map_err(io::Error::other)? {
+                VerifiedTransport::OpenSsh(endpoint) => {
+                    crate::exec::on_master(endpoint, command.to_owned(), output_limit, input).await
+                }
+                VerifiedTransport::Managed(connection) => connection.exec(command, output_limit, input).await,
+            }
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSH command timed out"))?
+    }
+
+    /// Open an interactive terminal on the currently published lease.
+    #[cfg(unix)]
+    pub async fn open_terminal(
+        &self,
+        lease: &SshConnectionLease,
+        command: &str,
+        term: &str,
+        size: crate::SshTerminalSize,
+    ) -> io::Result<crate::SshTerminal> {
+        match self.verified_transport(lease).await.map_err(io::Error::other)? {
+            VerifiedTransport::Managed(connection) => connection.open_terminal(command, term, size).await,
+            VerifiedTransport::OpenSsh(endpoint) => crate::pty::open_on_master(endpoint, command, term, size).await,
+        }
+    }
+
+    /// Render the command used by a local mount provider to request SFTP only.
+    #[cfg(unix)]
+    pub async fn prepare_mount_command(&self, lease: &SshConnectionLease, helper: &Path) -> io::Result<String> {
+        let bridge = self.prepare_sftp_bridge(lease).await?;
+        Ok(crate::sftp_mount::helper_command(helper, lease.target_id(), lease.generation(), bridge.as_deref()))
+    }
+
+    #[cfg(unix)]
+    async fn prepare_sftp_bridge(&self, lease: &SshConnectionLease) -> io::Result<Option<String>> {
+        match self.verified_transport(lease).await.map_err(io::Error::other)? {
+            VerifiedTransport::Managed(connection) => {
+                let directory = self.prepare_target_directory(lease.target_id()).map_err(io::Error::other)?;
+                connection.prepare_sftp_bridge(&directory, lease.generation()).await.map(Some)
+            }
+            VerifiedTransport::OpenSsh(_) => Ok(None),
+        }
+    }
+
+    /// Open a file channel on the currently published lease.
+    #[cfg(unix)]
+    pub async fn open_sftp(
+        &self,
+        lease: &SshConnectionLease,
+    ) -> io::Result<crate::sftp::SftpFiles> {
+        match self.verified_transport(lease).await.map_err(io::Error::other)? {
+            VerifiedTransport::OpenSsh(endpoint) => crate::sftp::open_on_master(&endpoint).await,
+            VerifiedTransport::Managed(connection) => connection.open_sftp().await,
+        }
+    }
+
+    #[cfg(unix)]
+    pub async fn open_sftp_directory(
+        &self,
+        lease: &SshConnectionLease,
+        path: &str,
+    ) -> io::Result<crate::sftp::RemoteDirectory> {
+        match self.verified_transport(lease).await.map_err(io::Error::other)? {
+            VerifiedTransport::OpenSsh(endpoint) => crate::sftp::open_directory_on_master(&endpoint, path).await,
+            VerifiedTransport::Managed(connection) => connection.open_directory(path).await,
+        }
+    }
+
+    pub async fn execution_identity(
+        &self,
+        lease: &SshConnectionLease,
+    ) -> io::Result<crate::execution_identity::ExecutionIdentity> {
+        match self.verified_transport(lease).await.map_err(io::Error::other)? {
+            VerifiedTransport::OpenSsh(endpoint) => tokio::time::timeout(CHECK_TIMEOUT, process::channel_identity(endpoint)).await?,
+            #[cfg(unix)]
+            VerifiedTransport::Managed(connection) => connection.execution_identity().await,
+        }
     }
 
     pub fn aggregate_status<'a>(
@@ -1277,12 +1643,13 @@ impl SshConnectionManager {
             supervisor.task.abort();
             let _ = supervisor.task.await;
         }
-        let entry = self
-            .inner
-            .entries
-            .lock()
-            .expect("SSH manager entry map poisoned")
-            .remove(target_id);
+        let entry = self.entry(target_id);
+        let mut entry = entry.lock().await;
+        if entry.retired {
+            return;
+        }
+        entry.retired = true;
+        entry.state = ConnectionState::Dormant;
         self.inner
             .observed_statuses
             .lock()
@@ -1298,37 +1665,41 @@ impl SshConnectionManager {
             .lock()
             .expect("SSH startup failure map poisoned")
             .remove(target_id);
-        if let Some(entry) = entry {
-            let mut entry = entry.lock().await;
-            if let ConnectionState::Online(online) =
-                std::mem::replace(&mut entry.state, ConnectionState::Dormant)
-            {
-                cleanup_control_socket(&online.spec.control_socket);
-            }
-        }
         let target_dir = target_runtime_directory(&self.inner.runtime_root, target_id);
         cleanup_receipt(&target_dir.join(RECEIPT_NAME));
         let _ = fs::remove_dir(target_dir);
+        self.inner.entries.lock().expect("SSH manager entry map poisoned").remove(target_id);
     }
 
     /// Stop demand before dropping the async runtime; no user Session is killed.
     pub async fn shutdown(&self) {
         self.inner.stopping.store(true, Ordering::Release);
-        let targets: Vec<_> = self
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.inner.password_keys.revoke_all();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        self.inner.piv.shutdown().await;
+        let mut targets: HashSet<_> = self
+            .inner
+            .supervisors
+            .lock()
+            .expect("SSH supervisor map poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        targets.extend(self
             .inner
             .entries
             .lock()
             .expect("SSH entry map")
             .keys()
-            .cloned()
-            .collect();
+            .cloned());
         for target in targets {
             self.retire(&target).await;
         }
     }
 
     fn record_status(&self, target_id: &str, status: SshConnectionStatus) {
-        self.record_status_with_generation_and_route(target_id, status, None, None, false);
+        self.record_status_with_generation_and_route(target_id, status, None, None, false,None);
     }
 
     fn record_connected_lease(
@@ -1346,7 +1717,7 @@ impl SshConnectionManager {
             SshConnectionStatus::Connected,
             Some(lease.generation),
             Some(lease.route),
-            preserves_consumer_identity,
+            preserves_consumer_identity, None,
         );
     }
 
@@ -1357,6 +1728,7 @@ impl SshConnectionManager {
         generation: Option<u64>,
         route: Option<SshRouteKind>,
         preserves_consumer_identity: bool,
+        waiting_for:Option<Wait>,
     ) {
         if status != SshConnectionStatus::Connected {
             self.inner
@@ -1366,6 +1738,7 @@ impl SshConnectionManager {
                 .remove(target_id);
         }
         let observation = SshConnectionObservation {
+            waiting_for,
             status,
             generation,
             route,
@@ -1378,9 +1751,9 @@ impl SshConnectionManager {
             .insert(target_id.to_owned(), observation)
             != Some(observation);
         if changed {
-            record_recovery_trace(
-                &self.inner,
-                "generation_state_published",
+            diagnostics::record_target(
+                &self.inner,target_id,
+                match waiting_for {Some(Wait::Access)=>"waiting_for_access",Some(Wait::Network)=>"waiting_for_network",Some(Wait::Attention)=>"attention_required",Some(Wait::Suspended)=>"suspended",None=>"generation_state_published"},
                 Some(status),
                 generation,
                 route,
@@ -1390,7 +1763,7 @@ impl SshConnectionManager {
                 status,
                 generation,
                 route,
-                preserves_consumer_identity,
+                preserves_consumer_identity, waiting_for,
             });
         }
     }
@@ -1408,6 +1781,7 @@ impl SshConnectionManager {
                 statuses.insert(
                     target_id.to_owned(),
                     SshConnectionObservation {
+                        waiting_for:None,
                         status: SshConnectionStatus::Connecting,
                         generation: None,
                         route: None,
@@ -1422,7 +1796,7 @@ impl SshConnectionManager {
                 status: SshConnectionStatus::Connecting,
                 generation: None,
                 route: None,
-                preserves_consumer_identity: false,
+                preserves_consumer_identity: false,waiting_for:None,
             });
         }
     }
@@ -1450,6 +1824,10 @@ impl SshConnectionManager {
             .entry(target_id.to_string())
             .or_insert_with(|| {
                 Arc::new(Mutex::new(TargetEntry {
+                    retry: watch::channel(()).0,
+                    instance_id: NEXT_TRANSPORT_OWNER_ID.fetch_add(1, Ordering::Relaxed),
+                    retired: false,
+                    path_errors:Vec::new(),
                     next_generation: 0,
                     state: ConnectionState::Dormant,
                     lan_upgrade_suppressed_until: None,
@@ -1461,76 +1839,197 @@ impl SshConnectionManager {
             .clone()
     }
 
-    async fn start_best_route(
+    /// Probe the draft through normal route selection without creating a master or registry entry.
+    pub async fn check_setup_route(
+        &self,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<Option<String>, SshConnectionError> {
+        self.check_setup_identity(destination, profile).await.map(|(address, _)| address)
+    }
+
+    pub async fn check_setup_identity(
+        &self,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<(Option<String>, Option<String>), SshConnectionError> {
+        self.check_setup_host(destination, profile).await.map(|(host, key)| (host.address, key))
+    }
+
+    pub async fn check_setup_host(
+        &self,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<(crate::SshHostIdentity, Option<String>), SshConnectionError> {
+        self.validate_managed_config(destination, profile)?;
+        #[cfg(unix)]
+        if let Some(pin) = &self.pinned_host_key {
+            let (user, _) = destination.split_once('@').ok_or_else(Self::invalid_managed_host)?;
+            let profile = profile.ok_or_else(Self::invalid_managed_host)?;
+            let (route, connection) = self.connect_verified(user, profile, pin, None).await?;
+            let address = match route {
+                SshRoute::Jump { host, port, jump_host_id } => Some(format!("{host}:{port} via {jump_host_id}")),
+                direct => direct.proxy_endpoint().map(|(ip, port)| format!("{ip}:{port}")),
+            };
+            let account = tokio::time::timeout(Duration::from_secs(3), connection.execution_identity())
+                .await.ok().and_then(Result::ok);
+            let _ = connection.disconnect().await;
+            return Ok((crate::SshHostIdentity { address, server_fingerprint: Some(pin.to_string()), server_algorithm: None, account },
+                self.identity.as_ref().map(|key| key.fingerprint.clone())));
+        }
+        let (route, fingerprint, mut host) = self.verified_setup_route(destination, profile).await?;
+        if let Some((ip, port)) = route.proxy_endpoint() {
+            host.address = Some(format!("{ip}:{port}"));
+        }
+        Ok((host, fingerprint))
+    }
+
+    async fn verified_setup_route(
+        &self,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+    ) -> Result<(SshRoute, Option<String>, crate::SshHostIdentity), SshConnectionError> {
+        if profile.is_some_and(SshRouteProfile::uses_jump_hosts) {
+            return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                "A jump route requires Station host-key verification."));
+        }
+        first_ready(
+            &mut self.route_race(profile, true, usize::MAX, |route| async move {
+                let mut options = Vec::new();
+                add_route_options(&mut options, &route, false);
+                let _signing = self.signing_slot(&route).await?;
+                let identity = self.identity_options(destination, &options).await
+                    .map_err(|_| SshConnectionError::setup_error(crate::SetupProbeFailure::AgentUnavailable))?;
+                if let Some(identity) = &identity { options.extend_from_slice(&identity.args); }
+                let timeout = if identity.is_some() { 40 } else if route.kind() == SshRouteKind::Lan {
+                    3
+                } else {
+                    10
+                };
+                match crate::setup::probe(destination, options, self.identity.as_ref().map(|key| key.fingerprint.as_str()), Duration::from_secs(timeout)).await
+                {
+                    Ok(Ok((fingerprint, host))) => Ok((route, fingerprint, host)),
+                    Ok(Err(reason)) => Err(SshConnectionError::setup_error(reason)),
+                    Err(error) if error.kind() == io::ErrorKind::TimedOut => Err(SshConnectionError::setup_error(crate::SetupProbeFailure::Timeout)),
+                    Err(_) => Err(path_failure("Could not start the SSH check.")),
+                }
+            }),
+        )
+        .await
+        .map(|(_, value)| value)
+    }
+
+    pub async fn install_replacement_key(
         &self,
         target_id: &str,
         destination: &str,
-        generation: u64,
-        target_dir: &Path,
         profile: Option<&SshRouteProfile>,
-        lan_candidate_allowed: bool,
-    ) -> Result<OnlineConnection, SshConnectionError> {
-        let Some(profile) = profile else {
-            return self
-                .start_route(
-                    target_id,
-                    destination,
-                    generation,
-                    target_dir,
-                    None,
-                    SshRoute::Opaque,
-                )
-                .await;
-        };
-        let lan_is_direct = self
-            .inner
-            .route_backend
-            .lan_is_direct(profile.lan_address)
-            .unwrap_or(false);
-        let resolution = self.resolve_wan_cached(profile);
-        tokio::pin!(resolution);
-        let resolved = if lan_candidate_allowed && lan_is_direct {
-            let candidate = self.start_route(
-                target_id,
-                destination,
-                generation,
-                target_dir,
-                Some(profile),
-                lan_route(profile),
-            );
-            tokio::pin!(candidate);
-            // DNS can overlap LAN, but WAN authentication never races a viable LAN candidate.
-            // Both futures belong to this attempt and are dropped on cancellation/success.
-            tokio::select! {
-                biased;
-                online = &mut candidate => match online {
-                    Ok(online) => return Ok(online),
-                    Err(_) => resolution.await?,
-                },
-                resolved = &mut resolution => {
-                    if let Ok(online) = candidate.await { return Ok(online); }
-                    resolved?
-                },
-            }
-        } else {
-            resolution.await?
-        };
-        for address in resolved {
-            if let Ok(online) = self
-                .start_route(
-                    target_id,
-                    destination,
-                    generation,
-                    target_dir,
-                    Some(profile),
-                    wan_route(profile, address),
-                )
-                .await
-            {
-                return Ok(online);
-            }
+        replacement: &crate::DeviceKey,
+    ) -> Result<(), SshConnectionError> {
+        let key = self.available_keys(destination, replacement.source).await
+            .map_err(|_| path_failure("The new key source is unavailable."))?
+            .into_iter().find(|key| key.identity.same_key(replacement))
+            .ok_or_else(|| path_failure("The new public key is unavailable on this device."))?;
+        self.change_key_authorization(target_id, destination, profile, crate::setup::install_public_key_command(&key)).await
+    }
+
+    pub async fn remove_replaced_key(
+        &self,
+        target_id: &str,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+        previous: &crate::DeviceKey,
+    ) -> Result<(), SshConnectionError> {
+        let replacement = self.identity.as_ref().filter(|key| key.fingerprint != previous.fingerprint)
+            .filter(|key| key.validate() && previous.validate())
+            .ok_or_else(|| path_failure("A different verified replacement key is required."))?;
+        self.change_key_authorization(target_id, destination, profile, crate::setup::remove_public_key_command(previous, replacement)).await
+    }
+
+    async fn change_key_authorization(
+        &self,
+        target_id: &str,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+        command: String,
+    ) -> Result<(), SshConnectionError> {
+        // Race only read-only handshakes. Send the change to the winning route once.
+        #[cfg(unix)]
+        if let Some(pin) = &self.pinned_host_key {
+            self.validate_managed_config(destination, profile)?;
+            let (user, _) = destination.split_once('@').ok_or_else(Self::invalid_managed_host)?;
+            let profile = profile.ok_or_else(Self::invalid_managed_host)?;
+            let (_, connection) = self.connect_verified(user, profile, pin, Some(target_id)).await?;
+            let command = crate::setup::authorization_receipt_command(&command);
+            let output = tokio::time::timeout(Duration::from_secs(40), connection.exec(&command, 16 * 1024, &[])).await;
+            let _ = connection.disconnect().await;
+            return match output {
+                Ok(Ok(result)) if result.exit == crate::SshCommandExit::Code(0)
+                    && result.stdout == crate::setup::AUTHORIZATION_RECEIPT => Ok(()),
+                Ok(Ok(_)) => Err(path_failure("The remote account did not confirm the change. Check its authorized_keys or ask its administrator.")),
+                _ => Err(path_failure("The remote outcome is unknown. Recheck before retrying.")),
+            };
         }
-        Err(master_unavailable())
+        let (route, _, _) = self.verified_setup_route(destination, profile).await?;
+        let mut options = Vec::new();
+        add_route_options(&mut options, &route, false);
+        let _signing = self.signing_slot(&route).await?;
+        let identity = self.identity_options(destination, &options).await
+            .map_err(|_| SshConnectionError::setup_error(crate::SetupProbeFailure::AgentUnavailable))?
+            .ok_or_else(|| path_failure("Select the key used to authorize this change."))?;
+        options.extend_from_slice(&identity.args);
+        match crate::setup::change_authorization(destination, options, command).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(path_failure("The remote account did not confirm the change. Check its authorized_keys or ask its administrator.")),
+            Err(_) => Err(path_failure("The remote outcome is unknown. Recheck before retrying.")),
+        }
+    }
+
+    pub async fn setup_login_route(
+        &self,
+        destination: &str,
+        profile: Option<&SshRouteProfile>,
+        trust_only: bool,
+    ) -> Result<String, SshConnectionError> {
+        if profile.is_some_and(SshRouteProfile::uses_jump_hosts) {
+            return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                "Use Station host-key verification to prepare a jump route."));
+        }
+        let key = match self.identity.as_ref().filter(|_| !trust_only) {
+            Some(key) => Some(self.available_keys(destination, key.source).await
+                .map_err(|_|path_failure("The selected SSH agent is unavailable."))?
+                .into_iter().find(|entry| entry.identity.same_key(key))
+                .ok_or_else(||path_failure("The selected public key is unavailable on this device."))?),
+            None => None,
+        };
+        let result = first_ready(
+            &mut self.route_race(profile, true, usize::MAX, |route| {
+                let key = key.as_ref();
+                async move {
+                    let mut options = Vec::new();
+                    #[cfg(unix)]
+                    if let Some(pin) = profile.and_then(SshRouteProfile::managed_host_key) {
+                        // The setup PTY runs OpenSSH, which has no access to Station's pin.
+                        // Export only the matching public key to this invocation.
+                        if trust_only || key.is_none() { return Err(Self::invalid_managed_host()); }
+                        let (_, server) = self.read_server_key(route.clone()).await?;
+                        options = crate::setup::pinned_enrollment_options(&server, pin)
+                            .ok_or_else(|| SshConnectionError::setup_error(crate::SetupProbeFailure::ChangedHostKey))?;
+                    }
+                    add_route_options(&mut options, &route, key.is_none());
+                    if trust_only {
+                        return crate::setup::trust_command(destination, options).map_err(|_| master_unavailable());
+                    }
+                    match key {
+                        Some(key) => crate::setup::enrollment_command(destination,options,key),
+                        None => crate::setup::login_command(destination,options),
+                    }.map_err(|_| master_unavailable())
+                }
+            }),
+        )
+        .await
+        .map(|(_, value)| value);
+        result
     }
 
     async fn start_route(
@@ -1548,12 +2047,34 @@ impl SshConnectionManager {
                 "the SSH route does not match its configured profile",
             ));
         }
+        if let SshRoute::Jump { jump_host_id, .. } = &route {
+            if self.pinned_host_key.is_none() || jump_host_id == target_id {
+                return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                    "A jump route requires a distinct Station-managed jump host."));
+            }
+        }
+        #[cfg(unix)]
+        if let Some(fingerprint) = &self.pinned_host_key {
+            let (user, _) = destination.split_once('@').ok_or_else(Self::invalid_managed_host)?;
+            let connection = self.connect_pinned_route(user, fingerprint, route.clone(), Some(target_id)).await?;
+            return Ok(OnlineConnection {
+                connection_id: self.inner.next_operation_id.fetch_add(1, Ordering::Relaxed),
+                rank: 0,
+                spec: ConnectionSpec {
+                    target_id: target_id.to_owned(),
+                    destination: destination.to_owned(),
+                    destination_fingerprint: self.connection_fingerprint(destination, route_profile),
+                    generation,
+                    route_profile: route_profile.cloned(),
+                    route,
+                },
+                transport: OnlineTransport::Managed(Arc::new(connection)),
+                retry_attempt: 0,
+                connected_at: Instant::now(),
+            });
+        }
         let attempt_id = self.inner.next_operation_id.fetch_add(1, Ordering::Relaxed);
-        let control_socket = target_dir.join(control_socket_name(
-            generation,
-            route.socket_tag(),
-            Some(attempt_id),
-        ));
+        let control_socket = master_socket_path(target_dir, generation, route.socket_tag(), attempt_id);
         let control_socket_string = control_socket.to_string_lossy();
         if !crate::is_canonical_ssh_control_socket(&control_socket_string)
             || control_socket_string.len() + OPENSSH_TEMP_SUFFIX_BUDGET
@@ -1565,17 +2086,24 @@ impl SshConnectionManager {
             ));
         }
         prepare_control_socket(&control_socket)?;
-        let timeout = if route.kind() == SshRouteKind::Lan {
+        let _signing = self.signing_slot(&route).await?;
+        let mut route_options = Vec::new();
+        add_route_options(&mut route_options, &route, false);
+        self.require_key_release()?;
+        let identity = self.identity_options(destination,&route_options).await?;
+        let timeout = if identity.is_some() { STARTUP_TIMEOUT } else if route.kind() == SshRouteKind::Lan {
             LAN_CANDIDATE_TIMEOUT
         } else {
             STARTUP_TIMEOUT
         };
-        tokio::time::timeout(
+        let result = tokio::time::timeout(
             timeout,
             self.start_and_verify(MasterSpec {
+                identity: self.identity.clone(),
+                identity_args: identity.as_ref().map(|v| v.args.clone()).unwrap_or_default(),
                 target_id: target_id.to_owned(),
                 destination: destination.to_owned(),
-                destination_fingerprint: route_destination_fingerprint(destination, route_profile),
+                destination_fingerprint: access_fingerprint(destination, route_profile, self.identity.as_ref()),
                 generation,
                 control_socket,
                 route_profile: route_profile.cloned(),
@@ -1583,7 +2111,13 @@ impl SshConnectionManager {
             }),
         )
         .await
-        .map_err(|_| master_unavailable())?
+        .map_err(|_| path_failure("SSH authentication or control socket timed out."))?;
+        if result.as_ref().is_err_and(|e| e.message == process::SIGNING_DECLINED) {
+            if let Some(key) = &self.identity {
+                self.inner.released_keys.lock().expect("SSH key admission").remove(key);
+            }
+        }
+        result
     }
 
     #[tracing::instrument(
@@ -1594,14 +2128,16 @@ impl SshConnectionManager {
     )]
     async fn resolve_wan_cached(
         &self,
-        profile: &SshRouteProfile,
+        host: &str,
+        providers: &[String],
     ) -> Result<Vec<Ipv4Addr>, SshConnectionError> {
+        let key = (host.to_ascii_lowercase(), providers.to_vec());
         if let Some(cached) = self
             .inner
             .wan_cache
             .lock()
             .expect("WAN route cache poisoned")
-            .get(&profile.wan_host)
+            .get(&key)
             .filter(|cached| cached.expires_at > StdInstant::now())
             .cloned()
         {
@@ -1613,22 +2149,22 @@ impl SshConnectionManager {
         let resolved = self
             .inner
             .route_backend
-            .resolve_wan(profile)
+            .resolve_wan(host, &providers.iter().map(|name| match name.as_str() { "google" => Ok(DohProvider::Google), "cloudflare" => Ok(DohProvider::Cloudflare), _ => Err(master_unavailable()) }).collect::<Result<Vec<_>,_>>()?)
             .await
             .map_err(|_| {
                 tracing::Span::current().record("outcome", "failed");
-                master_unavailable()
+                path_failure("Could not resolve this host using its DNS providers.")
             })?;
         if resolved.addresses.is_empty() {
             tracing::Span::current().record("outcome", "failed");
-            return Err(master_unavailable());
+            return Err(path_failure("DNS returned no usable address."));
         }
         self.inner
             .wan_cache
             .lock()
             .expect("WAN route cache poisoned")
             .insert(
-                profile.wan_host.clone(),
+                key,
                 CachedWanRoute {
                     addresses: resolved.addresses.clone(),
                     expires_at: StdInstant::now() + resolved.ttl,
@@ -1637,93 +2173,6 @@ impl SshConnectionManager {
         tracing::Span::current().record("outcome", "ok");
         tracing::info!(target: "polar_station_operation", component="SSH", event="wan_dns_completed", count=resolved.addresses.len());
         Ok(resolved.addresses)
-    }
-
-    async fn try_lan_upgrade(
-        &self,
-        target_id: &str,
-        destination: &str,
-        profile: &SshRouteProfile,
-        current_lease: &SshConnectionLease,
-    ) -> Result<(), SshConnectionError> {
-        if !self
-            .inner
-            .route_backend
-            .lan_is_direct(profile.lan_address)
-            .unwrap_or(false)
-        {
-            return Err(master_unavailable());
-        }
-        let target_dir = self.prepare_target_directory(target_id)?;
-        let entry = self.entry(target_id);
-        let gate = entry.lock().await.candidate_gate.clone();
-        let wait = tracing::info_span!(target: "polar_station_operation", "ssh_candidate_gate_wait", component="SSH", target_id);
-        let _candidate = tracing::Instrument::instrument(gate.lock(), wait).await;
-        let (generation, network_revision) = {
-            let entry = entry.lock().await;
-            if entry
-                .lan_upgrade_suppressed_until
-                .is_some_and(|deadline| deadline > Instant::now())
-            {
-                return Err(master_unavailable());
-            }
-            let ConnectionState::Online(online) = &entry.state else {
-                return Err(master_unavailable());
-            };
-            if online.spec.generation != current_lease.generation
-                || online.spec.route.kind() != SshRouteKind::Wan
-            {
-                return Err(master_unavailable());
-            }
-            (
-                entry.next_generation.saturating_add(1),
-                entry.network_revision,
-            )
-        };
-        let span = tracing::info_span!(target: "polar_station_operation", "lan_candidate", component = "SSH", target_id, generation, network_revision, outcome = "cancelled");
-        let candidate = tracing::Instrument::instrument(
-            self.start_route(
-                target_id,
-                destination,
-                generation,
-                &target_dir,
-                Some(profile),
-                lan_route(profile),
-            ),
-            span.clone(),
-        )
-        .await;
-        let candidate = prepare_candidate_receipt(candidate, &target_dir).await;
-        let mut entry = entry.lock().await;
-        if entry.network_revision != network_revision
-            || !matches!(&entry.state, ConnectionState::Online(online) if online.spec.generation == current_lease.generation && online.spec.route.kind() == SshRouteKind::Wan)
-        {
-            span.record("outcome", "stale");
-            return Err(master_unavailable());
-        }
-        let (mut online, receipt) = match candidate {
-            Ok(candidate) => candidate,
-            Err(error) => {
-                entry.lan_upgrade_suppressed_until = Some(Instant::now() + LAN_UPGRADE_HOLDOFF);
-                span.record("outcome", "failed");
-                return Err(error);
-            }
-        };
-        if !online.master.is_alive().unwrap_or(false) {
-            span.record("outcome", "failed");
-            return Err(master_unavailable());
-        }
-        receipt.publish()?;
-        let lease = self.lease(&online);
-        let old = std::mem::replace(&mut entry.state, ConnectionState::Online(Box::new(online)));
-        entry.next_generation = generation;
-        entry.lan_upgrade_suppressed_until = None;
-        if let ConnectionState::Online(old) = old {
-            RetiringOnlineConnection::after_grace(*old);
-        }
-        self.record_connected_lease(&lease, true);
-        span.record("outcome", "ok");
-        Ok(())
     }
 
     async fn retire_route_generation(
@@ -1749,19 +2198,13 @@ impl SshConnectionManager {
                 "the SSH route generation changed before network recovery",
             ));
         };
-        let identity_matches = online.spec.target_id == lease.target_id
-            && online.spec.generation == lease.generation
-            && online.master.pid() == lease.master_pid
-            && online.spec.destination_fingerprint == lease.destination_fingerprint
-            && online.spec.control_socket == lease.control_socket;
-        if !identity_matches {
+        if !self.owns_lease(&online, lease) {
             entry.state = ConnectionState::Online(online);
             return Err(SshConnectionError::new(
                 SshConnectionErrorCode::GenerationStale,
                 "the SSH route generation changed before network recovery",
             ));
         }
-        let old_socket = online.spec.control_socket.clone();
         let next_state = if master_failed {
             online.failed_state()
         } else {
@@ -1771,7 +2214,6 @@ impl SshConnectionManager {
             }
         };
         drop(online);
-        cleanup_control_socket(&old_socket);
         entry.state = next_state;
         if suppress_lan_upgrade {
             entry.lan_upgrade_suppressed_until = Some(Instant::now() + LAN_UPGRADE_HOLDOFF);
@@ -1827,7 +2269,7 @@ impl SshConnectionManager {
                         "master_exited_before_ready",
                         None,
                     );
-                    return Err(master_unavailable());
+                    return Err(process::startup_error(master.exit_report()));
                 }
                 tracing::info!(target: "polar_station_operation", component="SSH", event="ssh_socket_inspect", target_id=spec.target_id.as_str(), generation=spec.generation);
                 if verify_control_socket(&spec.control_socket).is_ok() {
@@ -1852,7 +2294,7 @@ impl SshConnectionManager {
                 tokio::select! {
                     _ = wait_for_master_exit(&mut exited) => {
                         record_startup_failure(&self.inner, &spec.target_id, "master_exited_before_ready", None);
-                        return Err(master_unavailable());
+                        return Err(process::startup_error(master.exit_report()));
                     },
                     changed = readiness.changed() => { changed.map_err(|error| {
                         record_startup_failure(&self.inner, &spec.target_id, "socket_readiness_wait", error.raw_os_error());
@@ -1869,36 +2311,128 @@ impl SshConnectionManager {
                 master_unavailable()
             })??;
         Ok(OnlineConnection {
-            spec,
-            master,
+            connection_id: self.inner.next_operation_id.fetch_add(1, Ordering::Relaxed),
+            rank:0,
+            transport: OnlineTransport::OpenSsh(OpenSshConnection {
+                identity: spec.identity,
+                socket_generation: spec.generation,
+                control_socket: spec.control_socket,
+                master,
+            }),
+            spec: ConnectionSpec {
+                target_id: spec.target_id,
+                destination: spec.destination,
+                destination_fingerprint: spec.destination_fingerprint,
+                generation: spec.generation,
+                route_profile: spec.route_profile,
+                route: spec.route,
+            },
             retry_attempt: 0,
             connected_at: Instant::now(),
         })
     }
 
-    fn verify_online(&self, online: &mut OnlineConnection) -> io::Result<()> {
-        if !online.master.is_alive()? {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionAborted,
-                "SSH master exited",
-            ));
-        }
-        // This generation already passed check_master before publication. The
-        // owned child and exact private socket are the ongoing liveness facts.
-        verify_control_socket(&online.spec.control_socket)
+    fn owns_lease(&self, online: &OnlineConnection, lease: &SshConnectionLease) -> bool {
+        lease.manager_instance_id == self.inner.instance_id
+            && lease.connection_id == online.connection_id
+            && lease.target_id == online.spec.target_id
+            && lease.generation == online.spec.generation
     }
 
-    fn lease(&self, online: &OnlineConnection) -> SshConnectionLease {
+    fn lease(&self, online: &OnlineConnection, supervisor_instance_id: u64) -> SshConnectionLease {
+        let (open_ssh, exited, negotiated_algorithms) = match &online.transport {
+            OnlineTransport::OpenSsh(open_ssh) => (
+                Some(OpenSshLease { master_pid: open_ssh.master.pid(), control_socket: open_ssh.control_socket.clone() }),
+                open_ssh.master.exit_notification(),
+                open_ssh.master.negotiated_algorithms(),
+            ),
+            #[cfg(unix)]
+            OnlineTransport::Managed(connection) => (None, connection.exit_notification(), connection.negotiated_algorithms.clone()),
+        };
         SshConnectionLease {
             target_id: online.spec.target_id.clone(),
             generation: online.spec.generation,
-            master_pid: online.master.pid(),
+            supervisor_instance_id,
+            manager_instance_id: self.inner.instance_id,
+            connection_id: online.connection_id,
             destination: online.spec.destination.clone(),
             destination_fingerprint: online.spec.destination_fingerprint.clone(),
-            control_socket: online.spec.control_socket.clone(),
+            open_ssh,
+            #[cfg(unix)]
+            managed: match &online.transport {
+                OnlineTransport::Managed(connection) => Some(Arc::downgrade(connection)),
+                OnlineTransport::OpenSsh(_) => None,
+            },
             route: online.spec.route.kind(),
+            network_endpoint: online.spec.route.proxy_endpoint().map(|(address, port)| format!("{address}:{port}")),
             operation_id: self.inner.next_operation_id.fetch_add(1, Ordering::Relaxed),
-            exited: online.master.exit_notification(),
+            exited,
+            negotiated_algorithms,
+        }
+    }
+
+    fn validate_managed_config(&self, destination: &str, profile: Option<&SshRouteProfile>) -> Result<(), SshConnectionError> {
+        if self.identity.as_ref().is_some_and(|key| key.source.requires_station_ssh())
+            && self.pinned_host_key.is_none()
+        {
+            return Err(SshConnectionError::new(
+                SshConnectionErrorCode::InvalidTarget,
+                "This key requires Polar SSH and a verified server key.",
+            ));
+        }
+        if let Some(pin) = profile.and_then(SshRouteProfile::managed_host_key) {
+            if self.pinned_host_key.as_deref() != Some(pin) {
+                return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                    "The configured Polar SSH server key is required."));
+            }
+        }
+        if let Some((_, problem)) = profile.and_then(|routes| {
+            (routes.managed_host_key().is_some() || self.pinned_host_key.is_none())
+                .then(|| routes.connection_problem(destination))
+                .flatten()
+        }) {
+            return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget, problem));
+        }
+        if self.pinned_host_key.is_none() && profile.is_some_and(SshRouteProfile::uses_jump_hosts) {
+            return Err(SshConnectionError::new(SshConnectionErrorCode::InvalidTarget,
+                "Polar SSH jump routes require the russh backend."));
+        }
+        #[cfg(unix)]
+        if self.pinned_host_key.is_some()
+            && (!profile.is_some_and(SshRouteProfile::validate)
+                || !destination.split_once('@').is_some_and(|(user, _)| Self::valid_managed_user(user)))
+        {
+            return Err(Self::invalid_managed_host());
+        }
+        #[cfg(not(unix))]
+        let _ = (destination, profile);
+        Ok(())
+    }
+
+    fn connection_fingerprint(&self, destination: &str, profile: Option<&SshRouteProfile>) -> String {
+        let fingerprint = access_fingerprint(destination, profile, self.identity.as_ref());
+        let Some(pin) = &self.pinned_host_key else { return fingerprint };
+        let mut hash = Sha256::new();
+        hash.update(b"polar-russh\0");
+        hash.update(fingerprint);
+        hash.update(pin.as_bytes());
+        #[cfg(unix)]
+        if let Some(profile) = profile {
+            for address in profile.addresses() {
+                if let Some(jump) = address.jump_host_id.as_ref().and_then(|id| self.jump_hosts.get(id)) {
+                    hash.update(access_fingerprint(&jump.destination, Some(&jump.routes), Some(&jump.identity)));
+                    hash.update(jump.host_fingerprint.as_bytes());
+                }
+            }
+        }
+        format!("{:x}", hash.finalize())
+    }
+
+    fn connection_target_directory(&self, target_id: &str) -> Result<PathBuf, SshConnectionError> {
+        if self.pinned_host_key.is_some() {
+            Ok(target_runtime_directory(&self.inner.runtime_root, target_id))
+        } else {
+            self.prepare_target_directory(target_id)
         }
     }
 
@@ -1944,13 +2478,16 @@ pub fn platform_ssh_runtime_root() -> PathBuf {
     }
 }
 
-fn validate_target(target_id: &str, destination: &str) -> Result<(), SshConnectionError> {
-    let id_is_valid = !target_id.is_empty()
+fn valid_target_id(target_id: &str) -> bool {
+    !target_id.is_empty()
         && target_id.len() <= 64
         && target_id
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-    if !id_is_valid || !crate::is_canonical_ssh_destination(destination) {
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn validate_target(target_id: &str, destination: &str) -> Result<(), SshConnectionError> {
+    if !valid_target_id(target_id) || !crate::is_canonical_ssh_destination(destination) {
         return Err(SshConnectionError::new(
             SshConnectionErrorCode::InvalidTarget,
             "the configured SSH target is invalid",
@@ -1977,22 +2514,33 @@ fn route_destination_fingerprint(destination: &str, profile: Option<&SshRoutePro
         .collect()
 }
 
+fn access_fingerprint(destination: &str, profile: Option<&SshRouteProfile>, identity: Option<&crate::DeviceKey>) -> String {
+    let route = route_destination_fingerprint(destination, profile);
+    let Some(identity) = identity else { return route };
+    let mut hasher = Sha256::new();
+    hasher.update(route.as_bytes());
+    hasher.update(serde_json::to_vec(identity).expect("SSH public identity is serializable"));
+    format!("{:x}", hasher.finalize())
+}
+
 fn route_profile_matches_kind(route: SshRouteKind, profile: Option<&SshRouteProfile>) -> bool {
     match (route, profile) {
         (SshRouteKind::Opaque, None) => true,
         (SshRouteKind::Lan | SshRouteKind::Wan, Some(profile)) => profile.validate(),
-        (SshRouteKind::Opaque, Some(_)) | (SshRouteKind::Lan | SshRouteKind::Wan, None) => false,
+        (SshRouteKind::Jump, Some(profile)) => profile.validate() && profile.uses_jump_hosts(),
+        _ => false,
     }
 }
 
 fn receipt_configuration_fingerprint_matches(
+    identity: Option<&crate::DeviceKey>,
     destination: &str,
     fingerprint: &str,
     route: SshRouteKind,
     profile: Option<&SshRouteProfile>,
 ) -> bool {
     route_profile_matches_kind(route, profile)
-        && fingerprint == route_destination_fingerprint(destination, profile)
+        && fingerprint == access_fingerprint(destination, profile, identity)
 }
 
 fn target_runtime_directory(runtime_root: &Path, target_id: &str) -> PathBuf {
@@ -2005,7 +2553,7 @@ fn target_runtime_directory(runtime_root: &Path, target_id: &str) -> PathBuf {
 }
 
 fn retry_delay(attempt: usize) -> Duration {
-    RETRY_DELAYS[attempt.saturating_sub(1).min(RETRY_DELAYS.len() - 1)]
+    Policy::Ssh.delay(attempt)
 }
 
 fn transport_generation_is_after(
@@ -2020,7 +2568,7 @@ fn transport_generation_is_after(
 }
 
 fn recovery_status(attempt: usize) -> SshConnectionStatus {
-    if attempt >= RETRY_DELAYS.len() {
+    if attempt >= OFFLINE_THRESHOLD {
         SshConnectionStatus::Offline
     } else {
         SshConnectionStatus::Recovering
@@ -2044,6 +2592,10 @@ fn less_healthy_status(
     } else {
         left
     }
+}
+
+fn path_failure(reason:&'static str)->SshConnectionError {
+    SshConnectionError::new(SshConnectionErrorCode::MasterUnavailable,reason)
 }
 
 fn master_unavailable() -> SshConnectionError {
@@ -2104,7 +2656,7 @@ fn prepare_control_socket(path: &Path) -> Result<(), SshConnectionError> {
     }
 }
 
-fn verify_control_socket(path: &Path) -> io::Result<()> {
+pub(crate) fn verify_control_socket(path: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     {
@@ -2201,15 +2753,22 @@ impl Drop for PreparedReceipt {
 async fn prepare_candidate_receipt(
     candidate: Result<OnlineConnection, SshConnectionError>,
     target_dir: &Path,
-) -> Result<(OnlineConnection, PreparedReceipt), SshConnectionError> {
+) -> Result<(OnlineConnection, Option<PreparedReceipt>), SshConnectionError> {
     let online = candidate?;
+    let open_ssh = match &online.transport {
+        OnlineTransport::OpenSsh(open_ssh) => open_ssh,
+        #[cfg(unix)]
+        OnlineTransport::Managed(_) => return Ok((online, None)),
+    };
     let bytes = serde_json::to_vec(&OwnershipReceipt {
+        identity: open_ssh.identity.as_ref(),
+        socket_generation:(open_ssh.socket_generation != online.spec.generation).then_some(open_ssh.socket_generation),
         target_id: &online.spec.target_id,
         generation: online.spec.generation,
-        master_pid: online.master.pid(),
+        master_pid: open_ssh.master.pid(),
         destination: &online.spec.destination,
         destination_fingerprint: &online.spec.destination_fingerprint,
-        control_socket: &online.spec.control_socket,
+        control_socket: &open_ssh.control_socket,
         route: online.spec.route.kind(),
         route_profile: online.spec.route_profile.as_ref(),
     })
@@ -2226,20 +2785,15 @@ async fn prepare_candidate_receipt(
         tokio::task::spawn_blocking(move || PreparedReceipt::write(temporary, final_path, bytes))
             .await
             .map_err(|_| ownership_conflict())??;
-    Ok((online, receipt))
+    Ok((online, Some(receipt)))
 }
 
 #[cfg(unix)]
-pub fn run_sftp_channel(target_id: &str, generation: u64, ssh_args: &[String]) -> io::Result<()> {
-    run_sftp_channel_before_exec(target_id, generation, ssh_args, || {})
-}
-
-#[cfg(unix)]
-pub fn run_sftp_channel_before_exec(target_id: &str, generation: u64, ssh_args: &[String], before_exec: impl FnOnce()) -> io::Result<()> {
+pub(crate) fn run_sftp_channel_before_exec(target_id: &str, generation: u64, ssh_args: &[String], before_exec: impl FnOnce()) -> io::Result<()> {
     let span = tracing::info_span!(target:"polar_station_operation", "resource_sftp_prepare",
         component="Resources", target_id, generation, outcome="failed");
     let entered = span.enter();
-    let normalized_args = normalize_sftp_channel_args(ssh_args)?;
+    normalize_sftp_channel_args(ssh_args)?;
     if target_id.is_empty()
         || target_id.len() > 64
         || !target_id
@@ -2273,13 +2827,15 @@ pub fn run_sftp_channel_before_exec(target_id: &str, generation: u64, ssh_args: 
     tracing::info!(target:"polar_station_operation", event="resource_sftp_receipt_read");
     if receipt.target_id != target_id
         || receipt.generation != generation
+        || receipt.socket_generation.is_some_and(|start|start == 0 || start > generation)
         || !socket_matches_receipt(
             &receipt.control_socket,
             &target_dir,
-            generation,
+            receipt.socket_generation.unwrap_or(generation),
             receipt.route,
         )
         || !receipt_configuration_fingerprint_matches(
+            receipt.identity.as_ref(),
             &receipt.destination,
             &receipt.destination_fingerprint,
             receipt.route,
@@ -2312,18 +2868,25 @@ pub fn run_sftp_channel_before_exec(target_id: &str, generation: u64, ssh_args: 
     // exec replaces the process without invoking atexit. Seal the existing
     // bounded trace before handing the already-owned channel to OpenSSH.
     before_exec();
-    let error = std::process::Command::new("/usr/bin/ssh")
-        .args(["-S".as_ref(), receipt.control_socket.as_os_str()])
-        .args([
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ProxyCommand=/usr/bin/false",
-        ])
-        .arg(receipt.destination)
-        .args(normalized_args)
+    let endpoint = crate::SshEndpoint::managed(
+        receipt.destination,
+        receipt.control_socket.to_string_lossy(),
+    )?;
+    let command = endpoint.sftp_command();
+    let error = std::process::Command::new(command.program)
+        .args(command.args)
         .exec();
     Err(error)
+}
+
+#[cfg(unix)]
+pub(crate) async fn connect_sftp_bridge(
+    target_id: &str, generation: u64, token: &str, args: &[String],
+) -> io::Result<tokio::net::UnixStream> {
+    normalize_sftp_channel_args(args)?;
+    validate_target(target_id, "localhost").map_err(io::Error::other)?;
+    let root = platform_ssh_runtime_root();
+    crate::sftp_bridge::connect(&root, &target_runtime_directory(&root, target_id), generation, token).await
 }
 
 #[cfg(unix)]
@@ -2369,6 +2932,20 @@ fn ownership_conflict() -> SshConnectionError {
 
 
 
+// The private SSH root already owns every target. A fixed-size socket here
+// leaves space for OpenSSH's temporary suffix even as both counters grow.
+// Concurrent candidates retain their full, distinct operation IDs.
+fn master_socket_path(directory: &Path, generation: u64, tag: &str, attempt: u64) -> PathBuf {
+    let digest = Sha256::new()
+        .chain_update(directory.as_os_str().as_encoded_bytes())
+        .chain_update(generation.to_be_bytes())
+        .chain_update(tag)
+        .finalize();
+    let prefix = format!("{digest:x}");
+    directory.parent().expect("target directory has a private root")
+        .join(format!("{}-{attempt:016x}", &prefix[..24]))
+}
+
 // Producer and consumers share the exact socket identity grammar. Legacy names
 // are accepted only for the same private directory, route and generation.
 fn control_socket_name(generation: u64, route: &str, attempt: Option<u64>) -> String {
@@ -2388,13 +2965,17 @@ fn socket_matches_receipt(
         SshRouteKind::Opaque => "o",
         SshRouteKind::Lan => "l",
         SshRouteKind::Wan => "w",
+        SshRouteKind::Jump => return false,
     };
-    if path.parent() != Some(directory) {
-        return false;
-    }
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
+    if path.parent() != Some(directory) {
+        return directory.parent().is_some() && path.parent() == directory.parent()
+            && name.rsplit_once('-')
+                .and_then(|(_, attempt)| u64::from_str_radix(attempt, 16).ok())
+                .is_some_and(|attempt| path == master_socket_path(directory, generation, tag, attempt));
+    }
     if name == control_socket_name(generation, tag, None) {
         return true;
     }

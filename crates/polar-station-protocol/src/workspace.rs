@@ -86,6 +86,8 @@ impl WorkspaceRequestEnvelopeV1 {
 pub enum WorkspaceCommandV1 {
     GetCatalog,
     GetWorkspace,
+    /// Internal relay from the authenticated mobile catalog to the native owner.
+    GetSessionTabs { offset: u32 },
     SetManagedTerminalFontSize {
         points: u8,
     },
@@ -172,13 +174,14 @@ pub enum WorkspaceCommandV1 {
 
 impl WorkspaceCommandV1 {
     pub fn is_mutation(&self) -> bool {
-        !matches!(self, Self::GetCatalog | Self::GetWorkspace)
+        !matches!(self, Self::GetCatalog | Self::GetWorkspace | Self::GetSessionTabs { .. })
     }
 
     pub fn requires_workspace_scope(&self) -> bool {
         !matches!(
             self,
             Self::GetCatalog
+                | Self::GetSessionTabs { .. }
                 | Self::SetManagedTerminalFontSize { .. }
                 | Self::CreateWorkspace { .. }
                 | Self::SelectWorkspace { .. }
@@ -267,6 +270,7 @@ impl WorkspaceCommandV1 {
             }
             Self::GetCatalog
             | Self::GetWorkspace
+            | Self::GetSessionTabs { .. }
             | Self::DeleteWorkspace
             | Self::Open
             | Self::Apply
@@ -335,6 +339,9 @@ pub enum WorkspaceResultV1 {
     CompanionCatalog {
         projection: CompanionWorkspaceCatalogProjectionV1,
     },
+    SessionTabs {
+        projection: DesktopSessionTabsV1,
+    },
     Transition {
         projection: WorkspaceCatalogProjectionV1,
         impact: PendingImpactV1,
@@ -367,6 +374,24 @@ pub enum WorkspaceResultV1 {
     Error {
         error: ProtocolError,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSessionTabsV1 {
+    pub workspace_id: String,
+    pub workspace_title: String,
+    pub tabs: Vec<DesktopSessionTabV1>,
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopSessionTabV1 {
+    pub number: u32,
+    pub title: String,
+    pub current: bool,
+    pub bindings: Vec<crate::SessionKeyV1>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -513,9 +538,10 @@ pub enum TransportStatusV1 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ClientApplicationMessage {
+    ColumbusV1(Box<crate::columbus::ColumbusRequest>),
     CodexV1(Box<crate::CodexRequestEnvelopeV1>),
     NotificationV1(Box<crate::NotificationRequestEnvelopeV1>),
-    ControlCenterV1(ControlCenterRequestEnvelopeV1),
+    ControlCenterV1(Box<ControlCenterRequestEnvelopeV1>),
     InboxV1(Box<crate::InboxRequestEnvelopeV1>),
     ResourcesV1(Box<ResourcesRequestEnvelopeV1>),
     SettingsV1(Box<crate::SettingsRequestEnvelopeV1>),
@@ -526,6 +552,7 @@ pub enum ClientApplicationMessage {
 impl ClientApplicationMessage {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         match self {
+            Self::ColumbusV1(request) => request.validate(),
             Self::CodexV1(request) => request.validate(),
             Self::NotificationV1(request) => request.validate(),
             Self::ControlCenterV1(request) => request.validate(),
@@ -541,6 +568,7 @@ impl ClientApplicationMessage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum HostApplicationMessage {
+    ColumbusV1(Box<crate::columbus::ColumbusResponse>),
     CodexV1(Box<crate::CodexResponseEnvelopeV1>),
     NotificationV1(Box<crate::NotificationResponseEnvelopeV1>),
     ControlCenterV1(Box<ControlCenterResponseEnvelopeV1>),
@@ -554,6 +582,7 @@ pub enum HostApplicationMessage {
 impl HostApplicationMessage {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         match self {
+            Self::ColumbusV1(response) => response.validate(),
             Self::CodexV1(response) => response.validate(),
             Self::NotificationV1(response) => response.validate(),
             Self::ControlCenterV1(response) => response.validate(),

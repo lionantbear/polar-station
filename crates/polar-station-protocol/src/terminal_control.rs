@@ -12,10 +12,18 @@ pub const TERMINAL_CONTROL_API_VERSION: u16 = 1;
 pub struct TerminalBridgeHelloV2 {
     pub base: TerminalBridgeHelloV1,
     pub terminal_control_version: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_channel_id: Option<String>,
+    /// Display context only. This never selects a target or grants access.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
 }
 impl TerminalBridgeHelloV2 {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
         self.base.validate()?;
+        if let Some(channel) = &self.native_channel_id {
+            validate_stable_identifier(channel, "native terminal channel")?;
+        }
         if self.terminal_control_version != TERMINAL_CONTROL_API_VERSION {
             return Err(ProtocolValidationError::InvalidIdentifier(
                 "terminal control version",

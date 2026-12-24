@@ -1,7 +1,6 @@
 //! Content identity and backend-neutral object storage contracts.
 pub mod resource;
 pub mod archive;
-pub mod backup;
 pub mod backup_v2;
 pub mod canonical;
 pub mod catalog;
@@ -216,7 +215,5 @@ pub trait CasStore: Send + Sync {
 
 pub mod hybrid_fs;
 
-/// Host-local workspace backing identities; not Catalog business state.
-pub mod workspace;
 
 pub mod source_hint;

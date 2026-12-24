@@ -1,5 +1,8 @@
 //! Session/target control shell. Native layout never enters this service.
+pub(crate) mod attempt;
+pub use attempt::with_desktop_deadline;
 mod editor;
+mod key_authorization;
 mod transfer;
 use super::{
     application_state::ApplicationStatePublisher,
@@ -12,7 +15,7 @@ use super::{
 };
 use crate::{
     ssh_connection_manager::{SshConnectionManager, SshRouteKind},
-    target_registry::{TargetRegistry, WorkspaceSshTarget},
+    target_registry::{SshRegistration, TargetRegistry, WorkspaceSshTarget},
 };
 use polar_station_protocol::*;
 use polar_station_workspace::{
@@ -50,7 +53,7 @@ impl SessionFactCache {
 
 struct ConnectionDependencies {
     resources: Arc<super::resource_service::ResourceService>,
-    settings: polar_station_settings::SettingsRepository,
+    settings: polar_station_store_sqlite::SettingsRepository,
     gateway: Option<Arc<crate::polar_gateway::PolarGateway>>,
 }
 
@@ -58,6 +61,9 @@ pub struct ControlCenterService {
     #[cfg(feature = "codex-control")]
     pub codex: std::sync::OnceLock<Arc<super::codex_control::CodexControlService>>,
     connection_dependencies: std::sync::OnceLock<ConnectionDependencies>,
+    #[cfg(unix)]
+    remote_setups: super::target_tools::RemoteSetupTerminals,
+    tmux_checks: super::target_tools::TmuxChecks,
     lifecycle: Arc<SessionLifecycle>,
     revisions: Mutex<HashMap<(String, String), u64>>,
     session_fact_provider: Arc<dyn SessionFactProvider>,
@@ -68,7 +74,13 @@ pub struct ControlCenterService {
     state_events: ApplicationStatePublisher,
     targets: TargetRegistry,
     ssh_connections: SshConnectionManager,
+    key_authorization: Arc<key_authorization::KeyAuthorization>,
 }
+fn is_codex_resume(command: &ControlCenterCommandV1) -> bool {
+    matches!(command, ControlCenterCommandV1::SubmitIntent { intent:ControlCenterIntentV1::CreateAgentSession {
+        mode:AgentStartModeV1::Resume,provider:AgentProviderV1::Codex,codex_options,.. } } if !codex_options.fork)
+}
+
 impl ControlCenterService {
     pub fn new_with_runtime_ports_events_and_targets(
         lifecycle: Arc<SessionLifecycle>,
@@ -83,6 +95,9 @@ impl ControlCenterService {
             #[cfg(feature = "codex-control")]
             codex: std::sync::OnceLock::new(),
             connection_dependencies: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            remote_setups: Default::default(),
+            tmux_checks: Default::default(),
             lifecycle,
             revisions: Mutex::default(),
             session_fact_provider,
@@ -100,15 +115,29 @@ impl ControlCenterService {
             remote_projection_refresh: Arc::default(),
             state_events,
             targets,
+            key_authorization: Arc::default(),
             ssh_connections,
         }
     }
-    pub fn attach_connection_dependencies(&self, resources: Arc<super::resource_service::ResourceService>, settings: polar_station_settings::SettingsRepository, gateway: Option<Arc<crate::polar_gateway::PolarGateway>>) {
+    #[cfg(unix)]
+    pub fn configure_tool_setup_socket(&self, path: &std::path::Path) {
+        self.remote_setups.configure(path);
+    }
+
+    #[cfg(unix)]
+    pub async fn serve_tool_setup_terminal(
+        &self, stream: tokio::net::UnixStream, setup_id: &str,
+        size: polar_station_protocol::TerminalSizeV1, term: &str,
+    ) -> anyhow::Result<()> {
+        self.remote_setups.serve(stream, setup_id, size, term, &self.targets, &self.ssh_connections).await
+    }
+
+    pub fn attach_connection_dependencies(&self, resources: Arc<super::resource_service::ResourceService>, settings: polar_station_store_sqlite::SettingsRepository, gateway: Option<Arc<crate::polar_gateway::PolarGateway>>) {
         assert!(self.connection_dependencies.set(ConnectionDependencies { resources, settings, gateway }).is_ok());
     }
 
     async fn observe_host_identity(&self, target: &crate::target_registry::RegisteredTarget, client: &polar_tmux_core::TmuxClient) -> anyhow::Result<()> {
-        let observation = super::target_identity::read(client.target()).await?;
+        let observation = super::target_identity::read(client).await?;
         let targets = self.targets.clone();
         let id = target.id().to_owned();
         let generation = target.configuration_revision();
@@ -123,6 +152,23 @@ impl ControlCenterService {
     }
 
     async fn check_connection(&self, id: &str, polar: bool, request_id: &str) -> ConnectionCheckV1 {
+        // The editor already verified the requesting desktop. A manual host joins
+        // the grant only on Connect. Waiting for the PIN is outside the network deadline.
+        let requested = if polar { None } else { self.targets.get(id) };
+        if let Some(target) = &requested {
+            target.request_ssh_connection();
+            if let Some(key) = target.pending_piv_key(&self.ssh_connections) {
+                let unlock = self.key_authorization.release(&self.targets, &self.ssh_connections, key);
+                let problem = match tokio::time::timeout(std::time::Duration::from_secs(90), unlock).await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.message),
+                    Err(_) => Some("Card unlock timed out. Connect again to retry.".to_owned()),
+                };
+                if let Some(summary) = problem {
+                    return ConnectionCheckV1 { request_id: request_id.into(), target_id: id.into(), polar, ready: false, summary };
+                }
+            }
+        }
         let checked = tokio::time::timeout(std::time::Duration::from_secs(12), async {
             if polar {
                 let gateway = self.connection_dependencies.get().and_then(|d| d.gateway.as_ref())
@@ -131,14 +177,35 @@ impl ControlCenterService {
                 return Ok("Polar socket, pinned identity and Vault chat authorization verified. No message was sent.".to_owned());
             }
             let target = self.targets.get(id).ok_or_else(|| "Machine is no longer configured.".to_owned())?;
-            let client = target.managed_client(&self.ssh_connections).await
+            if requested.as_ref().map(|t| t.configuration_revision()) != Some(target.configuration_revision()) {
+                return Err("Machine settings changed. Check again.".to_owned());
+            }
+            let lease = target.manual_ssh_lease(&self.ssh_connections).await
                 .map_err(|_| "SSH connection failed. Check the destination, host key and authenticated account.".to_owned())?;
+            let client = match &lease {
+                Some(lease) => target.client_for_lease(&self.ssh_connections, lease.clone())
+                    .map_err(|_| "SSH execution is unavailable for this machine.".to_owned())?,
+                None => target.configured_client().clone(),
+            };
             let identity = if self.observe_host_identity(&target, &client).await.is_ok() {
                 "Execution identity recorded."
             } else {
                 "Execution identity could not be recorded; import matching remains unverified."
             };
-            let transport = if id == "local" { "Local machine" } else { "SSH connected" };
+            if id != "local" {
+                let time = time::OffsetDateTime::now_utc();
+                #[cfg(unix)]
+                let exchange = if let Some(lease) = &lease {
+                    self.ssh_connections.key_exchange_summary(lease).await
+                        .map_err(|_| "SSH connection changed. Check again.".to_owned())?
+                } else {
+                    "Key exchange was not reported.".into()
+                };
+                #[cfg(not(unix))]
+                let exchange = "Key exchange was not reported.";
+                return Ok(format!("SSH connected · Checked at {:02}:{:02} UTC. {exchange} {identity}", time.hour(), time.minute()));
+            }
+            let transport = "Local machine";
             match client.availability().await {
                 Ok(polar_tmux_core::TmuxAvailability::Available { version }) => Ok(format!("{transport}; {version}. Terminal Sessions are available. {identity} Polar chat is checked separately.")),
                 Ok(polar_tmux_core::TmuxAvailability::ExecutableMissing { .. }) => Err(format!("{transport}; tmux is not installed. Install tmux to use terminal Sessions. Polar chat does not require tmux.")),
@@ -158,7 +225,7 @@ impl ControlCenterService {
         let (id, machine) = match change {
             ConnectionChangeV1::RemoveMachine { id } => (id, true),
             ConnectionChangeV1::RemovePolar { id } => (id, false),
-            ConnectionChangeV1::SaveMachine { machine } if current.machines.iter().any(|old| old.id == machine.id && (old.destination != machine.destination || old.route_profile != machine.route_profile)) => (&machine.id, true),
+            ConnectionChangeV1::SaveMachine { machine } if current.machines.iter().any(|old| old.id == machine.id && (old.destination != machine.destination || old.route_profile != machine.route_profile || old.identity != machine.identity)) => (&machine.id, true),
             ConnectionChangeV1::SavePolar { polar } if current.polar_instances.iter().any(|old| old.id == polar.id && (old.execution_target_id != polar.execution_target_id || old.socket_path != polar.socket_path || old.expected_node_id != polar.expected_node_id || old.expected_peer_uid != polar.expected_peer_uid)) => (&polar.id, false),
             _ => return Ok(()),
         };
@@ -198,34 +265,66 @@ impl ControlCenterService {
         principal: &str,
         request: ControlCenterRequestEnvelopeV1,
     ) -> ControlCenterResponseEnvelopeV1 {
+        self.dispatch_with_private_key_client(principal, request, false).await
+    }
+
+    pub async fn dispatch_with_private_key_client(
+        &self,
+        principal: &str,
+        request: ControlCenterRequestEnvelopeV1,
+        trusted_private_key_client: bool,
+    ) -> ControlCenterResponseEnvelopeV1 {
         use sha2::{Digest, Sha256};
         if request.validate().is_ok() {
+            if !trusted_private_key_client && self.requires_private_key_client(&request.command) {
+                let key = (principal.to_owned(), request.frontend_session_id.clone());
+                let revision = *self.revisions.lock().await.get(&key).unwrap_or(&0);
+                return error_response(&request, revision, "ssh_private_client_required",
+                    "Open Settings in the trusted Polar Station app to manage this private key.", None);
+            }
+            // Editor requests never use the durable SubmitIntent receipt path.
+            // Dispatch after validation and private-key authorization, without
+            // nesting both general dispatchers under the editor's own future.
+            if let ControlCenterCommandV1::SessionEditor { request: editor } = &request.command {
+                let key = (principal.to_owned(), request.frontend_session_id.clone());
+                let revision = *self.revisions.lock().await.entry(key).or_insert(0);
+                return match Box::pin(self.session_editor_as(principal, editor.clone())).await {
+                    Ok(result) => ControlCenterResponseEnvelopeV1 {
+                        protocol_version: PROTOCOL_VERSION, api: ControlCenterApiV1::ControlCenterV1,
+                        request_id: request.request_id, control_revision: revision,
+                        result: ControlCenterResultV1::SessionEditor { result },
+                    },
+                    Err(error) => error_response(&request, revision, &error.code, error.message, None),
+                };
+            }
             if let ControlCenterCommandV1::SubmitIntent { intent: ControlCenterIntentV1::CreateAgentSession { session_ids, .. } } = &request.command {
                 if !session_ids.is_empty() {
                     let key = (principal.to_owned(), request.frontend_session_id.clone());
                     let revision = *self.revisions.lock().await.entry(key.clone()).or_insert(0);
-                    if request.expected_control_revision != Some(revision) {
+                    if request.expected_control_revision != Some(revision) && !(is_codex_resume(&request.command) && request.expected_control_revision.is_some_and(|value|value <= revision)) {
                         return error_response(&request, revision, "control_projection_stale",
                             "Session controls changed. Review the refreshed state and try again.", Some(self.projection(revision).await));
                     }
-                    let mut items = Vec::new();
-                    for thread_id in session_ids {
+                    let children = session_ids.iter().enumerate().map(|(index, thread_id)| {
                         let mut child = request.clone();
-                        child.request_id = format!("batch-{:x}-{}", Sha256::digest(request.request_id.as_bytes()), items.len());
-                        child.expected_control_revision = Some(*self.revisions.lock().await.get(&key).unwrap_or(&revision));
+                        child.request_id = format!("batch-{:x}-{}", Sha256::digest(request.request_id.as_bytes()), index);
+                        child.expected_control_revision = Some(revision);
                         if let ControlCenterCommandV1::SubmitIntent { intent: ControlCenterIntentV1::CreateAgentSession { session_id, session_ids, .. } } = &mut child.command {
                             *session_id = Some(thread_id.clone()); session_ids.clear();
                         }
                         // Each item uses the existing durable operation receipt.
                         // No recursive dispatcher/future is constructed for batches.
-                        let result = self.dispatch_single(principal, child).await;
+                        async move {
+                        let result = Box::pin(self.dispatch_single(principal, child)).await;
                         let (session, error) = match result.result {
                             ControlCenterResultV1::SessionCreated { session, .. } => (Some(session), None),
                             ControlCenterResultV1::Error { error, .. } => (None, Some(error)),
                             _ => (None, Some(ControlCenterErrorV1 { resume: None, code: "session_operation_unknown".into(), message: "Refresh this conversation before retrying.".into() })),
                         };
-                        items.push(polar_station_protocol::SessionCreationItemV1 { thread_id: thread_id.clone(), session, error });
-                    }
+                        polar_station_protocol::SessionCreationItemV1 { thread_id: thread_id.clone(), session, error }
+                        }
+                    });
+                    let items = futures_util::future::join_all(children).await;
                     let revision = *self.revisions.lock().await.get(&key).unwrap_or(&revision);
                     return ControlCenterResponseEnvelopeV1 { protocol_version: PROTOCOL_VERSION, api: ControlCenterApiV1::ControlCenterV1,
                         request_id: request.request_id, control_revision: revision,
@@ -233,10 +332,10 @@ impl ControlCenterService {
                 }
             }
         }
-        self.dispatch_single(principal, request).await
+        Box::pin(self.dispatch_single(principal, request)).await
     }
 
-    async fn dispatch_single(&self, principal: &str, request: ControlCenterRequestEnvelopeV1) -> ControlCenterResponseEnvelopeV1 {
+    async fn dispatch_single(&self, principal: &str, mut request: ControlCenterRequestEnvelopeV1) -> ControlCenterResponseEnvelopeV1 {
         use super::session_lifecycle::OperationAdmission;
         use sha2::{Digest, Sha256};
         let create = matches!(
@@ -251,7 +350,7 @@ impl ControlCenterService {
         let restart = matches!(
             &request.command,
             ControlCenterCommandV1::SubmitIntent {
-                intent: ControlCenterIntentV1::RestartSession { .. }
+                intent: ControlCenterIntentV1::RestartSession { .. } | ControlCenterIntentV1::RestartCodex { .. }
             }
         );
         let kill = matches!(&request.command, ControlCenterCommandV1::SubmitIntent { intent: ControlCenterIntentV1::KillSession { .. } | ControlCenterIntentV1::EndAgentSession { .. } });
@@ -262,7 +361,7 @@ impl ControlCenterService {
             }
         );
         if !(create || restart || retire || kill) || request.validate().is_err() {
-            return self.dispatch_uncached(principal, request).await;
+            return Box::pin(self.dispatch_uncached(principal, request)).await;
         }
         let key =
             serde_json::to_string(&(principal, &request.frontend_session_id, &request.request_id))
@@ -271,10 +370,26 @@ impl ControlCenterService {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&request.command).expect("typed intent"))
         );
+        let codex_open = matches!(&request.command, ControlCenterCommandV1::SubmitIntent { intent:
+            ControlCenterIntentV1::CreateCodexSession { .. } | ControlCenterIntentV1::CreateAgentSession {provider: AgentProviderV1::Codex,..}
+            | ControlCenterIntentV1::QuickCreateSession {kind: QuickSessionKindV1::Codex,..} });
+        #[cfg(feature="codex-control")]
+        let _receipt_guard = if codex_open {
+            if let Some(codex) = self.codex.get() {
+                let gate=codex.connection_attempts.gate(super::codex_connections::ConnectionKey::Receipt(key.clone())).await;
+                match gate.try_lock_owned() {
+                    Ok(guard)=>Some(guard),
+                    Err(_)=>return error_response(&request,request.expected_control_revision.unwrap_or_default(),"session_in_progress","The Host is still opening this conversation.",None),
+                }
+            } else { None }
+        } else { None };
         let admission = self
             .lifecycle
             .begin_operation(key.clone(), fingerprint)
             .await;
+        let admission = if codex_open {
+            admission.and_then(|admission| attempt::recover(self.lifecycle.operation_store(), &key, &mut request.command, admission))
+        } else { admission };
         match admission {
             Ok(OperationAdmission::Started) => {}
             Ok(OperationAdmission::Completed(response)) => {
@@ -312,7 +427,22 @@ impl ControlCenterService {
                 );
             }
         }
-        let response = self.dispatch_uncached(principal, request.clone()).await;
+        let work = Box::pin(self.dispatch_uncached(principal, request.clone()));
+        let response = if codex_open || matches!(&request.command,
+            ControlCenterCommandV1::SubmitIntent { intent: ControlCenterIntentV1::RestartCodex { .. } }) {
+            match attempt::run(self.lifecycle.operation_store().clone(),key.clone(),work).await {
+                Ok(response) => response,
+                Err(stage) => {
+                    tracing::warn!(target:"polar_station_operation",request_id=request.request_id.as_str(),stage,"Session attempt expired");
+                    let mut response = error_response(&request,request.expected_control_revision.unwrap_or_default(),"session_attempt_timeout",
+                        format!("Timed out during {stage}. Check the original conversation before retrying."),None);
+                    if let (true, ControlCenterResultV1::Error { error, .. }) = (codex_open, &mut response.result) {
+                        error.resume=attempt::resume_hint(self.lifecycle.operation_store(), &key);
+                    }
+                    response
+                }
+            }
+        } else { work.await };
         if self
             .lifecycle
             .complete_operation(
@@ -349,6 +479,36 @@ impl ControlCenterService {
                 None,
             );
         }
+        if let ControlCenterCommandV1::PrepareSessionPlacements { sessions } = &request.command {
+            let mut items = Vec::with_capacity(sessions.len());
+            for selected in sessions {
+                let result = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                    let target = self.targets.get(&selected.execution_target_id)
+                        .ok_or_else(|| anyhow::anyhow!("Session host unavailable"))?;
+                    let client = target.managed_client(&self.ssh_connections).await?;
+                    let gate = target.operation_gate();
+                    let _guard = gate.write().await;
+                    self.lifecycle.prepare_placement(&client, selected).await
+                }).await;
+                let (session, error) = match result {
+                    Ok(Ok(saved)) => (Some(SessionIdentityV1 {
+                        execution_target_id: saved.execution_target_id.to_string(),
+                        tmux_session_id: saved.reference(),
+                    }), None),
+                    Ok(Err(e)) => (None, Some(control_error("terminal_registration_failed", e.to_string()))),
+                    Err(_) => (None, Some(control_error("terminal_registration_timeout", "Terminal registration timed out. Refresh Sessions."))),
+                };
+                // Placement order identifies the selected terminal. Shell has no thread.
+                items.push(SessionCreationItemV1 { thread_id: String::new(), session, error });
+            }
+            return ControlCenterResponseEnvelopeV1 {
+                protocol_version: PROTOCOL_VERSION,
+                api: ControlCenterApiV1::ControlCenterV1,
+                request_id: request.request_id,
+                control_revision: revision,
+                result: ControlCenterResultV1::SessionBatchCreated { projection: self.projection(revision).await, items },
+            };
+        }
         if let ControlCenterCommandV1::HostTransfer { request: transfer } = request.command.clone() {
             use polar_station_protocol::{HostTransferRequestV1, HostTransferResponseV1};
             let observe_local = match &transfer {
@@ -371,7 +531,7 @@ impl ControlCenterService {
             }
             let targets = self.targets.clone();
             let applying = matches!(transfer, HostTransferRequestV1::Apply { .. });
-            let before = self.targets.connections();
+            let before = applying.then(|| self.targets.ssh_registrations());
             if let HostTransferRequestV1::Apply { expected_revision, bundle, decisions } = &transfer {
                 let preflight_targets = targets.clone();
                 let (expected_revision, bundle, decisions) = (expected_revision.clone(), bundle.clone(), decisions.clone());
@@ -403,12 +563,8 @@ impl ControlCenterService {
             }).await;
             return match outcome {
                 Ok(Ok(result)) => {
-                    if applying {
-                        for machine in self.targets.connections().machines {
-                            if before.machines.iter().find(|m| m.id == machine.id).is_some_and(|old| old.destination != machine.destination || old.route_profile != machine.route_profile) {
-                                if let Some(target) = self.targets.ssh_targets().into_iter().find(|t| t.target_id == machine.id) { self.schedule_target_recovery(target); }
-                            }
-                        }
+                    if let Some(before) = before {
+                        self.reconcile_ssh_connections(before).await;
                         self.session_fact_provider.request_refresh();
                         self.schedule_projection_refresh("host_import_applied");
                     }
@@ -420,15 +576,8 @@ impl ControlCenterService {
                 Err(_) => error_response(&request, revision, "host_transfer_failed", "Host transfer did not complete.", None),
             };
         }
-        if let ControlCenterCommandV1::SessionEditor { request: editor } = request.command.clone() {
-            return match self.session_editor(editor).await {
-                Ok(result) => ControlCenterResponseEnvelopeV1 { protocol_version: PROTOCOL_VERSION, api: ControlCenterApiV1::ControlCenterV1,
-                    request_id: request.request_id, control_revision: revision, result: ControlCenterResultV1::SessionEditor { result } },
-                Err(error) => error_response(&request, revision, &error.code, error.message, None),
-            };
-        }
         if let ControlCenterCommandV1::SubmitIntent { intent } = request.command.clone() {
-            if request.expected_control_revision != Some(revision) {
+            if request.expected_control_revision != Some(revision) && !(is_codex_resume(&request.command) && request.expected_control_revision.is_some_and(|value|value <= revision)) {
                 return error_response(
                     &request,
                     revision,
@@ -440,6 +589,7 @@ impl ControlCenterService {
             let quick_create = matches!(&intent, ControlCenterIntentV1::QuickCreateSession { .. });
             let creating =
                 quick_create || matches!(&intent, ControlCenterIntentV1::CreateSession { .. } | ControlCenterIntentV1::CreateCodexSession { .. } | ControlCenterIntentV1::CreateAgentSession { .. });
+            let placing = matches!(&intent, ControlCenterIntentV1::UseExistingSession { retire: false, .. });
             if creating {
                 tracing::info!(target: "polar_station_operation", component="Sessions", event="session_create_request", request_id=request.request_id.as_str());
             }
@@ -465,7 +615,7 @@ impl ControlCenterService {
             let mut projection = self.projection(revision).await;
             projection.connections.last_check = check;
             let mut response = accepted_response(&request, revision, projection);
-            if let Some(fact) = created.filter(|_| creating) {
+            if let Some(fact) = created.filter(|_| creating || placing) {
                 let session = SessionIdentityV1 {
                     execution_target_id: fact.identity.execution_target_id.to_string(),
                     tmux_session_id: fact.identity.tmux_session_id.to_string(),
@@ -494,55 +644,85 @@ impl ControlCenterService {
         intent: ControlCenterIntentV1,
     ) -> Result<Option<SessionFact>, ControlCenterErrorV1> {
         use ControlCenterIntentV1::*;
+        #[cfg(feature="codex-control")]
+        let _thread_guard = {
+            let thread = match &intent {
+                CreateAgentSession {provider:AgentProviderV1::Codex,endpoint_id:Some(endpoint),session_id:Some(thread),codex_options,..} if !codex_options.fork => Some((endpoint,thread)),
+                EndAgentSession {endpoint_id,thread_id,..} | RenameAgentSession{endpoint_id,thread_id,..}
+                | RestartCodex { endpoint_id, thread_id, .. } => Some((endpoint_id,thread_id)),
+                _ => None,
+            };
+            if let (Some((endpoint,thread)),Some(service)) = (thread,self.codex.get()) {
+                Some(service.thread_operation(endpoint, thread).await?)
+            } else {None}
+        };
         let codex_args=match &intent {
-            CreateCodexSession{execution_target_id,endpoint_id,name,working_directory,yolo}=>Some((execution_target_id.clone(),Some(endpoint_id.clone()),Some(name.clone()),working_directory.clone(),None,*yolo)),
-            QuickCreateSession{execution_target_id,source_session_id,kind:QuickSessionKindV1::Codex}=>Some((execution_target_id.clone(),None,None,None,source_session_id.clone(),false)),
+            CreateCodexSession{execution_target_id,endpoint_id,name,working_directory,yolo,codex_options}=>Some((execution_target_id.clone(),Some(endpoint_id.clone()),Some(name.clone()),working_directory.clone(),None,*yolo,codex_options.clone())),
+            QuickCreateSession{execution_target_id,source_session_id,kind:QuickSessionKindV1::Codex}=>Some((execution_target_id.clone(),None,None,None,source_session_id.clone(),false,CodexRunOptionsV1::default())),
             _=>None,
         };
         if let ControlCenterIntentV1::CreateAgentSession {
             execution_target_id, provider: polar_station_protocol::AgentProviderV1::Codex,
-            mode, name, working_directory, endpoint_id: Some(endpoint_id), session_id, yolo, open_local_cli, open_terminal, ..
+            mode, name, working_directory, endpoint_id: Some(endpoint_id), session_id, yolo, open_local_cli, open_terminal, codex_options, ..
         } = &intent {
             #[cfg(feature = "codex-control")]
             {
                 let service = self.codex.get().ok_or_else(||control_error("codex_unavailable","Codex control is unavailable."))?;
+                let remember = || {
+                    if *mode == AgentStartModeV1::New && !codex_options.fork {
+                        if let Some(provider)=codex_options.model_provider.as_deref() {
+                            if service.ledger.remember_profile(execution_target_id,provider,codex_options.profile_name.as_deref()).is_err() {
+                                tracing::warn!("Could not remember the Profile of the newly created Codex session");
+                            }
+                        }
+                    }
+                };
+                let start = super::codex_session::CodexTerminalStart {
+                    thread_id: if *mode == AgentStartModeV1::Resume { session_id.clone() } else { None },
+                    yolo: *yolo,
+                    options: codex_options.clone(),
+                };
                 if *open_terminal && !*open_local_cli {
-                    let start = if *mode == polar_station_protocol::AgentStartModeV1::Resume {
-                        super::codex_session::CodexTerminalStart::Resume { thread_id: session_id.clone().ok_or_else(|| control_error("thread_required", "Select a conversation to resume."))?, yolo: *yolo }
-                    } else { super::codex_session::CodexTerminalStart::New { yolo: *yolo } };
                     let fact = service.create_terminal(execution_target_id.clone(), Some(endpoint_id.clone()),
                         if *mode == polar_station_protocol::AgentStartModeV1::New { Some(name.clone()) } else { None },
                         working_directory.clone(), None, start).await?;
-                    return self.commit_created(Some(fact)).await;
+                    let committed=self.commit_created(Some(fact)).await?; remember(); return Ok(committed);
                 }
                 if *open_local_cli { service.preflight_local_cli_plane(execution_target_id, endpoint_id).await?; }
                 let binding = service.open_agent_thread(execution_target_id, endpoint_id, name.clone(), working_directory.clone(),
-                    if *mode == polar_station_protocol::AgentStartModeV1::Resume { session_id.clone() } else { None }, *yolo).await?;
+                    start).await?;
                 if *open_local_cli {
                     let plane = service.create_local_cli_plane(execution_target_id, endpoint_id, &binding).await.map_err(|mut failure| {
                         failure.resume = Some(AgentSessionResumeV1 { execution_target_id: execution_target_id.clone(), endpoint_id: endpoint_id.clone(), thread_id: binding.thread_id.clone() }); failure
                     })?;
-                    return self.commit_created(Some(plane)).await;
+                    let committed=self.commit_created(Some(plane)).await?; remember(); return Ok(committed);
                 }
+                remember();
                 self.schedule_projection_refresh("agent_thread_changed");
                 return Ok(None);
             }
             #[cfg(not(feature = "codex-control"))]
             {
-                let _ = (execution_target_id, mode, name, working_directory, endpoint_id, session_id, yolo, open_local_cli, open_terminal);
+                let _ = (execution_target_id, mode, name, working_directory, endpoint_id, session_id, yolo, open_local_cli, open_terminal, codex_options);
                 return Err(control_error("codex_unsupported","This Host was built without Codex control."));
             }
         }
-        if let Some((target,endpoint,name,directory,source,yolo))=codex_args {
+        if let Some((target,endpoint,name,directory,source,yolo,options))=codex_args {
             #[cfg(feature = "codex-control")]
             {
                 let service=self.codex.get().ok_or_else(||control_error("codex_unavailable","Codex control is unavailable."))?;
-                let fact=service.create_terminal(target,endpoint,name,directory,source,super::codex_session::CodexTerminalStart::New { yolo }).await?;
-                return self.commit_created(Some(fact)).await;
+                let fact=service.create_terminal(target.clone(),endpoint,name,directory,source,super::codex_session::CodexTerminalStart { yolo, options:options.clone(), ..Default::default() }).await?;
+                let committed=self.commit_created(Some(fact)).await?;
+                if let Some(provider)=options.model_provider.as_deref() {
+                    if service.ledger.remember_profile(&target,provider,options.profile_name.as_deref()).is_err() {
+                        tracing::warn!("Could not remember Codex Profile");
+                    }
+                }
+                return Ok(committed);
             }
             #[cfg(not(feature = "codex-control"))]
             {
-                let _=(target,endpoint,name,directory,source,yolo);
+                let _=(target,endpoint,name,directory,source,yolo,options);
                 return Err(control_error("codex_unsupported","This Host was built without Codex control."));
             }
         }
@@ -560,17 +740,16 @@ impl ControlCenterService {
                 }
             }
             UpdateConnection { expected_revision, change } => {
+                let before = self.targets.connections();
+                if let ConnectionChangeV1::SaveMachine { machine } = &change {
+                    if before.machines.iter().find(|old| old.id == machine.id).is_none_or(|old|
+                        old.destination != machine.destination || old.route_profile != machine.route_profile || old.identity != machine.identity)
+                    {
+                        return Err(control_error("ssh_apply_required", "Open the SSH editor and apply the connection settings."));
+                    }
+                }
                 self.check_connection_references(&change).await?;
-                let machine_id = match &change { ConnectionChangeV1::SaveMachine { machine } if self.targets.connections().machines.iter().find(|m| m.id == machine.id).is_none_or(|old| old.destination != machine.destination || old.route_profile != machine.route_profile) => Some(machine.id.clone()), _ => None };
-                let targets = self.targets.clone();
-                tokio::task::spawn_blocking(move || targets.update_connection(&expected_revision, change)).await
-                    .map_err(|_| control_error("target_update_failed", "Connection update did not complete."))?
-                    .map_err(|error| ControlCenterErrorV1 { resume: None, code: "target_update_failed".into(), message: error.to_string() })?;
-                if let Some(target) = machine_id.and_then(|id| self.targets.ssh_targets().into_iter().find(|t| t.target_id == id)) { self.schedule_target_recovery(target); }
-                self.session_fact_provider.request_refresh();
-                self.schedule_projection_refresh("connections_updated");
-                self.state_events.publish(ApplicationStateApiV1::ControlCenterV1);
-                self.state_events.publish(ApplicationStateApiV1::ResourcesV1);
+                self.save_connection(expected_revision, change, before, None).await?;
                 return Ok(None);
             }
             RefreshSessions => {
@@ -585,7 +764,8 @@ impl ControlCenterService {
                 route_profile,
             } => {
                 let targets = self.targets.clone();
-                let target = tokio::task::spawn_blocking(move || {
+                let before = targets.ssh_registrations();
+                tokio::task::spawn_blocking(move || {
                     targets.configure_ssh_target(
                         &target_id,
                         target_revision,
@@ -606,7 +786,8 @@ impl ControlCenterService {
                         "The SSH target could not be saved. Refresh targets before retrying.",
                     )
                 })?;
-                self.schedule_target_recovery(target);
+                self.reconcile_ssh_connections(before).await;
+                self.schedule_section_projection(SessionSection::Remote, "target_configuration");
                 self.state_events
                     .publish(ApplicationStateApiV1::ControlCenterV1);
                 return Ok(None);
@@ -663,6 +844,24 @@ impl ControlCenterService {
             } => SessionOperation::Restart {
                 session: session_key(&execution_target_id, &tmux_session_id)?,
             },
+            RestartCodex { execution_target_id, tmux_session_id, endpoint_id, thread_id, confirmation_id, server_confirmation_id, interrupt, options } => {
+                #[cfg(feature = "codex-control")]
+                {
+                    let codex = self.codex.get().ok_or_else(|| control_error("codex_unavailable", "Codex control is unavailable."))?;
+                    codex.restart_terminal(principal, request_id, &session_key(&execution_target_id, &tmux_session_id)?,
+                        super::codex_session::RestartAuthorization {
+                            endpoint: &endpoint_id, thread: &thread_id, terminal: &confirmation_id,
+                            server: server_confirmation_id.as_deref(),
+                        }, interrupt, options).await?;
+                    self.schedule_projection_refresh("codex_terminal_restarted");
+                    return Ok(None);
+                }
+                #[cfg(not(feature = "codex-control"))]
+                {
+                    let _ = (execution_target_id, tmux_session_id, endpoint_id, thread_id, confirmation_id, server_confirmation_id, interrupt, options);
+                    return Err(control_error("codex_unavailable", "Codex control is unavailable."));
+                }
+            }
             EndAgentSession { owner_host_id, endpoint_id, thread_id, confirmation_id } => {
                 self.end_agent_confirmed(principal, request_id, &owner_host_id, &endpoint_id, &thread_id, &confirmation_id).await?;
                 self.schedule_projection_refresh("agent_ended");
@@ -793,21 +992,21 @@ impl ControlCenterService {
             remote_session_discovery: snapshot.remote_discovery,
         });
         let mut session_groups = Vec::new();
+        let mut check_structure = false;
         for target in self.targets.descriptors() {
             let id = target.id.as_str();
             let count = library.rows.iter().filter(|row| row.identity.execution_target_id.as_str() == id).count();
-            let observed = self.lifecycle.observation_status(id).await;
+            let observed = self.lifecycle.target_presentation(id, count > 0).await;
             let ssh = self.ssh_connections.current_status_change(id);
             use crate::ssh_connection_manager::SshConnectionStatus;
-            let state = match (ssh.map(|s| s.status), observed) {
-                (Some(SshConnectionStatus::Offline), _) => SessionTargetStateV1::Offline,
-                (Some(SshConnectionStatus::Connecting | SshConnectionStatus::Recovering), _) => SessionTargetStateV1::Loading,
-                (_, Some((false, Some(polar_tmux_core::TmuxErrorKind::ExecutableMissing)))) => SessionTargetStateV1::MissingTmux,
-                (_, Some((false, _))) => SessionTargetStateV1::Failed,
-                (_, Some((true, _))) if count == 0 => SessionTargetStateV1::Empty,
-                (_, Some((true, _))) => SessionTargetStateV1::Ready,
-                (_, None) => SessionTargetStateV1::Loading,
+            let state = match ssh.map(|s| s.status) {
+                Some(SshConnectionStatus::Offline) => SessionTargetStateV1::Offline,
+                Some(SshConnectionStatus::Connecting | SshConnectionStatus::Recovering) => SessionTargetStateV1::Loading,
+                _ if target.id.is_local() && count == 0 && observed == SessionTargetStateV1::Empty
+                    && snapshot.local_discovery == SessionDiscoveryStatus::Loading => SessionTargetStateV1::Loading,
+                _ => observed,
             };
+            check_structure |= matches!(state, SessionTargetStateV1::Empty | SessionTargetStateV1::Ready);
             let stale = count > 0 && !matches!(state, SessionTargetStateV1::Ready | SessionTargetStateV1::Empty);
             let message = match state {
                 SessionTargetStateV1::Loading => Some("Loading Sessions…"),
@@ -822,6 +1021,11 @@ impl ControlCenterService {
         session_groups.sort_by_key(|g| (g.id != "local", g.title.clone(), g.id.clone()));
         let target = self.targets.ssh_targets().into_iter().next();
         let mut connections = self.targets.connections();
+        if let Ok(rotations) = super::session_store::ssh_setup::SshKeyRotation::current(
+            self.lifecycle.operation_store(), &connections.machines,
+        ) {
+            connections.previous_ssh_keys = rotations.iter().map(|record| record.summary()).collect();
+        }
         for machine in &connections.machines {
             use crate::ssh_connection_manager::SshConnectionStatus;
             let observed = self.ssh_connections.current_status_change(&machine.id);
@@ -832,23 +1036,52 @@ impl ControlCenterService {
                 Some(SshConnectionStatus::Offline) => ControlConnectionStatusV1::Offline,
                 None => ControlConnectionStatusV1::Inactive,
             };
+            let generation = observed.as_ref().and_then(|observation| observation.generation);
+            let (active_address, address_errors) = self.ssh_connections.address_status(&machine.id, generation).await;
+            let connection = generation.and_then(|generation| self.ssh_connections.observed_connection(&machine.id, generation));
             let route = match observed.and_then(|v| v.route) {
                 Some(SshRouteKind::Lan) => Some(ControlConnectionRouteV1::Lan),
                 Some(SshRouteKind::Wan) => Some(ControlConnectionRouteV1::Wan),
                 _ => None,
             };
+            let manual = status != ControlConnectionStatusV1::Connected
+                && self.targets.get(&machine.id).is_some_and(|target| !target.ssh_connection_requested());
+            let needs_key = machine.identity.as_ref().is_some_and(|key| self.ssh_connections.waiting_for_host(
+                key, &machine.id, &machine.destination,
+                machine.route_profile.as_ref().and_then(|profile| profile.0.managed_host_key()),
+            ));
+            let piv_unlocked = !needs_key && machine.identity.as_ref().is_some_and(|key| key.source == polar_ssh::AgentSource::Piv);
+            let waiting_for_key = !manual && status != ControlConnectionStatusV1::Connected && needs_key;
             let label = match status {
+                _ if manual => "Automatic connection is off",
+                _ if waiting_for_key => "Waiting for key unlock",
                 ControlConnectionStatusV1::Connected => "Connected",
                 ControlConnectionStatusV1::Connecting => "Connecting",
                 ControlConnectionStatusV1::Recovering => "Reconnecting",
                 ControlConnectionStatusV1::Offline => "Offline",
                 _ => "Not connected",
             };
+            let mut description = format!("{}: SSH {}", machine.display_name, label.to_lowercase());
+            if let Some(path) = route {
+                description.push_str(match path { ControlConnectionRouteV1::Lan => " via LAN", ControlConnectionRouteV1::Wan => " via WAN" });
+                if let Some((Some(address), _)) = &connection { description.push_str(&format!(" · {address}")); }
+            } else if let Some(jump) = active_address.and_then(|index| machine.route_profile.as_ref()?.0.addresses()
+                    .get(index)?.jump_host_id.clone()) {
+                let name = connections.machines.iter().find(|host| host.id == jump)
+                    .map(|host| host.display_name.as_str()).unwrap_or(&jump);
+                description.push_str(&format!(" via {name}"));
+            }
+            let negotiated_algorithms = (status == ControlConnectionStatusV1::Connected).then(|| {
+                let (_, algorithms) = connection.unwrap_or_default();
+                ssh_algorithm_rows(&algorithms)
+            });
             connections.machine_statuses.push(polar_station_protocol::MachineConnectionStatusV1 {
+                waiting_for_key, piv_unlocked, active_address,address_errors,
+                negotiated_algorithms,
                 id: machine.id.clone(),
                 connection: ControlConnectionProjectionV1 {
                     label: label.into(), route, status,
-                    accessibility_label: format!("{}: SSH {}", machine.display_name, label.to_lowercase()),
+                    accessibility_label: description,
                 },
             });
         }
@@ -886,7 +1119,7 @@ impl ControlCenterService {
             ),
             action(
                 "presentation.inbox.toggle",
-                "Inbox",
+                "Columbus",
                 ControlActionRole::Toggle,
             ),
             action("resources.open", "Settings", ControlActionRole::Secondary),
@@ -941,6 +1174,7 @@ impl ControlCenterService {
         let attention_badge = badge_for(attention.iter().map(|(_, attention)| attention));
         #[allow(unused_mut)]
         let mut sessions = wire_session_library(&library);
+        self.lifecycle.annotate_placements(&mut sessions.rows).await;
         #[cfg(feature = "codex-control")]
         let agent_sessions = if let Some(codex) = self.codex.get() { codex.session_catalog(&mut sessions.rows).await } else { Vec::new() };
         #[cfg(not(feature = "codex-control"))]
@@ -954,7 +1188,9 @@ impl ControlCenterService {
         #[cfg(not(feature = "codex-control"))]
         let codex_endpoints = Vec::new();
         ControlCenterProjectionV1 {
+            terminal_aliases: Vec::new(),
             target_tools_inspection: true,
+            check_session_structure: check_structure,
             codex_endpoint_states,
             agent_sessions,
             schema_version: 1,
@@ -1073,30 +1309,88 @@ impl ControlCenterService {
         });
     }
 
-    fn schedule_target_recovery(&self, target: WorkspaceSshTarget) {
-        let ssh_connections = self.ssh_connections.clone();
-        let provider = self.session_fact_provider.clone();
-        let cache = self.session_facts.clone();
-        let state_events = self.state_events.clone();
-        let lifecycle = self.lifecycle.clone();
-        tokio::spawn(async move {
-            ssh_connections.retire(&target.target_id).await;
-            // Registry changes are explicit invalidations, including targets
-            // configured after the runtime's initial target scan.
-            if let Ok(target_id) = ExecutionTargetId::new(target.target_id.clone()) {
-                lifecycle.request_refresh(target_id);
+    async fn save_connection(
+        &self, expected_revision: String, change: ConnectionChangeV1,
+        before: polar_station_protocol::ConnectionsProjectionV1,
+        verified_host: Option<polar_ssh::SshHostIdentity>,
+    ) -> Result<(), ControlCenterErrorV1> {
+        use super::session_store::ssh_setup::SshKeyRotation;
+        if before.revision != expected_revision {
+            return Err(control_error("target_update_failed", "Connections changed in another window. Reload before saving."));
+        }
+        let machine = match &change {
+            ConnectionChangeV1::SaveMachine { machine } if verified_host.is_some() => Some(machine),
+            _ => None,
+        };
+        let registrations = self.targets.ssh_registrations();
+        let rotation = machine.and_then(|machine| before.machines.iter()
+            .find(|old| old.id == machine.id).and_then(|old| SshKeyRotation::between(old, machine)));
+        let observation = verified_host.map(super::target_identity::ssh_observation);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let private_binding = self.private_binding_change(&change, &before)?;
+        let targets = self.targets.clone();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if let Some((id, binding)) = private_binding {
+                return targets.update_connection_with(&expected_revision, change, observation, |persist| {
+                    polar_ssh::with_private_key_binding(&id, binding.as_ref(), persist)
+                });
             }
-            refresh_section_projection(
-                &*provider,
-                &cache,
-                &state_events,
-                SessionSection::Remote,
-                "target_configuration",
-            )
-            .await;
-        });
+            targets.update_connection_with(&expected_revision, change, observation, |persist| persist())
+        }).await
+            .map_err(|_| control_error("target_update_failed", "Connection update did not complete."))?
+            .map_err(|error| control_error("target_update_failed", error.to_string()))?;
+        if let Some(Err(error)) = rotation.map(|rotation| rotation.record(self.lifecycle.operation_store())) {
+            tracing::warn!(%error, "Could not record previous SSH key after saving its replacement");
+        }
+        self.reconcile_ssh_connections(registrations).await;
+        self.session_fact_provider.request_refresh();
+        self.schedule_projection_refresh("connections_updated");
+        self.state_events.publish(ApplicationStateApiV1::ControlCenterV1);
+        self.state_events.publish(ApplicationStateApiV1::ResourcesV1);
+        Ok(())
+    }
+
+    async fn reconcile_ssh_connections(&self, before: HashMap<String, SshRegistration>) {
+        let after = self.targets.ssh_registrations();
+        // An old worker can reacquire its jump. Stop dependents first, including
+        // removed targets, before allowing new workers to use the same IDs.
+        for via_jump in [true, false] {
+            for (id, old) in &before {
+                if old.via_jump == via_jump && after.get(id).is_none_or(|new| new.revision != old.revision) {
+                    self.ssh_connections.retire(id).await;
+                }
+            }
+        }
+        for (id, new) in after {
+            if !new.requested || before.get(&id).is_some_and(|old| old.revision == new.revision && old.requested) {
+                continue;
+            }
+            let Some(target) = self.targets.get(&id) else { continue };
+            if target.configuration_revision() != new.revision {
+                continue;
+            }
+            if let Err(error) = target.ensure_resource_supervisor(&self.ssh_connections) {
+                tracing::warn!(target_id = %id, %error, "Could not start updated SSH connection");
+            }
+            if let Ok(target_id) = ExecutionTargetId::new(id) {
+                self.lifecycle.request_refresh(target_id);
+            }
+        }
     }
 }
+pub(super) fn ssh_algorithm_rows(algorithms: &polar_ssh::NegotiatedSshAlgorithms) -> String {
+    const UNREPORTED: &str = "Not reported";
+    let exchange = algorithms.key_exchange.as_deref().unwrap_or(UNREPORTED);
+    let outgoing = algorithms.client_to_server_cipher.as_deref().unwrap_or(UNREPORTED);
+    let incoming = algorithms.server_to_client_cipher.as_deref().unwrap_or(UNREPORTED);
+    if outgoing == incoming {
+        format!("Key exchange · {exchange}\nCipher · {outgoing}")
+    } else {
+        format!("Key exchange · {exchange}\nCipher to host · {outgoing}\nCipher from host · {incoming}")
+    }
+}
+
 pub(super) fn machine_connection_summary(
     connections: &polar_station_protocol::ConnectionsProjectionV1,
     fallback: ControlConnectionStatus,
@@ -1152,9 +1446,7 @@ pub(super) fn machine_connection_summary(
         None
     };
     ControlConnectionProjectionV1 {
-        accessibility_label: format!(
-            "SSH machines: {label}. Open Connections for individual machine status."
-        ),
+        accessibility_label: format!("SSH machines: {label}. Open Remote hosts."),
         label,
         route,
         status,

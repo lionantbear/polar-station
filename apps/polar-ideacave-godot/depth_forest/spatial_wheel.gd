@@ -62,7 +62,7 @@ func _ready() -> void:
 	resized.connect(_resize)
 	_resize()
 	initialized = true
-	_trace_state()
+	_publish_browser_state()
 	print("SPATIAL_WHEEL_READY sources=%d nodes=%d backend=%s display=%s" % [sources.size(),model.records.size(),layout.get("backend",""),DisplayServer.get_name()])
 
 func _read_sources()->bool:
@@ -187,7 +187,7 @@ func _place_sources() -> void:
 	width_grip.position = Vector2(wheel_width+51,90)
 	width_grip.size = Vector2(8,size.y-145)
 	queue_redraw()
-	_trace_state()
+	_publish_browser_state()
 
 func select_source(index: int, animate: bool = true) -> void:
 	index = clampi(index,0,sources.size()-1)
@@ -198,7 +198,7 @@ func select_source(index: int, animate: bool = true) -> void:
 	if animate:
 		transition = create_tween()
 		transition.set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT)
-		transition.finished.connect(_trace_state)
+		transition.finished.connect(_publish_browser_state)
 		transition.tween_method(func(value: float):
 			wheel_value = value
 			_place_sources(),wheel_value,float(index),0.36)
@@ -218,7 +218,7 @@ func select_source(index: int, animate: bool = true) -> void:
 
 func step_source(delta: int) -> void:
 	select_source(active_index+delta)
-	_trace_state()
+	_publish_browser_state()
 
 func wheel_step(delta: int, factor: float = 1.0) -> void:
 	# Discrete events represent one detent regardless of acceleration factor.
@@ -236,22 +236,8 @@ func wheel_step(delta: int, factor: float = 1.0) -> void:
 func needs_continuous_frames() -> bool:
 	return is_visible_in_tree() and transition != null and transition.is_valid() and transition.is_running()
 
-func _trace_state() -> void:
-	var path := OS.get_environment("POLAR_LAB_STATE_PATH")
-	if path.is_empty() or sources.is_empty(): return
-	var state := {"ready": initialized,"active_index": active_index,"wheel_value": wheel_value,
-		"active_source": sources[active_index].id,"selected_id": navigation.selected_id,
-		"zoom": tree_zoom,"pan": [tree_pan.x,tree_pan.y],"continuous_frames": needs_continuous_frames(),
-		"size": [size.x,size.y],"sources": [],"nodes": [],"reader_visible": reader.visible if is_instance_valid(reader) else false}
-	for i in plaques.size():
-		var card = plaques[i]
-		var rectangle: Rect2 = card.get_global_rect()
-		state.sources.append({"index": i,"id": sources[i].id,"point": [rectangle.get_center().x,rectangle.get_center().y],"visible": card.visible})
-	for key in cards:
-		var rectangle: Rect2 = cards[key].get_global_rect()
-		state.nodes.append({"key": key,"id": layout.items[key].node_id,"point": [rectangle.get_center().x,rectangle.get_center().y]})
-	var file := FileAccess.open(path,FileAccess.WRITE)
-	if file: file.store_string(JSON.stringify(state))
+func _publish_browser_state() -> void:
+	pass
 
 func _rebuild_tree() -> void:
 	var root := str(sources[active_index].id)
@@ -321,7 +307,7 @@ func _place_tree() -> void:
 		card.refresh()
 		screen_positions[key] = center
 	queue_redraw()
-	_trace_state()
+	_publish_browser_state()
 
 func _resize() -> void:
 	if not is_instance_valid(footer): return

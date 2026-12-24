@@ -5,7 +5,63 @@ use polar_station_settings::CodexControlSettingsV1;
 use serde::{Deserialize, Serialize};
 
 pub const CODEX_CONTROL_API_VERSION: u16 = 2;
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "peer_event", rename_all = "snake_case")]
+pub enum CodexPeerEvent {
+    ConversationChanged { endpoint_id: String, thread_id: String },
+}
+
 pub const CODEX_INPUT_MAX_BYTES: usize = 16 * 1024;
+pub const CODEX_COMPLETION_REPLY_ITEM_LIMIT: usize = 32;
+
+pub use polar_station_settings::{CodexRunOptionsV1, CodexSessionTemplateV1};
+
+/// Only displayable settings cross the desktop boundary.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexProfileChoiceV1 {
+    pub name: String,
+    pub revision: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub context_window: Option<u64>,
+    pub web_search: Option<String>,
+    pub apps: Option<bool>,
+    #[serde(default)]
+    pub catalog_bound: bool,
+    pub efforts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexProfilesV1 {
+    pub choices: Vec<CodexProfileChoiceV1>,
+    pub remembered: Option<String>,
+    pub errors: std::collections::BTreeMap<String, String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodexCatalogChoiceV1 {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CodexRunCatalogV1 {
+    Providers { default_id: String, choices: Vec<CodexCatalogChoiceV1> },
+    Models {
+        choices: Vec<CodexCatalogChoiceV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<CodexModelSelectionV1>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexModelSelectionV1 {
+    ProviderDefault,
+    Explicit,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -53,12 +109,18 @@ pub enum CodexActivityV1 {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexThreadMetadataV1 {
     pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_url: Option<String>,
     pub cwd: Option<String>,
     pub created_at: Option<i64>,
     pub updated_at: Option<i64>,
     pub parent_thread_id: Option<String>,
     pub agent_role: Option<String>,
     pub agent_nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_permission: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +187,7 @@ pub struct CodexLoadedThreadV1 {
 pub enum CodexCommandV1 {
     GetUi,
     StartLocalServer { endpoint_id:String },
+    CheckEndpoint { endpoint_id: String },
     GetSettings,
     GetTelegramStatus,
     SetupCurrentTelegram {
@@ -152,9 +215,18 @@ pub enum CodexCommandV1 {
         working_directory: Option<String>,
         #[serde(default)]
         yolo: bool,
+        #[serde(default, skip_serializing_if = "CodexRunOptionsV1::is_empty")]
+        options: CodexRunOptionsV1,
     },
     /// Observe and resume an existing original Thread, without a terminal.
-    OpenThread { endpoint_id: String, thread_id: String, #[serde(default)] yolo: bool },
+    OpenThread {
+        endpoint_id: String,
+        thread_id: String,
+        #[serde(default)]
+        yolo: bool,
+        #[serde(default, skip_serializing_if = "CodexRunOptionsV1::is_empty")]
+        options: CodexRunOptionsV1,
+    },
     /// Submit visible text to exactly this original Thread; resume only when unloaded.
     SubmitThreadText { endpoint_id: String, thread_id: String, intent_id: String, text: String },
     GetThreadBinding { endpoint_id: String, thread_id: String },
@@ -164,7 +236,19 @@ pub enum CodexCommandV1 {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         file_reference: Option<String>,
     },
+    ReadThreadPage {
+        endpoint_id: String,
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        before: Option<polar_station_session::ConversationCursor>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        watch: bool,
+    },
+    UpgradeHistory { endpoint_id: String, thread_id: String, expected_revision: String },
     ReadHistoryDetail { endpoint_id: String, thread_id: String },
+    ReadRunProfiles { endpoint_id: String, model_provider: String, cwd: String, thread_id: Option<String> },
+    ReadRunCatalog { endpoint_id: String, model_provider: Option<String> },
     RenameThread { endpoint_id: String, thread_id: String, name: String },
     ReadDirectory { endpoint_id: String, path: String },
     /// Read persisted history from one endpoint without loading any Thread.
@@ -191,10 +275,26 @@ pub enum CodexCommandV1 {
     },
     ReleaseThread { binding_id: String, expected_revision: u64, turn_id: Option<String> },
     GetBindings,
+    /// Resolve only the selected original Session. Two matches signal a conflict.
+    GetSessionBindings {
+        target_id: String,
+        session_id: String,
+        managed_reference: Option<String>,
+        thread_id: Option<String>,
+    },
     GetCompletions {
         endpoint_id: Option<String>,
         before: Option<CodexCompletionCursor>,
         limit: u16,
+    },
+    GetCompletion {
+        completion_id: String,
+    },
+    ReadCompletionReply {
+        completion_id: String,
+        endpoint_id: String,
+        execution_target_id: String,
+        cursor: Option<CodexCompletionReplyCursorV1>,
     },
     GetBinding {
         binding_id: String,
@@ -254,6 +354,13 @@ impl CodexCommandV1 {
                 Ok(())
             }
             Self::GetUi | Self::GetSettings | Self::GetBindings | Self::GetTelegramStatus => Ok(()),
+            Self::GetSessionBindings { target_id, session_id, managed_reference, thread_id } => {
+                validate_stable_identifier(target_id, "Codex target")?;
+                validate_stable_identifier(session_id, "Codex Session")?;
+                if let Some(id) = managed_reference { validate_stable_identifier(id, "Managed Session")?; }
+                if let Some(id) = thread_id { validate_stable_identifier(id, "Codex Thread ID")?; }
+                Ok(())
+            }
             Self::SetupCurrentTelegram {
                 allowed_sender_id, ..
             } => {
@@ -276,6 +383,25 @@ impl CodexCommandV1 {
                     return Err(ProtocolValidationError::InvalidIdentifier("Host port"));
                 }
                 pairing.validate()
+            }
+            Self::GetCompletion { completion_id } => {
+                validate_stable_identifier(completion_id, "Codex completion")
+            }
+            Self::ReadCompletionReply {
+                completion_id,
+                endpoint_id,
+                execution_target_id,
+                cursor,
+            } => {
+                validate_stable_identifier(completion_id, "Codex completion")?;
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                validate_stable_identifier(execution_target_id, "Execution target")?;
+                if cursor.as_ref().is_some_and(|cursor| !cursor.is_valid()) {
+                    return Err(ProtocolValidationError::InvalidIdentifier(
+                        "Codex reply cursor",
+                    ));
+                }
+                Ok(())
             }
             Self::GetCompletions {
                 endpoint_id,
@@ -312,7 +438,26 @@ impl CodexCommandV1 {
                 }
                 Ok(())
             }
-            Self::StartThread { endpoint_id, name, working_directory, .. } => {
+            Self::ReadRunProfiles { endpoint_id, model_provider, cwd, thread_id } => {
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                validate_stable_identifier(model_provider, "Codex model provider")?;
+                if let Some(id) = thread_id {
+                    validate_stable_identifier(id, "Codex Thread ID")?;
+                } else if !cwd.starts_with('/') || cwd.len() > 4096 || cwd.chars().any(char::is_control) {
+                    return Err(ProtocolValidationError::InvalidIdentifier("Profile working directory"));
+                }
+                Ok(())
+            }
+            Self::ReadRunCatalog { endpoint_id, model_provider } => {
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                if let Some(provider) = model_provider {
+                    validate_stable_identifier(provider, "Codex model provider")?;
+                }
+                Ok(())
+            }
+            Self::StartThread { endpoint_id, name, working_directory, options, .. } => {
+                options.validate().map_err(|_| ProtocolValidationError::InvalidControlCenterCommand)?;
+                if options.fork { return Err(ProtocolValidationError::InvalidControlCenterCommand); }
                 validate_stable_identifier(endpoint_id, "Codex endpoint")?;
                 if name.as_ref().is_some_and(|v| v.trim().is_empty() || v.len() > 256 || v.chars().any(char::is_control)) {
                     return Err(ProtocolValidationError::InvalidIdentifier("thread name"));
@@ -322,11 +467,29 @@ impl CodexCommandV1 {
                 }
                 Ok(())
             }
-            Self::OpenThread { endpoint_id, thread_id, .. }
-            | Self::GetThreadBinding { endpoint_id, thread_id }
+            Self::UpgradeHistory { endpoint_id, thread_id, expected_revision } => {
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                if uuid::Uuid::parse_str(thread_id).is_err() || expected_revision.len() != 64
+                    || !expected_revision.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(ProtocolValidationError::InvalidControlCenterCommand);
+                }
+                Ok(())
+            }
+            Self::OpenThread { endpoint_id, thread_id, options, .. } => {
+                options.validate().map_err(|_| ProtocolValidationError::InvalidControlCenterCommand)?;
+                validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                validate_stable_identifier(thread_id, "Codex Thread ID")
+            }
+            Self::GetThreadBinding { endpoint_id, thread_id }
             | Self::ReadThread { endpoint_id, thread_id, .. }
+            | Self::ReadThreadPage { endpoint_id, thread_id, .. }
             | Self::ReadHistoryDetail { endpoint_id, thread_id } => {
                 validate_stable_identifier(endpoint_id, "Codex endpoint")?;
+                if let Self::ReadThreadPage { turn_id: Some(turn), watch, .. } = self {
+                    if *watch || turn.is_empty() || turn.len() > 256 || turn.chars().any(char::is_control) {
+                        return Err(ProtocolValidationError::InvalidIdentifier("conversation turn"));
+                    }
+                }
                 if let Self::ReadThread { file_reference: Some(path), .. } = self {
                     if path.is_empty() || path.len() > 16384 || path.chars().any(char::is_control) {
                         return Err(ProtocolValidationError::InvalidIdentifier("source file reference"));
@@ -343,7 +506,8 @@ impl CodexCommandV1 {
                 }
                 Ok(())
             }
-            Self::StartLocalServer { endpoint_id } | Self::ListLoaded { endpoint_id } => {
+            Self::StartLocalServer { endpoint_id } | Self::CheckEndpoint { endpoint_id }
+            | Self::ListLoaded { endpoint_id } => {
                 validate_stable_identifier(endpoint_id, "Codex endpoint")
             }
             Self::Bind {
@@ -453,18 +617,25 @@ pub enum CodexResultV1 {
         completions: Vec<CodexCompletionProjectionV1>,
         next_before: Option<CodexCompletionCursor>,
     },
+    CompletionReply {
+        page: CodexCompletionReplyPageV1,
+    },
     TelegramStatus {
         status: CodexChannelStatusV1,
     },
     Settings {
         settings: CodexControlSettingsV1,
     },
+    EndpointReady,
     Thread {
         thread: CodexHistoryThreadV1,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         resolved_file_reference: Option<String>,
     },
+    ThreadPage { page: polar_station_session::ConversationPage },
     HistoryDetail { detail: CodexHistoryDetailV1 },
+    RunProfiles { profiles: CodexProfilesV1 },
+    RunCatalog { catalog: CodexRunCatalogV1 },
     Directories { paths: Vec<String> },
     History {
         threads: Vec<CodexHistoryThreadV1>,
@@ -489,6 +660,14 @@ pub enum CodexResultV1 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexHistoryThreadV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub source_path: Option<String>,
     #[serde(default)]
@@ -497,6 +676,8 @@ pub struct CodexHistoryThreadV1 {
     pub display_name: String,
     pub cwd: String,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recency_at: Option<i64>,
     pub status: String,
 }
 
@@ -506,6 +687,131 @@ pub struct CodexCompletionProjectionV1 {
     pub completion: CodexCompletion,
     pub deliveries: Vec<CodexDeliveryProjectionV1>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexCompletionReplyCursorV1 {
+    pub provider_cursor: Option<String>,
+    pub item_index: u8,
+    pub byte_offset: u32,
+}
+
+impl CodexCompletionReplyCursorV1 {
+    fn is_valid(&self) -> bool {
+        usize::from(self.item_index) < CODEX_COMPLETION_REPLY_ITEM_LIMIT
+            && self.provider_cursor.as_ref().is_none_or(|cursor| {
+                !cursor.is_empty() && cursor.len() <= 1024 && !cursor.chars().any(char::is_control)
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexCompletionReplyPageV1 {
+    pub parts: Vec<CodexCompletionReplyPartV1>,
+    pub next: Option<CodexCompletionReplyCursorV1>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexCompletionReplyPartV1 {
+    pub text: String,
+    pub continues_message: bool,
+}
+
+/// Identical destination for a mobile completion notification and a bound
+/// Session row. This identifies the original conversation, not an access grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CodexMobileSessionV1 {
+    owner_host_id: String,
+    endpoint_id: String,
+    thread_id: String,
+    binding_id: String,
+    binding_revision: u64,
+}
+
+impl From<&CodexStateV1> for CodexMobileSessionV1 {
+    fn from(state: &CodexStateV1) -> Self {
+        let binding = &state.binding;
+        Self {
+            owner_host_id: binding.owner_host_id.clone(),
+            endpoint_id: binding.endpoint_id.clone(),
+            thread_id: binding.thread_id.clone(),
+            binding_id: binding.binding_id.clone(),
+            binding_revision: binding.revision,
+        }
+    }
+}
+
+impl From<&CodexCompletionProjectionV1> for CodexMobileSessionV1 {
+    fn from(notice: &CodexCompletionProjectionV1) -> Self {
+        let origin = &notice.completion.origin;
+        Self {
+            owner_host_id: origin.owner_host_id.clone(),
+            endpoint_id: origin.endpoint_id.clone(),
+            thread_id: origin.thread_id.clone(),
+            binding_id: origin.binding_id.clone(),
+            binding_revision: origin.binding_revision,
+        }
+    }
+}
+
+impl CodexMobileSessionV1 {
+    pub fn read_history(
+        &self,
+        request_id: String,
+    ) -> Result<CodexRequestEnvelopeV1, ProtocolValidationError> {
+        self.request(
+            request_id,
+            CodexCommandV1::ReadHistoryDetail {
+                endpoint_id: self.endpoint_id.clone(),
+                thread_id: self.thread_id.clone(),
+            },
+        )
+    }
+
+    /// Prepare a reply against fresh Host state. The executing Host must still
+    /// authorize the caller and validate the binding revision on submission.
+    pub fn queue_reply(
+        &self,
+        current: &CodexStateV1,
+        intent_id: String,
+        text: String,
+    ) -> Result<CodexRequestEnvelopeV1, ProtocolValidationError> {
+        if *self != Self::from(current) || !current.can_queue {
+            return Err(ProtocolValidationError::InvalidIdentifier(
+                "mobile Codex reply destination",
+            ));
+        }
+        self.request(
+            intent_id.clone(),
+            CodexCommandV1::QueueText {
+                binding_id: self.binding_id.clone(),
+                expected_revision: self.binding_revision,
+                intent_id,
+                text,
+            },
+        )
+    }
+
+    fn request(
+        &self,
+        request_id: String,
+        command: CodexCommandV1,
+    ) -> Result<CodexRequestEnvelopeV1, ProtocolValidationError> {
+        let request = CodexRequestEnvelopeV1 {
+            protocol_version: PROTOCOL_VERSION,
+            api: CodexApiV1::CodexV1,
+            request_id,
+            owner_host_id: self.owner_host_id.clone(),
+            command,
+        };
+        request.validate()?;
+        Ok(request)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodexDeliveryProjectionV1 {
@@ -557,11 +863,21 @@ impl CodexResponseEnvelopeV1 {
 /// Read-only text for the selected history row. Never a generated summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexHistoryDetailV1 {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<HistoryUpgradeV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_revision: Option<String>,
     pub thread: CodexHistoryThreadV1,
     pub turn_id: Option<String>,
     pub turn_status: Option<String>,
     pub user_text: Option<String>,
     pub assistant_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryUpgradeV1 {
+    Ready, Busy, Unsupported, Upgraded, Failed, Unknown,
 }
 
 

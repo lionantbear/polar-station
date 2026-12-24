@@ -10,9 +10,9 @@ public struct CodexEndpointsView: View {
     let close: @MainActor () -> Void
     let machineID: String?
     let initialEndpoint: String?
+    let startAdding: Bool
     let embedded: Bool
     let onEditingChanged: @MainActor (Bool) -> Void
-    @State private var draftEnabled = false
     @State private var settings = CodexControlSettingsV1()
     @State private var draft = CodexEndpointSettingsV1()
     @State private var owner = ""
@@ -21,24 +21,24 @@ public struct CodexEndpointsView: View {
     @State private var loaded = false
     @State private var busy = false
     @State private var error: String?
+    @State private var checkMessage: String?
     @State private var removal = false
-    public init(interaction: ConnectionsInteraction, consume: @escaping @MainActor ([ConnectionsInteraction.Effect]) -> Void, request: @escaping CodexRequestHandler, machines: [MachineConnectionV1], machineID: String? = nil, initialEndpoint: String? = nil, embedded: Bool = false, onEditingChanged: @escaping @MainActor (Bool) -> Void = { _ in }, close: @escaping @MainActor () -> Void) {
+    public init(interaction: ConnectionsInteraction, consume: @escaping @MainActor ([ConnectionsInteraction.Effect]) -> Void, request: @escaping CodexRequestHandler, machines: [MachineConnectionV1], machineID: String? = nil, initialEndpoint: String? = nil, embedded: Bool = false, startAdding: Bool = false, onEditingChanged: @escaping @MainActor (Bool) -> Void = { _ in }, close: @escaping @MainActor () -> Void) {
         self.interaction = interaction; self.consume = consume
-        self.request = request; self.machines = machines; self.machineID = machineID; self.initialEndpoint = initialEndpoint; self.embedded = embedded; self.close = close; self.onEditingChanged = onEditingChanged
+        self.startAdding = startAdding; self.request = request; self.machines = machines; self.machineID = machineID; self.initialEndpoint = initialEndpoint; self.embedded = embedded; self.close = close; self.onEditingChanged = onEditingChanged
     }
     public var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             scrolling {
             VStack(alignment: .leading, spacing: 12) {
-                Picker("App-server", selection: Binding(get: { existing ? draft.id : "" }, set: { id in
+                if initialEndpoint == nil && !startAdding { Picker("App-server", selection: Binding(get: { existing ? draft.id : "" }, set: { id in
                     if let endpoint = settings.endpoints.first(where: { $0.id == id }) { draft = endpoint; existing = true }
                 })) {
                     Text("Select app-server").tag("")
                     ForEach(settings.endpoints.filter { machineID == nil || $0.execution_target_id == machineID }, id: \.id) { Text($0.id).tag($0.id) }
-                }.disabled(editing || busy)
+                }.disabled(editing || busy) }
                 if editing {
                 Form {
-                    Toggle("Enable Codex control and monitoring", isOn: $draftEnabled)
                     TextField("Endpoint ID", text: $draft.id).disabled(existing)
                     Picker("Machine", selection: $draft.execution_target_id) {
                         Text("Local").tag("local")
@@ -72,7 +72,8 @@ public struct CodexEndpointsView: View {
                             Text(draft.id).font(.headline)
                             LabeledContent("Connection", value: draft.control_mode)
                             LabeledContent("Socket", value: draft.socket_path)
-                            Text("Connection is checked when a session uses this app-server.").font(.caption).foregroundStyle(.secondary)
+                            Button("Check connection") { Task { await checkEndpoint() } }.disabled(busy)
+                            if let checkMessage { Text(checkMessage).font(.caption).textSelection(.enabled) }
                         } else { Text("Select an app-server to view its connection, or add one.").foregroundStyle(.secondary) }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -99,8 +100,7 @@ public struct CodexEndpointsView: View {
         }.padding(machineID == nil ? 20 : 0).frame(minWidth: machineID == nil ? 710 : 0)
         .task { await load() }
         .onChange(of: editing) { onEditingChanged($0) }
-        .onChange(of: draft) { _ in if editing { interaction.draftCodex(draft, enabled: draftEnabled) } }
-        .onChange(of: draftEnabled) { _ in if editing { interaction.draftCodex(draft, enabled: draftEnabled) } }
+        .onChange(of: draft) { _ in if editing { interaction.draftCodex(draft) } }
         .onChange(of: interaction.state?.editing) { value in
             editing = value == true && interaction.state?.codex_draft != nil
             if !editing { refreshSelection() }
@@ -135,17 +135,31 @@ public struct CodexEndpointsView: View {
             settings = value; owner = response.ownerHostID; interaction.codexSnapshot(value, owner: owner); loaded = true
             if let retained = interaction.state?.codex_draft {
                 draft = retained
-                draftEnabled = interaction.state?.codex_enabled ?? false
                 existing = value.endpoints.contains { $0.id == retained.id }
                 editing = true
                 onEditingChanged(true)
-            } else { reset() }
+            } else { reset(); if startAdding { begin(id:nil) } }
         } catch { self.error = error.localizedDescription }
+    }
+    @MainActor private func checkEndpoint() async {
+        guard !busy, existing else { return }
+        let id = draft.id
+        busy = true; checkMessage = "Checking…"
+        defer { busy = false }
+        do {
+            let response = try await request(nil, .checkEndpoint(endpoint:id))
+            guard draft.id == id else { return }
+            switch response.result {
+            case .endpointReady: checkMessage = "Connected"
+            case .error(let reason): checkMessage = reason
+            default: checkMessage = "The host did not confirm the connection."
+            }
+        } catch { if draft.id == id { checkMessage = error.localizedDescription } }
     }
     private func begin(id: String?) {
         interaction.beginCodex(machine: machineID ?? draft.execution_target_id, id: id)
         guard let value = interaction.state?.codex_draft else { return }
-        draft = value; draftEnabled = interaction.state?.codex_enabled ?? false
+        draft = value
         existing = id != nil; editing = true; error = nil
     }
     private func refreshSelection() {
@@ -154,7 +168,7 @@ public struct CodexEndpointsView: View {
     }
     private func save() {
         guard !busy, loaded else { return }
-        interaction.draftCodex(draft, enabled: draftEnabled)
+        interaction.draftCodex(draft)
         consume(interaction.action("save"))
     }
 }

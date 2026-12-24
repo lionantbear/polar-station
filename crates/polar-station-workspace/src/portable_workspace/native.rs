@@ -1,45 +1,30 @@
 //! Local-only native file adapters. No native structure is sent to a Host.
 use super::*;
-use polar_station_protocol::{PaneContentBindingV1, PolarConnectionV1, PortableHostV1};
+use crate::workspace_settings as settings;
+use polar_station_protocol::{PaneContentBindingV1, PolarConnectionV1};
 use serde_json::{json, Value};
+use crate::control_center::native_action::{tab_group, tab_list, visible_numbers, ListTab, TabGroupAction};
 
-#[derive(Deserialize, Serialize)]
-struct SavedWorkspace {
-    id: String,
-    name: String,
-    selected_tab_id: String,
-    managed_terminal_font_size_points: u8,
-    tabs: Vec<SavedTab>,
-    #[serde(default)]
-    portable_hosts: Option<Vec<PortableHostV1>>,
-    #[serde(default)]
-    portable_source_workspace_id: Option<String>,
-}
-#[derive(Deserialize, Serialize)]
-struct SavedTab {
-    id: String,
-    title: String,
-    #[serde(alias = "mode")]
-    display_mode: Mode,
-    main_pane_id: Option<String>,
-    #[serde(default)]
-    canonical_pane_ids: Vec<String>,
-    visual_pane_ids: Vec<String>,
-    #[serde(default)]
-    split_ratios: Option<Vec<f64>>,
-    panes: Vec<SavedPane>,
-}
-#[derive(Deserialize, Serialize)]
-struct SavedPane {
-    id: String,
-    execution_target_id: Option<String>,
-    tmux_session_id: Option<String>,
-    content: Option<StationPaneContentV1>,
-    source: Option<TerminalSourceV1>,
-}
+use crate::schema::native::{SavedPane, SavedWorkspace};
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Request {
+    TabNumbers { folded: Vec<bool>, expanded: bool, selected: Option<usize> },
+    TabList { tabs: Vec<ListTab>, selected: String, expanded: bool, query: String },
+    TabGroup {
+        folded: Vec<bool>,
+        selected: usize,
+        expanded: bool,
+        #[serde(flatten)]
+        operation: TabGroupAction,
+    },
+    WorkspaceDirectory { catalog: Value },
+    WorkspaceFont { workspace_id: String, points: i64 },
+    SetWorkspaceFont { catalog: Value, workspace_id: String, points: i64 },
+    WorkspaceDetails { catalog: Value, workspace_id: String },
+    EditWorkspaceDraft { workspace: Value, workspace_id: String, revision: u64, layout: settings::Layout, operation: settings::Operation },
+    UpdateWorkspace { catalog: Value, workspace_id: String, revision: u64, layout: settings::Layout },
     PrepareCatalog {catalog:Value},
     ProtectCatalog {catalog:Value,bundle:HostExportBundleV1,sources:Vec<TerminalSourceV1>},
     ResolveCatalog {catalog:Value,associations:Vec<HostImportAssociationV1>,#[serde(default)] polar_instances:Vec<PolarConnectionV1>},
@@ -82,8 +67,28 @@ pub enum Request {
 fn native(value: Value) -> Result<SavedWorkspace, String> {
     serde_json::from_value(value).map_err(|e| format!("Invalid native Workspace: {e}"))
 }
+
+
+
+
+
+
+
+
 pub fn dispatch(request: Request) -> Result<Value, String> {
     match request {
+        Request::TabNumbers { folded, expanded, selected } => Ok(json!(visible_numbers(&folded, expanded, selected))),
+        Request::TabList { tabs, selected, expanded, query } => Ok(json!(tab_list(&tabs, &selected, expanded, &query))),
+        Request::TabGroup { folded, selected, expanded, operation } => {
+            serde_json::to_value(tab_group(&folded, selected, expanded, operation)?)
+                .map_err(|error| error.to_string())
+        }
+        Request::WorkspaceDirectory { catalog } => settings::directory(&catalog),
+        Request::WorkspaceFont { workspace_id, points } => settings::font_preference(&workspace_id, points),
+        Request::SetWorkspaceFont { catalog, workspace_id, points } => settings::set_font(catalog, &workspace_id, points),
+        Request::WorkspaceDetails { catalog, workspace_id } => settings::detail(&catalog, &workspace_id),
+        Request::EditWorkspaceDraft { workspace, workspace_id, revision, layout, operation } => settings::edit(workspace, &workspace_id, revision, layout, operation),
+        Request::UpdateWorkspace { catalog, workspace_id, revision, layout } => settings::update(catalog, &workspace_id, revision, layout),
         Request::PrepareCatalog {catalog}=>{
             let workspaces=catalog.get("workspaces").and_then(Value::as_array).ok_or("Missing Workspace catalog")?;
             let mut bindings=Vec::new();let mut targets=BTreeSet::new();let mut sources=BTreeSet::new();let mut references=Vec::new();let mut panes=0;
@@ -297,13 +302,9 @@ pub fn dispatch(request: Request) -> Result<Value, String> {
                             view_id: view_id.clone(),
                             paths: idea_sources.get(&view_id).cloned().unwrap_or_default(),
                         },
-                        Some(StationPaneContentV1::SettingsText { field }) => Content::Settings {
-                            field: serde_json::to_value(field)
-                                .map_err(|e| e.to_string())?
-                                .as_str()
-                                .ok_or("Invalid Settings field")?
-                                .into(),
-                        },
+                        Some(StationPaneContentV1::FileBrowser { .. }) => Content::FileBrowser {},
+                        Some(StationPaneContentV1::SettingsPane {}) => Content::SettingsPane {},
+                        Some(StationPaneContentV1::SettingsText { field }) => Content::Settings { field },
                         Some(StationPaneContentV1::ToolSetup {
                             execution_target_id,
                             setup_id,
@@ -329,15 +330,11 @@ pub fn dispatch(request: Request) -> Result<Value, String> {
                         content,
                     });
                 }
-                let canonical_pane_ids = if tab.canonical_pane_ids.is_empty() {
-                    panes.iter().map(|p| p.id.clone()).collect()
-                } else {
-                    tab.canonical_pane_ids
-                };
+                let canonical_pane_ids = tab.canonical_pane_ids.unwrap_or_else(|| panes.iter().map(|p| p.id.clone()).collect());
                 tabs.push(Tab {
                     id: tab.id,
                     title: tab.title,
-                    display_mode: tab.display_mode,
+                    display_mode: tab.display_mode.or(tab.mode).ok_or("Missing display mode")?,
                     main_pane_id: tab.main_pane_id,
                     canonical_pane_ids,
                     visual_pane_ids: tab.visual_pane_ids,
@@ -473,8 +470,14 @@ pub fn dispatch(request: Request) -> Result<Value, String> {
                                 })
                             };
                         }
+                        Content::FileBrowser {} => {
+                            row["content"] = json!(StationPaneContentV1::FileBrowser { location: None });
+                        }
+                        Content::SettingsPane {} => {
+                            row["content"] = json!(StationPaneContentV1::SettingsPane {});
+                        },
                         Content::Settings { field } => {
-                            row["content"] = json!({"kind":"settings_text","field":field})
+                            row["content"] = json!(StationPaneContentV1::SettingsText { field: *field })
                         }
                         _ => {
                             row["content"] = json!(StationPaneContentV1::Unavailable {

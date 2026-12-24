@@ -51,6 +51,7 @@ pub struct Application<P> {
     open_request: Option<Value>,
     open_error: Option<String>,
     copy_completed: Option<String>,
+    microphone: Option<String>,
     output_mode: polar_dictate::DictateOutputMode,
     reference_policy: polar_dictate::ReferencePolicy,
     cleanup_preview: Option<Value>,
@@ -73,6 +74,7 @@ impl<P: Ports> Application<P> {
             open_request: None,
             open_error: None,
             copy_completed: None,
+            microphone: None,
             output_mode: Default::default(),
             reference_policy: Default::default(),
             cleanup_preview: None,
@@ -88,7 +90,11 @@ impl<P: Ports> Application<P> {
             .unwrap_or_default();
     }
     pub fn dispatch(&mut self, mut value: Value) -> Result<Value, String> {
-        if value["type"] == "retry_open" {
+        // The backend-ready event also refreshes history. It may race the native
+        // adapter receiving the failure of the initial open.
+        if value["type"] == "retry_open" || (value["type"] == "history_open"
+            && self.open_error.is_some()
+            && self.open_request.as_ref().is_some_and(|v| v["host_managed"] == true)) {
             value = self
                 .open_request
                 .clone()
@@ -480,12 +486,23 @@ impl<P: Ports> Application<P> {
                             .map_err(|_| "Invalid Dictate state; existing data retained")
                     })
                     .transpose()?;
-                let current = saved.as_ref().and_then(|s| s.current_ref.clone());
+                let mut current = saved.as_ref().and_then(|s| s.current_ref.clone());
                 let import = managed && saved.as_ref().is_none_or(|s| s.legacy_pending);
                 let mut engine = match saved {
                     Some(s) => Engine::restore(s)?,
                     None => Engine::default(),
                 };
+                // Read settings before touching migration state. During startup the
+                // endpoint reader can exist before a backend has been selected.
+                if managed {
+                    let value = self.ports.host().ok_or("Voice Host unavailable")?
+                        .request(json!({"op":"voice_settings"}))?;
+                    if let Ok(settings) = serde_json::from_value::<polar_dictate::VoiceSettings>(value) {
+                        self.output_mode = settings.mode();
+                        self.microphone = Some(settings.microphone);
+                        self.refresh_reference_policy();
+                    }
+                }
                 if import {
                     let result = (|| -> Result<(), String> {
                         let Some(legacy) = self.ports.exchange(&original_path, None, MAX_INPUT)?
@@ -497,6 +514,10 @@ impl<P: Ports> Application<P> {
                                 "Old Dictate drafts need recovery; original file retained"
                             })?;
                         let host = self.ports.host().ok_or("Voice Host unavailable")?;
+                        let preview = snapshot.entries.iter().rev().find(|entry| {
+                            matches!(entry.phase, super::Phase::Pending | super::Phase::Review)
+                                && !entry.text.trim().is_empty()
+                        }).map(|entry| entry.operation_id.clone());
                         for entry in snapshot.entries {
                             let entry: polar_dictate::LegacyInput = serde_json::from_value(
                                 serde_json::to_value(entry).map_err(|e| e.to_string())?,
@@ -511,6 +532,7 @@ impl<P: Ports> Application<P> {
                                 return Err("Some old drafts conflict with saved edits; both versions retained for recovery".into());
                             }
                         }
+                        if current.is_none() { current = preview; }
                         Ok(())
                     })();
                     self.legacy_pending = result.is_err();
@@ -572,16 +594,6 @@ impl<P: Ports> Application<P> {
                                 }
                             }
                             self.history.update_item(item);
-                        }
-                    }
-                    if let Some(host) = self.ports.host() {
-                        if let Ok(v) = host.request(json!({"op":"voice_settings"})) {
-                            if let Ok(settings) =
-                                serde_json::from_value::<polar_dictate::VoiceSettings>(v)
-                            {
-                                self.output_mode = settings.mode();
-                                self.refresh_reference_policy();
-                            }
                         }
                     }
                 }
@@ -649,6 +661,7 @@ impl<P: Ports> Application<P> {
                 vec![]
             }
             Some("refresh_settings") => {
+                self.microphone = None;
                 let value = self
                     .ports
                     .host()
@@ -657,6 +670,7 @@ impl<P: Ports> Application<P> {
                 let settings: polar_dictate::VoiceSettings =
                     serde_json::from_value(value).map_err(|_| "Invalid Voice settings")?;
                 self.output_mode = settings.mode();
+                self.microphone = Some(settings.microphone);
                 self.refresh_reference_policy();
                 vec![]
             }
@@ -1004,7 +1018,21 @@ impl<P: Ports> Application<P> {
         if let Some(host) = self.ports.host() {
             let mut processing_effects = Vec::new();
             let mut failed_operations=std::collections::BTreeSet::new();
-            for effect in effects {
+            for mut effect in effects {
+                if let Effect::Capture { microphone, operation_id, .. } = &mut effect {
+                    if self.microphone.is_none() {
+                        let settings = host.request(json!({"op":"voice_settings"})).and_then(|value|
+                            serde_json::from_value::<polar_dictate::VoiceSettings>(value).map_err(|error| error.to_string()));
+                        match settings {
+                            Ok(settings) => self.microphone = Some(settings.microphone),
+                            Err(error) => {
+                                self.engine.dispatch(Input::Failed { operation_id: operation_id.clone(), error })?;
+                                continue;
+                            }
+                        }
+                    }
+                    microphone.clone_from(self.microphone.as_ref().expect("loaded capture settings"));
+                }
                 if failed_operations.contains(effect.operation_id()) && !matches!(effect,Effect::FinishCapture{..}) {continue;}
                 if self.engine.host_events {
                     if let Effect::Rewrite {
@@ -1084,7 +1112,8 @@ impl<P: Ports> Application<P> {
                 }
             }
             let mut admitted = Vec::new();
-            for effect in processing_effects {
+            let mut processing_effects = std::collections::VecDeque::from(processing_effects);
+            while let Some(effect) = processing_effects.pop_front() {
                 if let super::Effect::Insert {
                     operation_id, text, ..
                 }
@@ -1127,10 +1156,10 @@ impl<P: Ports> Application<P> {
                             self.delivery_tokens.insert(operation_id.clone(), token);
                         }
                         Err(_) => {
-                            self.engine.dispatch(Input::Delivery {
+                            processing_effects.extend(self.engine.dispatch(Input::Delivery {
                                 operation_id: operation_id.clone(),
                                 outcome: super::DeliveryOutcome::Unchanged,
-                            })?;
+                            })?);
                             continue;
                         }
                     }

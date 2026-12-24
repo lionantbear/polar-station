@@ -39,6 +39,10 @@ pub struct TerminalOrigin {
     pub pane_id: String,
     pub execution_target_id: String,
     pub tmux_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_instance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_session_reference: Option<String>,
     pub consumer_generation: u64,
     /// Opaque to Rust. Only the native client may interpret this token.
     pub native_recovery_token: String,
@@ -396,7 +400,7 @@ impl Inbox {
         message.draft = Some(draft.to_owned());
         message.draft_status = DraftStatus::Ready;
         message.ai_invocation = Some(AiInvocation {
-            provider: "codex_app_server".into(),
+            provider: "adam".into(),
             model: Some(model.into()),
             duration_ms,
             error: None,
@@ -430,7 +434,7 @@ impl Inbox {
         let message = self.message_mut(id, expected_revision)?;
         message.draft_status = DraftStatus::Failed;
         message.ai_invocation = Some(AiInvocation {
-            provider: "codex_app_server".into(),
+            provider: "adam".into(),
             model: None,
             duration_ms,
             error: Some(error.to_owned()),

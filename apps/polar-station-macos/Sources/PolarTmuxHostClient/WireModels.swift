@@ -16,6 +16,7 @@ public enum PolarTmuxApplicationStateAPI:
     Sendable
 {
     case controlCenterV1 = "control_center_v1"
+    case columbusV1 = "columbus_v1"
     case inboxV1 = "inbox_v1"
     case resourcesV1 = "resources_v1"
     case settingsV1 = "settings_v1"

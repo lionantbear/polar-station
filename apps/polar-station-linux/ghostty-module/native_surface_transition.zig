@@ -19,6 +19,32 @@ pub fn terminalFocusPaneId(
 
 
 
+/// Borrow the return ID from the surviving layout, never the retiring File widget.
+pub const FileOrigin = struct {
+    allocator: std.mem.Allocator,
+    tab_id: []const u8,
+    pane_id: []const u8,
+
+    pub fn init(allocator: std.mem.Allocator, tab: []const u8, pane: []const u8) !FileOrigin {
+        const tab_id = try allocator.dupe(u8, tab);
+        errdefer allocator.free(tab_id);
+        return .{ .allocator = allocator, .tab_id = tab_id, .pane_id = try allocator.dupe(u8, pane) };
+    }
+
+    pub fn deinit(self: FileOrigin) void {
+        self.allocator.free(self.tab_id);
+        self.allocator.free(self.pane_id);
+    }
+
+    pub fn restore(self: FileOrigin, tab: []const u8, order: []const []const u8) ?[]const u8 {
+        if (!std.mem.eql(u8, tab, self.tab_id)) return null;
+        for (order) |id| if (std.mem.eql(u8, id, self.pane_id)) return id;
+        return null;
+    }
+};
+
+
+
 pub const Plan = struct {
     reused_surface_ids: [9][]const u8 = undefined,
     reused_count: usize = 0,
@@ -115,6 +141,29 @@ pub fn planCrossTabMove(
     return .{ .pane_id = pane_id };
 }
 
+pub fn layoutAfterDetach(
+    current: native_layout.Layout,
+    departing: []const []const u8,
+) !?native_layout.Layout {
+    try validateSet(departing);
+    for (departing) |pane_id| {
+        if (!contains(current.visualPaneIds(), pane_id)) return error.InvalidCrossTabMove;
+    }
+    var retained: [9][]const u8 = undefined;
+    var count: usize = 0;
+    for (current.visualPaneIds()) |pane_id| {
+        if (contains(departing, pane_id)) continue;
+        retained[count] = pane_id;
+        count += 1;
+    }
+    if (count == 0) return null;
+    return try native_layout.layout(
+        retained[0..count],
+        current.mode,
+        if (current.mode == .focus) retained[0] else null,
+    );
+}
+
 fn validateSet(pane_ids: []const []const u8) !void {
     if (pane_ids.len > 9) return error.UnsupportedPaneCount;
     for (pane_ids, 0..) |pane_id, index| {
@@ -133,6 +182,8 @@ fn contains(pane_ids: []const []const u8, wanted: []const u8) bool {
     }
     return false;
 }
+
+
 
 
 
