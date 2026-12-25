@@ -74,6 +74,111 @@ def validate_godot_prebuilt(directory, inputs):
     return library
 
 
+def write_notices(root, resources, work, metadata, roots):
+    """Merge licenses before signing. Never copy the build inventory or local paths."""
+    import hashlib
+    import tarfile
+
+    texts = {}
+    included = set()
+
+    def add(component, data):
+        if not data.strip() or b'\0' in data:
+            raise ValueError(f'Invalid notice for {component}')
+        texts.setdefault(data, set()).add(component)
+        included.add(component)
+
+    def indexed(component, row):
+        path = root / row['path']
+        if path.is_symlink() or not path.resolve().is_relative_to((root / 'licenses').resolve()):
+            raise ValueError(f'Unexpected license location for {component}')
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != row['sha256']:
+            raise ValueError(f'License hash mismatch for {component}')
+        add(component, data)
+
+    def collect(component, directory):
+        for path in sorted(directory.iterdir()):
+            if (path.is_file() and not path.is_symlink() and
+                    path.name.upper().split('.')[0].split('-')[0] in
+                    ('LICENSE', 'LICENCE', 'COPYING', 'COPYRIGHT', 'NOTICE', 'UNLICENSE') and
+                    path.suffix.lower() in ('', '.txt', '.md', '.rst', '.lib', '.mit', '.apache2', '.apache')):
+                add(component, path.read_bytes())
+
+    def catalog(name):
+        return json.loads((root / 'licenses' / (name + '-evidence.json')).read_text())
+
+    cargo = {(p['name'], p['version'], p['source']): p['legal_texts'] for p in catalog('cargo')['packages']}
+    packages = {p['id']: p for p in metadata['packages']}
+    nodes = {n['id']: n for n in metadata['resolve']['nodes']}
+    pending = [k for k, p in packages.items() if p['name'] in roots]
+    if set(roots) != {packages[k]['name'] for k in pending}:
+        raise ValueError('Missing macOS package in Cargo metadata')
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        pkg = packages[key]
+        if any('proc-macro' in t['kind'] for t in pkg['targets']):
+            continue
+        pending.extend(d['pkg'] for d in nodes[key]['deps']
+                       if any(kind['kind'] is None for kind in d['dep_kinds']))
+        folder = Path(pkg['manifest_path']).parent
+        if not pkg['source'] and not folder.is_relative_to(root / 'vendor'):
+            continue
+        component = pkg['name'] + ' ' + pkg['version']
+        rows = cargo.get((pkg['name'], pkg['version'], pkg['source']))
+        if rows:
+            for row in rows:
+                indexed(component, row)
+        else:
+            collect(component, folder)
+            if (pkg['source'] or '').startswith('git+'):
+                checkout = next((p for p in (folder, *folder.parents) if (p / '.git').exists()), None)
+                if checkout and checkout != folder:
+                    collect(component, checkout)
+        if component not in included:
+            print(f'No bundled license text found for {component}', file=sys.stderr)
+
+    for row in catalog('pinned')['files']:
+        if (row.get('path') and row['name'] in ('godot', 'ghostty', 'codex')
+                and Path(row['path']).name.upper().startswith(('LICENSE', 'COPYRIGHT', 'NOTICE'))):
+            indexed(row['name'], row)
+    for item in catalog('native-source')['components']:
+        if any((resources / 'graphics/graphviz/lib' / name).is_file() for name in item['library_basenames']):
+            for row in item['source_texts']:
+                if row['role'] == 'license_text':
+                    indexed(item['formula'], row)
+    receipt = work / 'graphics/provenance.json'
+    if receipt.exists():
+        evidence = json.loads(receipt.read_text())
+        for group in ('graphviz_transformations', 'fido_transformations'):
+            for item in evidence.get(group, []):
+                source = Path(item['source_path']).resolve()
+                keg = next((p for p in source.parents if (p / 'INSTALL_RECEIPT.json').is_file()), None)
+                if keg:
+                    collect(keg.parent.name + ' ' + keg.name, keg)
+    for checkout in sorted((work / 'DerivedData/SourcePackages/checkouts').glob('*')):
+        if checkout.is_dir() and not checkout.is_symlink():
+            collect(checkout.name, checkout)
+    tools = root / 'crates/polar-station-runtime/src/services/target_tools'
+    for folder in sorted(tools.glob('tmux-*')):
+        with tarfile.open(folder / 'LICENSES.tar.gz') as archive:
+            for entry in archive:
+                if entry.isfile() and Path(entry.name).name.startswith(('LICENSE.', 'COPYING.', 'COPYRIGHT.')):
+                    add('tmux / ' + Path(entry.name).name, archive.extractfile(entry).read())
+
+    link = 'https://github.com/WhitePolarPanda/polar-station/tree/v' + STATION_VERSION
+    with (resources / 'ThirdPartyNotices.txt').open('wb') as output:
+        output.write(f'Polar Station {STATION_VERSION}\nSource and build instructions: {link}\n\n'.encode())
+        output.write((root / 'LICENSE').read_bytes())
+        for data, names in sorted(texts.items(), key=lambda item: (sorted(item[1]), item[0])):
+            output.write(('\n\n' + '-' * 72 + '\n' + ', '.join(sorted(names)) + '\n\n').encode())
+            output.write(data)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--ghostty', type=Path, required=True, help='Ghostty v1.4.0 checkout (read only)')
@@ -212,6 +317,13 @@ def main():
         from macho_bundle import embed_host, package_fido
         prepare_bundle(app, compiled_app, not args.debug)
         package_fido(app / 'Contents', root, receipt=app.parent / 'graphics/provenance.json')
+        metadata = json.loads(subprocess.check_output([
+            'cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', 'aarch64-apple-darwin',
+            '--manifest-path', root / 'Cargo.toml'], env=env))
+        roots = {'polar-tmux', 'polar-station-desktop-ffi', 'polar-graphics-godot'}
+        roots.update(p['name'] for p in metadata['packages']
+                     if p['name'] in ('polar-station-codex-inputs', 'polar-agent-collector'))
+        write_notices(root, resources, work, metadata, roots)
         info = app / 'Contents/Info.plist'
         data = plistlib.loads(info.read_bytes())
         data.update(CFBundleShortVersionString=STATION_VERSION, CFBundleVersion=STATION_VERSION,

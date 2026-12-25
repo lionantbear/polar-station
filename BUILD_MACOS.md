@@ -58,6 +58,8 @@ library. Xcode debug symbols are stored by UUID under
 directory for crash analysis.
 
 The local app is ad-hoc signed, including its microphone permission declaration.
+The build combines license texts in `Polar Station.app/Contents/Resources/ThirdPartyNotices.txt`
+before signing. Rebuild after changing the app or its resources.
 It is not notarized. The command builds an app; it does not install it, create an
 installer, upload it or change system permissions.
 
